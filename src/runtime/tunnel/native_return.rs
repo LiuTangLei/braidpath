@@ -2584,7 +2584,8 @@ mod tests {
         sample.acked += 100_000;
         sample.udp_acked += 100_000;
         sample.sent += 90;
-        assert_eq!(pace.observe(sample, 340_000, busy, 0), Some(Some(350_000)),);
+        assert_eq!(pace.observe(sample, 340_000, busy, 0), Some(Some(350_000)));
+        assert!(pace.upstream_udp_standing);
         sample.at += 250_000;
         sample.acked += 120_000;
         sample.udp_acked += 2_000;
