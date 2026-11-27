@@ -325,6 +325,7 @@ impl AckService {
 
 #[derive(Clone, Copy, Default)]
 struct PaceSample {
+    udp_only: bool,
     capped_delays: u64,
     at: u64,
     acked: u64,
@@ -444,6 +445,15 @@ impl DownloadPace {
         let udp_delivered = sample.udp_acked.saturating_sub(start.udp_acked);
         let qualified_udp =
             udp_bulk && udp_delivered >= 16 * 1024 && udp_delivered.saturating_mul(2) >= delivered;
+        if sample.udp_only && !qualified_udp {
+            // Upstream TCP continues to use Quinn's own controller. A
+            // connection-wide UDP cap must not follow a switch to TCP bulk.
+            if delivered >= 2 * PAYLOAD as u64 {
+                self.start = Some(sample);
+                return self.limit.take().map(|_| None);
+            }
+            return None;
+        }
         if !qualified_udp && (sent < 128 || delivered < 2 * PAYLOAD as u64) {
             // Accumulate evidence on slow paths while observations remain fresh.
             return None;
@@ -466,7 +476,10 @@ impl DownloadPace {
                     queued_us=sample.queued_us, "braked standing ordinary UDP queue");
             }
             Some(limit)
-        } else if sent >= 128 && lost.saturating_mul(100) >= sent.saturating_mul(12) {
+        } else if !sample.udp_only
+            && sent >= 128
+            && lost.saturating_mul(100) >= sent.saturating_mul(12)
+        {
             let ceiling = service.saturating_mul(5) / 4;
             Some(self.limit.map_or(ceiling, |limit| limit.min(ceiling)))
         } else if let Some(limit) = self.limit
@@ -784,18 +797,22 @@ impl Credit {
                 ..Default::default()
             };
         }
-        if initial_window == INITIAL_SEND_WINDOW
-            && let Some(limit) = self
-                .download_pace
-                .brake_udp_ack_drought(
-                    now_us,
-                    stats.reserved_stream_payload_bytes_acked,
-                    udp_retransmit,
-                    min_rtt_us,
-                )
+        let download = initial_window == INITIAL_SEND_WINDOW;
+        if (download || udp_retained != 0 || self.download_pace.limit.is_some())
+            && let Some(limit) = download
+                .then(|| {
+                    self.download_pace.brake_udp_ack_drought(
+                        now_us,
+                        stats.reserved_stream_payload_bytes_acked,
+                        udp_retransmit,
+                        min_rtt_us,
+                    )
+                })
+                .flatten()
                 .or_else(|| {
                     self.download_pace.observe(
                         PaceSample {
+                            udp_only: !download,
                             capped_delays: stats.path.capped_pacing_delays,
                             at: now_us,
                             acked,
@@ -810,7 +827,7 @@ impl Credit {
                         },
                         rtt_us,
                         retained,
-                        written,
+                        if download { written } else { 0 },
                     )
                 })
         {
@@ -2542,6 +2559,38 @@ mod tests {
             assert_eq!(pace.observe(sample, 300_000, busy, 0), expected);
         }
         assert!(!pace.delivery_limited_recovery);
+    }
+
+    #[test]
+    fn upstream_udp_queue_cap_releases_when_tcp_takes_over() {
+        let mut pace = DownloadPace::default();
+        let busy = 4 * PAYLOAD as u64;
+        let mut sample = PaceSample {
+            udp_only: true,
+            acked: 512 * 1024,
+            udp_acked: 512 * 1024,
+            udp_retained: busy,
+            min_rtt_us: 90_000,
+            queued_us: 250_000,
+            ..Default::default()
+        };
+        assert_eq!(pace.observe(sample, 340_000, busy, 0), None);
+        sample.at += 250_000;
+        sample.acked += 100_000;
+        sample.udp_acked += 100_000;
+        sample.sent += 90;
+        assert_eq!(pace.observe(sample, 340_000, busy, 0), Some(Some(350_000)),);
+        sample.at += 250_000;
+        sample.acked += 120_000;
+        sample.udp_acked += 2_000;
+        sample.sent += 160;
+        sample.lost += 25;
+        assert_eq!(pace.observe(sample, 340_000, busy, 0), Some(None));
+        sample.at += 250_000;
+        sample.acked += 120_000;
+        sample.sent += 160;
+        sample.lost += 25;
+        assert_eq!(pace.observe(sample, 340_000, busy, 0), None);
     }
 
     #[test]
