@@ -261,6 +261,18 @@ impl Entrances {
         interval: Duration,
         uplink: &Uplink,
     ) -> Result<(Vec<SocketAddr>, Self)> {
+        Self::start_with_latencies(identity, nodes, exit, limit, interval, uplink, None).await
+    }
+
+    pub(super) async fn start_with_latencies(
+        identity: &ClientIdentity,
+        nodes: Vec<Node>,
+        exit: &str,
+        limit: usize,
+        interval: Duration,
+        uplink: &Uplink,
+        latencies: Option<watch::Receiver<ClientLatencies>>,
+    ) -> Result<(Vec<SocketAddr>, Self)> {
         ensure!((1..=MAX_PATHS).contains(&limit), "invalid entrance limit");
         validate_nodes(&nodes)?;
         let known = identity.cache.remember(&nodes)?;
@@ -288,6 +300,7 @@ impl Entrances {
         let (health, observed) = watch::channel(PathHealth::default());
         let directory = Directory {
             health: observed,
+            latencies,
             control,
             recovery: Some(ControlRecovery::new(
                 ca,
@@ -351,6 +364,7 @@ struct Renewal {
 }
 struct Directory {
     health: watch::Receiver<PathHealth>,
+    latencies: Option<watch::Receiver<ClientLatencies>>,
     control: Arc<Control>,
     recovery: Option<ControlRecovery>,
     auth: String,
@@ -539,6 +553,7 @@ impl Directory {
         let mut discovery = JoinSet::new();
         let mut recovery_after = Instant::now();
         let mut health_open = true;
+        let mut latencies_open = self.latencies.is_some();
         let mut allocations = JoinSet::new();
         let mut in_flight = std::collections::BTreeSet::new();
         self.spawn_missing_allocations(&mut allocations, &mut in_flight);
@@ -615,6 +630,20 @@ impl Directory {
                     self.spawn_missing_allocations(&mut allocations, &mut in_flight);
                     self.publish(&tx);
                 }
+                result = async {
+                    self.latencies.as_mut().expect("latency receiver").changed().await
+                }, if latencies_open => {
+                    if result.is_err() { latencies_open = false; continue; }
+                    let retired = self.retire_slow_relays();
+                    if !retired.is_empty() {
+                        self.explorer.reset();
+                        for allocation in retired {
+                            self.start_release(&mut releases, allocation);
+                        }
+                        self.publish(&tx);
+                    }
+                    self.spawn_missing_allocations(&mut allocations, &mut in_flight);
+                }
                 result = self.health.changed(), if health_open => {
                     if result.is_err() { health_open = false; continue; }
                     let health = self.health.borrow_and_update().clone();
@@ -632,7 +661,8 @@ impl Directory {
                         discovery.spawn(self.discovery());
                     }
                     if allocations.is_empty()
-                        && let Some(retired) = self.explorer.advance(&self.nodes, &self.selected, &self.leases, &health, self.limit, now) {
+                        && !self.leases.is_empty()
+                        && let Some(retired) = self.explore(&health, now) {
                         self.leases.remove(&retired);
                         in_flight.remove(&retired);
                         if let Some(allocation) = self.requests.remove(&retired) { self.start_release(&mut releases, allocation); }
@@ -874,6 +904,7 @@ impl Directory {
 
     fn current(&self, allocation: &Allocation) -> bool {
         self.selected == allocation.exit
+            && self.relay_latency_allowed(&allocation.node) != Some(false)
             && self
                 .requests
                 .get(&allocation.node.id)
@@ -1137,6 +1168,55 @@ impl Directory {
         });
     }
 
+    fn relay_latency_allowed(&self, node: &Node) -> Option<bool> {
+        self.latencies.as_ref().map_or(Some(true), |latencies| {
+            latencies
+                .borrow()
+                .accepts(&self.selected, node, &self.nodes)
+        })
+    }
+
+    fn eligible_relays(&self) -> Vec<Node> {
+        self.nodes
+            .iter()
+            .filter(|node| self.relay_latency_allowed(node) == Some(true))
+            .cloned()
+            .collect()
+    }
+
+    fn explore(&mut self, health: &PathHealth, now: Instant) -> Option<String> {
+        let eligible;
+        let candidates = if self.latencies.is_some() {
+            eligible = self.eligible_relays();
+            &eligible
+        } else {
+            &self.nodes
+        };
+        self.explorer.advance(
+            candidates,
+            &self.selected,
+            &self.leases,
+            health,
+            self.limit,
+            now,
+        )
+    }
+
+    fn retire_slow_relays(&mut self) -> Vec<Allocation> {
+        let slow: Vec<_> = self
+            .requests
+            .values()
+            .filter(|request| self.relay_latency_allowed(&request.node) == Some(false))
+            .map(|request| request.node.id.clone())
+            .collect();
+        slow.into_iter()
+            .filter_map(|id| {
+                self.leases.remove(&id);
+                self.requests.remove(&id)
+            })
+            .collect()
+    }
+
     fn needs_more_peers(&self) -> bool {
         self.leases.len() + 1 < self.limit && self.nodes.len() < self.limit
     }
@@ -1147,6 +1227,7 @@ impl Directory {
                 n.id != self.selected.id
                     && !self.leases.contains_key(&n.id)
                     && !in_flight.contains(&n.id)
+                    && self.relay_latency_allowed(n) == Some(true)
                     && !self.control.ordered_addresses(n).is_empty()
                     && self.explorer.available(&n.id, Instant::now())
             })
@@ -1162,8 +1243,8 @@ impl Directory {
             return;
         }
         let mut candidates = self
-            .nodes
-            .iter()
+            .eligible_relays()
+            .into_iter()
             .filter(|n| {
                 n.id != self.selected.id
                     && !self.leases.contains_key(&n.id)
@@ -1171,13 +1252,16 @@ impl Directory {
             })
             .filter(|n| !self.control.ordered_addresses(n).is_empty())
             .filter(|n| self.explorer.available(&n.id, Instant::now()))
-            .cloned()
             .collect::<Vec<_>>();
         if candidates.is_empty() {
             return;
         }
         self.allocation_cursor %= candidates.len();
         candidates.rotate_left(self.allocation_cursor);
+        if let Some(latencies) = &self.latencies {
+            let latencies = latencies.borrow();
+            candidates.sort_by_key(|node| latencies.rtt(node));
+        }
         if let Some(preferred) = &self.explorer.preferred {
             candidates.sort_by_key(|n| n.id != *preferred);
         }
@@ -1505,6 +1589,7 @@ mod tests {
         }));
         let directory = Directory {
             health: watch::channel(PathHealth::default()).1,
+            latencies: None,
             control: Arc::new(Control::new(&dir.join("cert.pem"), false).unwrap()),
             recovery: None,
             auth: format!("Bearer {}", transport::token(&dir.join("token")).unwrap()),
@@ -1779,6 +1864,7 @@ mod tests {
         let (health, observed) = watch::channel(PathHealth::default());
         let mut directory = Directory {
             health: observed.clone(),
+            latencies: None,
             control: Arc::new(Control::new(&identity.dir.join("cert.pem"), false).unwrap()),
             recovery: None,
             auth: identity.auth.clone(),
@@ -1944,6 +2030,7 @@ mod tests {
         known.extend(nodes.iter().cloned());
         let mut directory = Directory {
             health: watch::channel(PathHealth::default()).1,
+            latencies: None,
             control: Arc::new(Control::new(&identity.dir.join("cert.pem"), false).unwrap()),
             recovery: None,
             auth: identity.auth.clone(),
@@ -2021,6 +2108,7 @@ mod tests {
             .collect();
         let mut directory = Directory {
             health: watch::channel(PathHealth::default()).1,
+            latencies: None,
             control: Arc::new(Control::new(&dir.join("cert.pem"), false).unwrap()),
             recovery: None,
             auth: String::new(),
@@ -2154,6 +2242,7 @@ mod tests {
         });
         let directory = Directory {
             health: health_rx,
+            latencies: None,
             control: stale_control,
             recovery: Some(recovery),
             auth: identity.auth.clone(),
@@ -2305,6 +2394,7 @@ mod tests {
 
         let directory = Directory {
             health: watch::channel(PathHealth::default()).1,
+            latencies: None,
             control: stale_control,
             recovery: Some(recovery),
             auth: identity.auth.clone(),
@@ -2378,6 +2468,7 @@ mod tests {
 
         let directory = Directory {
             health: watch::channel(PathHealth::default()).1,
+            latencies: None,
             control: healthy_control,
             recovery: Some(recovery),
             auth: identity.auth.clone(),

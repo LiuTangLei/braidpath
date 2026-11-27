@@ -378,25 +378,32 @@ impl Control {
             .collect()
     }
 
+    pub(super) async fn probe_member(
+        &self,
+        node: &super::Node,
+        auth: &str,
+        address: SocketAddr,
+    ) -> Option<(SocketAddr, Duration)> {
+        if !self.supports(address) {
+            return None;
+        }
+        let (status, rtt) = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.request_with_rtt::<super::Status>(address, auth, "/mesh/status", None),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        (status.node == *node).then_some((address, rtt))
+    }
+
     pub(super) async fn best_address(
         &self,
         node: &super::Node,
         auth: &str,
         current: Option<SocketAddr>,
     ) -> Option<SocketAddr> {
-        let probe = |address| async move {
-            if !self.supports(address) {
-                return None;
-            }
-            let (status, rtt) = tokio::time::timeout(
-                Duration::from_secs(2),
-                self.request_with_rtt::<super::Status>(address, auth, "/mesh/status", None),
-            )
-            .await
-            .ok()?
-            .ok()?;
-            (status.node == *node).then_some((address, rtt))
-        };
+        let probe = |address| self.probe_member(node, auth, address);
         let usable = self.ordered_addresses(node);
         let samples = match usable.as_slice() {
             [] => return None,

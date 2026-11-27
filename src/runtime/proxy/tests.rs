@@ -1411,6 +1411,128 @@ async fn socks_tcp_and_udp_connect_when_only_a_mesh_relay_can_reach_the_exit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_rtt_excludes_a_far_relay_for_near_socks_but_admits_five_for_far_exit() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (a, _a) = start(root, "a", None, true).await;
+    let (b, _b) = start(root, "b", Some(a), true).await;
+    let (c, _c) = start(root, "c", Some(a), true).await;
+    let (d, _d) = start(root, "d", Some(a), true).await;
+    let (far, _far) = start(root, "far", Some(a), true).await;
+    let identity = identity(root, "latency-client");
+    let nodes = vec![
+        node("a", a),
+        node("b", b),
+        node("c", c),
+        node("d", d),
+        node("far", far),
+    ];
+    let measurements = |far_ms| {
+        nodes
+            .iter()
+            .cloned()
+            .zip([90, 94, 105, 112, far_ms].map(Duration::from_millis))
+            .collect()
+    };
+    let mut measured = mesh::ClientLatencies::default();
+    measured.update(&nodes, measurements(255));
+    let (latencies, _) = tokio::sync::watch::channel(measured);
+    let pool = client::Pool::with_latencies(
+        identity.clone(),
+        nodes.clone(),
+        vec![normal("a"), normal("far")],
+        None,
+        Some(latencies.clone()),
+    )
+    .unwrap();
+    pool.set_path_limit(5);
+    assert!(pool.should_warm(&normal("a")));
+    assert!(!pool.should_warm(&normal("far")));
+    pool.prepare_stream(&normal("a")).await.unwrap();
+
+    async fn wait_paths(pool: &client::Pool, exit: &str, count: usize) {
+        timeout(Duration::from_secs(6), async {
+            loop {
+                if pool.test_addresses(&normal(exit)).await.len() == count
+                    && pool.transport_snapshot(&normal(exit)).len() == count
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("exit {exit} did not authenticate {count} paths"));
+    }
+    async fn download(listen: SocketAddr, bytes: usize) {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = target.local_addr().unwrap();
+        let send = Task(tokio::spawn(async move {
+            let (mut tcp, _) = target.accept().await.unwrap();
+            let payload = vec![83; bytes];
+            tcp.write_all(&payload).await.unwrap();
+            tcp.shutdown().await.unwrap();
+        }));
+        let (mut stream, status, _) = socks(listen, TCP, Address::Ip(addr)).await;
+        assert_eq!(status, 0);
+        let mut result = Vec::new();
+        timeout(Duration::from_secs(12), stream.read_to_end(&mut result))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.len(), bytes);
+        assert!(result.iter().all(|byte| *byte == 83));
+        drop(send);
+    }
+    wait_paths(&pool, "a", 4).await;
+    let (near_socks, _near_socks) = local_listener(pool.clone(), "a").await;
+    download(near_socks, 4 * 1024 * 1024).await;
+    let inactive = identity.status(far).await.unwrap();
+    assert_eq!(inactive.leases, 0);
+    assert_eq!(inactive.active_relay_forward_bytes, 0);
+    assert_eq!(inactive.active_relay_return_bytes, 0);
+    assert!(pool.transport_snapshot(&normal("far")).is_empty());
+
+    // The same node can qualify when the measured client route improves,
+    // and leaves an existing near session when the route becomes slow again.
+    latencies.send_modify(|current| current.update(&nodes, measurements(109)));
+    wait_paths(&pool, "a", 5).await;
+    latencies.send_modify(|current| current.update(&nodes, measurements(255)));
+    wait_paths(&pool, "a", 4).await;
+    timeout(Duration::from_secs(5), async {
+        while identity.status(far).await.unwrap().leases != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let (far_socks, _far_socks) = local_listener(pool.clone(), "far").await;
+    pool.prepare_stream(&normal("far")).await.unwrap();
+    wait_paths(&pool, "far", 5).await;
+    let mut before = Vec::new();
+    for relay in [a, b, c, d] {
+        before.push(
+            identity
+                .status(relay)
+                .await
+                .unwrap()
+                .active_relay_return_bytes,
+        );
+    }
+    download(far_socks, 24 * 1024 * 1024).await;
+    for (relay, previous) in [a, b, c, d].into_iter().zip(before) {
+        let status = identity.status(relay).await.unwrap();
+        assert!(
+            status.active_relay_return_bytes > previous + 65536,
+            "{relay} did not carry download data"
+        );
+    }
+    assert_eq!(identity.status(far).await.unwrap().leases, 0);
+    pool.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepared_paths_do_not_open_targets_and_cold_relays_do_not_hold_downloads() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();

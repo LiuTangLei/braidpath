@@ -142,7 +142,21 @@ Clients discover address updates in the background every 15 seconds;
 new connections use updated addresses while existing connections retain their
 original exit. Each TCP connection now uses multiple cooperating server paths
 at the same time. `--paths` controls the maximum number per exit (default four,
-range 1–8); `--paths 1` uses only the direct path. Relay entrances are allocated
+range 1–8); `--paths 1` uses only the direct path.
+
+SOCKS5 measures client-to-member RTT on the configured uplink and
+shares the results across its listeners. Each selected exit admits measured
+relays whose RTT is within the exit's RTT plus the larger of 25 ms or half
+the exit RTT. If the exit's RTT is unavailable, the nearest measured member
+sets the threshold. The limit counts the direct exit and admitted relays,
+so a fast exit can use fewer paths than requested while a farther exit can
+include the same nearby relays. For example, `--paths 5` permits the selected
+exit and four qualifying relays. A clearly slower relay is removed when new
+measurements show it exceeds that exit's threshold. Discovery and RTT probes
+can still reach other members without assigning them SOCKS5 traffic.
+
+Ordinary SOCKS5 prewarms exits in the lowest RTT tier and starts other
+exits on first use. Relay entrances are allocated
 and renewed in the background. With relays enabled, a new SOCKS TCP connection
 can authenticate and reach its chosen exit through a relay when the direct
 route is unavailable.

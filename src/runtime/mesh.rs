@@ -38,6 +38,7 @@ pub use networks::{Networks, Uplink};
 mod entrances;
 pub use entrances::Entrances;
 pub(crate) use entrances::{PathHealth, PathSample};
+pub(crate) use selection::ClientLatencies;
 
 const NAME: &str = "braidpath.mesh";
 const MAX_NODES: usize = 32;
@@ -1105,6 +1106,68 @@ impl ClientIdentity {
         limit: usize,
     ) -> Result<(Vec<SocketAddr>, Entrances)> {
         Entrances::start(self, nodes, exit, limit, Duration::from_secs(15)).await
+    }
+
+    pub(crate) async fn measure_latencies_on(
+        &self,
+        nodes: Vec<Node>,
+        uplink: &Uplink,
+    ) -> Result<Vec<(Node, Duration)>> {
+        let ipv6 = nodes
+            .iter()
+            .any(|node| node.address.is_ipv6() && node.alternate.is_none());
+        let control = Arc::new(Control::bound(&self.dir.join("cert.pem"), ipv6, uplink)?);
+        let mut pending = tokio::task::JoinSet::new();
+        for node in nodes {
+            let control = control.clone();
+            let auth = self.auth.clone();
+            pending.spawn(async move {
+                let addresses = control.ordered_addresses(&node);
+                let rtt = match addresses.as_slice() {
+                    [] => None,
+                    &[one] => control
+                        .probe_member(&node, &auth, one)
+                        .await
+                        .map(|(_, rtt)| rtt),
+                    &[one, two] => {
+                        let (first, second) = tokio::join!(
+                            control.probe_member(&node, &auth, one),
+                            control.probe_member(&node, &auth, two),
+                        );
+                        first.into_iter().chain(second).map(|(_, rtt)| rtt).min()
+                    }
+                    _ => unreachable!("Node has at most two addresses"),
+                }?;
+                Some((node, rtt))
+            });
+        }
+        let mut samples = Vec::new();
+        while let Some(result) = pending.join_next().await {
+            if let Ok(Some(sample)) = result {
+                samples.push(sample);
+            }
+        }
+        Ok(samples)
+    }
+
+    pub(crate) async fn latency_aware_entrances_on(
+        &self,
+        nodes: Vec<Node>,
+        exit: &str,
+        limit: usize,
+        uplink: &Uplink,
+        latencies: tokio::sync::watch::Receiver<ClientLatencies>,
+    ) -> Result<(Vec<SocketAddr>, Entrances)> {
+        Entrances::start_with_latencies(
+            self,
+            nodes,
+            exit,
+            limit,
+            Duration::from_secs(15),
+            uplink,
+            Some(latencies),
+        )
+        .await
     }
 
     pub(crate) async fn entrances_on(

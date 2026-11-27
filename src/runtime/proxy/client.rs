@@ -216,6 +216,7 @@ struct Slot {
 pub(super) struct Pool {
     identity: mesh::ClientIdentity,
     interface: Option<String>,
+    relay_latencies: Option<tokio::sync::watch::Sender<mesh::ClientLatencies>>,
     slots: BTreeMap<SessionKey, Slot>,
     nodes: RwLock<Vec<mesh::Node>>,
     nodes_changed: tokio::sync::Notify,
@@ -240,13 +241,23 @@ impl Pool {
     ) -> serde_json::Value {
         let (tcp_flows, buffered_bytes) = self.stream_budget.snapshot();
         let udp_flows = self.stream_budget.udp_flows();
-        let mut node_ids: Vec<String> = self
-            .nodes
-            .read()
-            .expect("mesh nodes")
-            .iter()
-            .map(|n| n.id.clone())
-            .collect();
+        let nodes = self.nodes.read().expect("mesh nodes");
+        let mut node_ids: Vec<String> = nodes.iter().map(|node| node.id.clone()).collect();
+        let rtts: BTreeMap<_, _> =
+            self.relay_latencies
+                .as_ref()
+                .map_or_else(BTreeMap::new, |samples| {
+                    let samples = samples.borrow();
+                    nodes
+                        .iter()
+                        .filter_map(|node| {
+                            samples
+                                .rtt(node)
+                                .map(|rtt| (node.id.clone(), rtt.as_secs_f64() * 1000.0))
+                        })
+                        .collect()
+                });
+        drop(nodes);
         node_ids.sort();
         let mut exits = serde_json::Map::new();
         for (key, slot) in &self.slots {
@@ -281,6 +292,7 @@ impl Pool {
             "discovered_nodes": {
                 "count": node_ids.len(),
                 "ids": node_ids,
+                "client_rtt_ms": rtts,
             },
             "budget": {
                 "tcp_flows": tcp_flows,
@@ -294,11 +306,22 @@ impl Pool {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn new(
         identity: mesh::ClientIdentity,
         nodes: Vec<mesh::Node>,
         sessions: Vec<SessionKey>,
         interface: Option<String>,
+    ) -> Result<Arc<Self>> {
+        Self::with_latencies(identity, nodes, sessions, interface, None)
+    }
+
+    pub(super) fn with_latencies(
+        identity: mesh::ClientIdentity,
+        nodes: Vec<mesh::Node>,
+        sessions: Vec<SessionKey>,
+        interface: Option<String>,
+        relay_latencies: Option<tokio::sync::watch::Sender<mesh::ClientLatencies>>,
     ) -> Result<Arc<Self>> {
         let mut slots = BTreeMap::new();
         for key in sessions {
@@ -324,6 +347,7 @@ impl Pool {
         Ok(Arc::new(Self {
             identity,
             interface,
+            relay_latencies,
             slots,
             nodes: RwLock::new(nodes),
             nodes_changed: tokio::sync::Notify::new(),
@@ -341,6 +365,23 @@ impl Pool {
             .iter()
             .any(|node| node.id == id)
     }
+    pub(super) fn should_warm(&self, key: &SessionKey) -> bool {
+        let nodes = self.nodes.read().expect("proxy nodes");
+        let Some(exit) = nodes.iter().find(|node| node.id == key.exit) else {
+            return false;
+        };
+        if key.mode == SessionMode::Game {
+            return true;
+        }
+        self.relay_latencies.as_ref().is_none_or(|latencies| {
+            let latencies = latencies.borrow();
+            latencies
+                .rtt(exit)
+                .zip(latencies.fastest(&nodes))
+                .is_some_and(|(rtt, fastest)| mesh::ClientLatencies::within_tier(rtt, fastest))
+        })
+    }
+
     fn stream_running(&self, key: &SessionKey) -> bool {
         self.slots
             .get(key)
@@ -381,10 +422,22 @@ impl Pool {
         if routes.is_none() {
             let nodes = self.wait_for_exit_nodes(&key.exit).await?;
             let limit = self.path_limit.load(std::sync::atomic::Ordering::Relaxed);
-            let (_, guard) = self
-                .identity
-                .entrances_on(nodes, &key.exit, limit, &self.uplink())
-                .await?;
+            let uplink = self.uplink();
+            let (_, guard) = if let Some(latencies) = &self.relay_latencies {
+                self.identity
+                    .latency_aware_entrances_on(
+                        nodes,
+                        &key.exit,
+                        limit,
+                        &uplink,
+                        latencies.subscribe(),
+                    )
+                    .await?
+            } else {
+                self.identity
+                    .entrances_on(nodes, &key.exit, limit, &uplink)
+                    .await?
+            };
             ensure!(
                 !self.closed.load(std::sync::atomic::Ordering::Acquire),
                 "proxy client stopped"
@@ -916,11 +969,14 @@ pub async fn client(options: ClientOptions) -> Result<()> {
         })?);
         forwards.push((mapping, listener));
     }
-    let pool = Pool::new(
+    let relay_latencies = (!socks_addresses.is_empty())
+        .then(|| tokio::sync::watch::channel(mesh::ClientLatencies::default()).0);
+    let pool = Pool::with_latencies(
         options.identity,
         initial_nodes.clone(),
         socks_addresses.keys().cloned().collect(),
         options.interface,
+        relay_latencies,
     )?;
     pool.path_limit
         .store(options.paths, std::sync::atomic::Ordering::Relaxed);
@@ -980,6 +1036,8 @@ pub async fn client(options: ClientOptions) -> Result<()> {
     let mut discovery: JoinSet<Result<()>> = JoinSet::new();
     let mut stream_nodes = nodes_rx;
     let mut warmups: JoinSet<()> = JoinSet::new();
+    let mut relay_probes = JoinSet::new();
+    let mut next_relay_probe = tokio::time::Instant::now();
     let spawn_discovery = |discovery: &mut JoinSet<Result<()>>, pool: &Arc<Pool>| {
         let pool = pool.clone();
         let entries = options.connect.clone();
@@ -998,7 +1056,7 @@ pub async fn client(options: ClientOptions) -> Result<()> {
     };
     let spawn_warmups = |warmups: &mut JoinSet<()>, pool: &Arc<Pool>| {
         for key in pool.slots.keys() {
-            if pool.has_exit(&key.exit) && !pool.stream_running(key) {
+            if pool.should_warm(key) && !pool.stream_running(key) {
                 let pool = pool.clone();
                 let key = key.clone();
                 warmups.spawn(async move {
@@ -1009,8 +1067,8 @@ pub async fn client(options: ClientOptions) -> Result<()> {
             }
         }
     };
-    // Warm up exits already known from the persistent node cache immediately
-    // while fresh discovery runs in parallel.
+    // Game warms immediately. Ordinary exits wait for a client RTT sample
+    // before opening an idle transport session.
     spawn_warmups(&mut warmups, &pool);
     spawn_discovery(&mut discovery, &pool);
     let mut bootstrap_backoff = Duration::from_secs(1);
@@ -1054,6 +1112,25 @@ pub async fn client(options: ClientOptions) -> Result<()> {
                 spawn_discovery(&mut discovery, &pool);
             }
             _ = stream_nodes.changed() => {
+                next_relay_probe = tokio::time::Instant::now();
+                spawn_warmups(&mut warmups, &pool);
+            }
+            _ = tokio::time::sleep_until(next_relay_probe),
+                if pool.relay_latencies.is_some() && relay_probes.is_empty() => {
+                next_relay_probe = tokio::time::Instant::now() + Duration::from_secs(15);
+                let nodes = stream_nodes.borrow().clone();
+                let pool = pool.clone();
+                if !nodes.is_empty() {
+                    relay_probes.spawn(async move {
+                        pool.identity.measure_latencies_on(nodes, &pool.uplink()).await
+                    });
+                }
+            }
+            Some(result) = relay_probes.join_next(), if !relay_probes.is_empty() => {
+                let latencies = pool.relay_latencies.as_ref().expect("SOCKS latency samples");
+                latencies.send_modify(|current| {
+                    current.update(&stream_nodes.borrow(), result.ok().and_then(Result::ok).unwrap_or_default());
+                });
                 spawn_warmups(&mut warmups, &pool);
             }
             Some(result) = discovery.join_next(), if !discovery.is_empty() => {
@@ -1085,6 +1162,7 @@ pub async fn client(options: ClientOptions) -> Result<()> {
     while warmups.join_next().await.is_some() {}
     discovery.abort_all();
     while discovery.join_next().await.is_some() {}
+    relay_probes.shutdown().await;
     pool.shutdown().await;
     if let Some(diagnostics) = diagnostics {
         let _ = diagnostics.await;

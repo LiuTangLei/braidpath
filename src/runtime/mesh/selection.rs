@@ -3,6 +3,45 @@ use super::entrances::{ClientLease, PathHealth};
 use super::*;
 const COOLDOWN: Duration = Duration::from_secs(30);
 const TRIAL: Duration = Duration::from_secs(8);
+const RTT_VALID_FOR: Duration = Duration::from_secs(45);
+
+#[derive(Default)]
+pub(crate) struct ClientLatencies {
+    samples: BTreeMap<String, (Node, Duration, Instant)>,
+}
+
+impl ClientLatencies {
+    pub(crate) fn update(&mut self, nodes: &[Node], samples: Vec<(Node, Duration)>) {
+        let now = Instant::now();
+        self.samples.retain(|_, (node, _, checked)| {
+            nodes.contains(node) && now.duration_since(*checked) < RTT_VALID_FOR
+        });
+        for (node, rtt) in samples.into_iter().filter(|(node, _)| nodes.contains(node)) {
+            self.samples.insert(node.id.clone(), (node, rtt, now));
+        }
+    }
+
+    pub(crate) fn rtt(&self, node: &Node) -> Option<Duration> {
+        let (measured, rtt, checked) = self.samples.get(&node.id)?;
+        (node == measured && checked.elapsed() < RTT_VALID_FOR).then_some(*rtt)
+    }
+
+    pub(crate) fn fastest(&self, nodes: &[Node]) -> Option<Duration> {
+        nodes.iter().filter_map(|node| self.rtt(node)).min()
+    }
+
+    pub(crate) fn within_tier(rtt: Duration, reference: Duration) -> bool {
+        rtt <= reference + (reference / 2).max(Duration::from_millis(25))
+    }
+
+    // If the direct exit cannot be measured, start with the nearest reachable
+    // relay tier. Transport health still decides which admitted paths deliver.
+    pub(crate) fn accepts(&self, exit: &Node, relay: &Node, nodes: &[Node]) -> Option<bool> {
+        let rtt = self.rtt(relay)?;
+        let reference = self.rtt(exit).or_else(|| self.fastest(nodes))?;
+        Some(Self::within_tier(rtt, reference))
+    }
+}
 
 struct Trial {
     candidate: String,
