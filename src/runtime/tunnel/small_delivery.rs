@@ -41,14 +41,28 @@ struct Estimate {
     quality: Option<Quality>,
 }
 
+fn fresh_delivery(received: &super::quality::Estimate, now_us: u64) -> bool {
+    received
+        .updated_us
+        .is_some_and(|at| now_us.saturating_sub(at) <= 3_000_000)
+}
+
+pub(super) fn receiver_delay_us(path: &OutPath) -> u64 {
+    let feedback = path.quality.lock().expect("quality lock");
+    let received = &feedback.snapshot.sender_estimate;
+    if fresh_delivery(received, super::quality_time(path)) {
+        (received.delay_variation_ms * 1_000.0) as u64
+    } else {
+        0
+    }
+}
+
 fn estimate(path: &OutPath) -> Estimate {
     let rtt_ms = path.conn.rtt_hint().as_secs_f64() * 1000.0;
     let feedback = path.quality.lock().expect("quality lock");
     let received = &feedback.snapshot.sender_estimate;
     let now_us = super::quality_time(path);
-    let fresh = received
-        .updated_us
-        .is_some_and(|at| now_us.saturating_sub(at) <= 3_000_000);
+    let fresh = fresh_delivery(received, now_us);
     let transit_ms = if fresh {
         received.delay_variation_ms
     } else {

@@ -691,6 +691,13 @@ fn download_arrival_delay_us(
         .saturating_add(gap_wait)
 }
 
+fn udp_arrival_delay_us(rtt_us: u64, min_rtt_us: u64, receiver_delay_us: u64) -> u64 {
+    let base = min_rtt_us.min(rtt_us);
+    // The remote receive timestamps measure variation from this path's own
+    // minimum. The stat does not establish any absolute clock offset.
+    (base / 2).saturating_add((rtt_us - base).max(receiver_delay_us))
+}
+
 fn download_runway(service_per_ms: u64) -> u64 {
     let record = (PAYLOAD + HEADER_BYTES) as u64;
     service_per_ms
@@ -1582,6 +1589,7 @@ pub(super) fn drain(
         }
     }
     let mut local_dispatched = [0u64; super::MAX_PATHS];
+    let mut udp_uplink_arrival = [None; super::MAX_PATHS];
     let mut deferred_flows = 0;
     for _ in 0..16 {
         let Some(front) = queue.front(false) else {
@@ -1647,9 +1655,20 @@ pub(super) fn drain(
                     snap.service
                 }
                 .min(snap.rank_cap);
+                let arrival_us = if ordered_udp && !download {
+                    *udp_uplink_arrival[id].get_or_insert_with(|| {
+                        snap.arrival_us.max(udp_arrival_delay_us(
+                            path.conn.rtt_hint().as_micros() as u64,
+                            path.conn.min_rtt_hint().as_micros() as u64,
+                            super::small_delivery::receiver_delay_us(path),
+                        ))
+                    })
+                } else {
+                    snap.arrival_us
+                };
                 let rank = path_completion_rank(
                     snap.probing,
-                    snap.arrival_us,
+                    arrival_us,
                     queued,
                     front.data.len() as u64,
                     rank_service,
@@ -3387,6 +3406,14 @@ mod tests {
             download_runway(20_000),
             24 * (PAYLOAD + HEADER_BYTES) as u64
         );
+    }
+
+    #[test]
+    fn udp_rank_prices_queueing_observed_at_the_receiver_once() {
+        assert_eq!(udp_arrival_delay_us(80_000, 80_000, 0), 40_000);
+        assert_eq!(udp_arrival_delay_us(106_000, 80_000, 19_000), 66_000);
+        assert_eq!(udp_arrival_delay_us(106_000, 80_000, 35_000), 75_000);
+        assert_eq!(udp_arrival_delay_us(70_000, 80_000, 0), 35_000);
     }
 
     #[test]
