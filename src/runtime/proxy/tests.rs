@@ -1420,6 +1420,22 @@ async fn client_rtt_excludes_a_far_relay_for_near_socks_but_admits_five_for_far_
     let (d, _d) = start(root, "d", Some(a), true).await;
     let (far, _far) = start(root, "far", Some(a), true).await;
     let identity = identity(root, "latency-client");
+    // The last server is already listening, but some relays may still be
+    // waiting for the membership exchange that makes it an eligible exit.
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let mut ready = true;
+            for peer in [a, b, c, d, far] {
+                ready &= identity.status(peer).await.unwrap().directly_live_peers == 4;
+            }
+            if ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("five server membership did not converge");
     let nodes = vec![
         node("a", a),
         node("b", b),
@@ -1462,7 +1478,12 @@ async fn client_rtt_excludes_a_far_relay_for_near_socks_but_admits_five_for_far_
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("exit {exit} did not authenticate {count} paths"));
+        .unwrap_or_else(|_| {
+            panic!(
+                "exit {exit} did not authenticate {count} paths: {:?}",
+                pool.transport_snapshot(&normal(exit)),
+            )
+        });
     }
     async fn download(listen: SocketAddr, bytes: usize) {
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
