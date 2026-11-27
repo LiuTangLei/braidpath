@@ -2502,8 +2502,7 @@ async fn sender_with_inputs(
                 policy.rate
             });
         }
-        let udp_recovery_pending = metrics.direction == stats::RETURN
-            && mixed_writes.is_none()
+        let udp_recovery_pending = mixed_writes.is_none()
             && paths.iter().any(|path| {
                 native_credit[usize::from(path.id)]
                     .udp_recovery_rate()

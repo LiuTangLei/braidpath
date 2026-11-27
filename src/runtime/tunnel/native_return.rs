@@ -348,6 +348,7 @@ struct DownloadPace {
     idle_since: Option<u64>,
     last_udp_delivery: Option<(u64, u64)>,
     delivery_limited_recovery: bool,
+    upstream_udp_standing: bool,
 }
 
 impl DownloadPace {
@@ -410,6 +411,10 @@ impl DownloadPace {
         // establish a bulk transfer even when the TCP writer is unused.
         let udp_bulk =
             sample.udp_retained >= 2 * PAYLOAD as u64 && sample.udp_acked >= COLD_BULK_MIN_BYTES;
+        let udp_queue_budget = (sample.min_rtt_us / 2).max(75_000);
+        if sample.queued_us < udp_queue_budget / 2 {
+            self.upstream_udp_standing = false;
+        }
         if retained < 2 * PAYLOAD as u64 || (!udp_bulk && written < INITIAL_SEND_WINDOW) {
             self.start = None;
             self.recovery_start = None;
@@ -449,6 +454,7 @@ impl DownloadPace {
             // Upstream TCP continues to use Quinn's own controller. A
             // connection-wide UDP cap must not follow a switch to TCP bulk.
             if delivered >= 2 * PAYLOAD as u64 {
+                self.upstream_udp_standing = false;
                 self.start = Some(sample);
                 return self.limit.take().map(|_| None);
             }
@@ -462,13 +468,13 @@ impl DownloadPace {
         let service = delivered.saturating_mul(1_000_000) / elapsed;
         // Allow packet headers and occasional retransmissions. After the path
         // settles, probe for capacity using the same qualified delivery sample.
-        let udp_queue_budget = (sample.min_rtt_us / 2).max(75_000);
         let next = if qualified_udp
             && start.queued_us >= udp_queue_budget
             && sample.queued_us >= udp_queue_budget
         {
             // Healthy ACK progress can coexist with a deep queue. Use the
             // demonstrated service until the accumulated flight drains.
+            self.upstream_udp_standing = sample.udp_only;
             let ceiling = (service.saturating_mul(7) / 8).max(1);
             let limit = self.limit.map_or(ceiling, |limit| limit.min(ceiling));
             if self.limit != Some(limit) {
@@ -725,8 +731,7 @@ fn path_completion_rank(
 
 impl Credit {
     pub(super) fn udp_recovery_rate(&self) -> Option<u64> {
-        self.download_pace
-            .delivery_limited_recovery
+        (self.download_pace.delivery_limited_recovery || self.download_pace.upstream_udp_standing)
             .then_some(self.download_pace.limit)
             .flatten()
     }
@@ -2586,6 +2591,7 @@ mod tests {
         sample.sent += 160;
         sample.lost += 25;
         assert_eq!(pace.observe(sample, 340_000, busy, 0), Some(None));
+        assert!(!pace.upstream_udp_standing);
         sample.at += 250_000;
         sample.acked += 120_000;
         sample.sent += 160;
