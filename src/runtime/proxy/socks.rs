@@ -131,10 +131,12 @@ struct RouteEntry {
 
 impl RouteEntry {
     fn enqueue(&self, payload: &[u8]) -> bool {
-        let limit = match payload.len() {
-            ..=UDP_SHORT_PACKET_BYTES => UDP_SHORT_QUEUE,
-            ..=UDP_BURST_PACKET_BYTES => UDP_QUEUE,
-            _ => UDP_LARGE_QUEUE,
+        let limit = if payload.len() <= UDP_SHORT_PACKET_BYTES {
+            UDP_SHORT_QUEUE
+        } else if payload.len() <= UDP_BURST_PACKET_BYTES {
+            UDP_QUEUE
+        } else {
+            UDP_LARGE_QUEUE
         };
         if self.send.capacity() <= UDP_SHORT_QUEUE - limit {
             return false;
