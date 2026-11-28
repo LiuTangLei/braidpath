@@ -23,7 +23,7 @@ const EARLY_INITIAL_LIMIT: usize = 16 * 1024;
 /// release resources faster than long-lived VPN/QUIC destinations.
 const SHORT_UDP_IDLE: Duration = Duration::from_secs(15);
 const BULK_FLOW_PACKETS: u64 = 4;
-const LAZY_RECV_BUF_PACKETS: u64 = 32;
+pub(super) const LAZY_RECV_BUF_PACKETS: u64 = 32;
 
 fn idle_limit(port: u16, packets: u64) -> Duration {
     if matches!(port, 53 | 123) || packets <= BULK_FLOW_PACKETS {
@@ -153,7 +153,7 @@ fn request_recv_buffer(
     }
 }
 
-fn enlarge_recv_buffer(socket: socket2::SockRef<'_>) {
+pub(super) fn enlarge_recv_buffer(socket: socket2::SockRef<'_>) {
     let requested = request_recv_buffer(
         ORDERED_RECV_BUFFER_BYTES,
         MIN_ORDERED_RECV_BUFFER_BYTES,

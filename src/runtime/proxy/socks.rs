@@ -155,6 +155,7 @@ async fn udp(mut tcp: TcpStream, pool: Arc<Pool>, key: &SessionKey, port: u16) -
     let mut ordered = HashMap::<Address, RouteEntry>::new();
     let mut ordered_drops = 0u64;
     let mut ordered_evictions = 0u64;
+    let mut received_packets = 0u64;
     let mut bytes = vec![0; 65_536];
     let mut closed = [0; 1];
     let mut maintenance = tokio::time::interval(Duration::from_secs(5));
@@ -189,6 +190,10 @@ async fn udp(mut tcp: TcpStream, pool: Arc<Pool>, key: &SessionKey, port: u16) -
                     continue;
                 }
                 let Ok((address, payload)) = packet(&bytes[3..n]).await else { continue; };
+                received_packets += 1;
+                if received_packets == super::ordered_udp::LAZY_RECV_BUF_PACKETS {
+                    super::ordered_udp::enlarge_recv_buffer(socket2::SockRef::from(&relay.socket));
+                }
                 let now = Instant::now();
                 *relay.source.lock().expect("SOCKS UDP source") = Some(from);
                 if ordered.get(&address).is_none_or(|entry| entry.send.is_closed()) {
