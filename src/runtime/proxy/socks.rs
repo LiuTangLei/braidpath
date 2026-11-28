@@ -116,10 +116,12 @@ impl Relay {
     }
 }
 
+const UDP_SHORT_QUEUE: usize = 256;
 const UDP_QUEUE: usize = 128;
 const UDP_LARGE_QUEUE: usize = 64;
-// Let MTU-sized bursts use the extra slots without doubling the worst-case
-// buffering of large reassembled UDP messages.
+// Reserve additional slots for small datagrams ahead of the tunnel without
+// increasing the occupancy limits for MTU-sized or reassembled datagrams.
+const UDP_SHORT_PACKET_BYTES: usize = 256;
 const UDP_BURST_PACKET_BYTES: usize = 1536;
 
 struct RouteEntry {
@@ -129,9 +131,12 @@ struct RouteEntry {
 
 impl RouteEntry {
     fn enqueue(&self, payload: &[u8]) -> bool {
-        if payload.len() > UDP_BURST_PACKET_BYTES
-            && self.send.capacity() <= UDP_QUEUE - UDP_LARGE_QUEUE
-        {
+        let limit = match payload.len() {
+            ..=UDP_SHORT_PACKET_BYTES => UDP_SHORT_QUEUE,
+            ..=UDP_BURST_PACKET_BYTES => UDP_QUEUE,
+            _ => UDP_LARGE_QUEUE,
+        };
+        if self.send.capacity() <= UDP_SHORT_QUEUE - limit {
             return false;
         }
         let Ok(slot) = self.send.try_reserve() else {
@@ -207,7 +212,7 @@ async fn udp(mut tcp: TcpStream, pool: Arc<Pool>, key: &SessionKey, port: u16) -
                         ordered.remove(&oldest);
                         ordered_evictions += 1;
                     }
-                    let (send, recv) = mpsc::channel(UDP_QUEUE);
+                    let (send, recv) = mpsc::channel(UDP_SHORT_QUEUE);
                     ordered.insert(address.clone(), RouteEntry { send, last_used: now });
                     let pool = pool.clone();
                     let relay = relay.clone();
@@ -235,7 +240,7 @@ mod tests {
 
     #[test]
     fn udp_queue_accepts_a_short_burst_while_retaining_its_large_packet_limit() {
-        let (send, mut receive) = mpsc::channel(UDP_QUEUE);
+        let (send, mut receive) = mpsc::channel(UDP_SHORT_QUEUE);
         let route = RouteEntry {
             send,
             last_used: Instant::now(),
@@ -245,15 +250,26 @@ mod tests {
             assert!(route.enqueue(&large));
         }
         assert!(!route.enqueue(&large));
-        for sequence in 0..11 {
-            assert!(route.enqueue(&[sequence; 88]));
+        let mtu = vec![0; UDP_BURST_PACKET_BYTES];
+        for _ in UDP_LARGE_QUEUE..UDP_QUEUE {
+            assert!(route.enqueue(&mtu));
         }
+        assert!(!route.enqueue(&mtu));
+        for sequence in UDP_QUEUE..UDP_SHORT_QUEUE {
+            assert!(route.enqueue(&[sequence as u8; 88]));
+        }
+        assert!(!route.enqueue(&[0; 88]));
+
         for _ in 0..UDP_LARGE_QUEUE {
             assert_eq!(receive.try_recv().unwrap(), large);
         }
-        for sequence in 0..11 {
-            assert_eq!(receive.try_recv().unwrap(), [sequence; 88]);
+        for _ in UDP_LARGE_QUEUE..UDP_QUEUE {
+            assert_eq!(receive.try_recv().unwrap(), mtu);
+        }
+        for sequence in UDP_QUEUE..UDP_SHORT_QUEUE {
+            assert_eq!(receive.try_recv().unwrap(), [sequence as u8; 88]);
         }
         assert!(receive.try_recv().is_err());
+        assert!(route.enqueue(&mtu));
     }
 }
