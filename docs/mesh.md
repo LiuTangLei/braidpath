@@ -151,9 +151,11 @@ the exit RTT. If the exit's RTT is unavailable, the nearest measured member
 sets the threshold. The limit counts the direct exit and admitted relays,
 so a fast exit can use fewer paths than requested while a farther exit can
 include the same nearby relays. For example, `--paths 5` permits the selected
-exit and four qualifying relays. A clearly slower relay is removed when new
-measurements show it exceeds that exit's threshold. Discovery and RTT probes
-can still reach other members without assigning them SOCKS5 traffic.
+exit and four qualifying relays. RTT probes are used to admit new entrances.
+An existing relay can stay connected under a slow control probe while its data
+path reports fresh health, and the data scheduler continues choosing paths
+using transport measurements. Discovery and RTT probes can reach other members
+without assigning them SOCKS5 traffic.
 
 Ordinary SOCKS5 prewarms exits in the lowest RTT tier and starts other
 exits on first use. Relay entrances are allocated

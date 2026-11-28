@@ -818,7 +818,10 @@ impl Directory {
                             if let Some(recovery) = &mut self.recovery {
                                 recovery.note_control_success();
                             }
-                            if self.current(&allocation) && self.leases.len() < self.limit - 1 {
+                            if self.current(&allocation)
+                                && self.relay_latency_allowed(&allocation.node) != Some(false)
+                                && self.leases.len() < self.limit - 1
+                            {
                                 let node = allocation.node;
                                 self.leases.insert(node.id.clone(), ClientLease {
                                     node, reply, renewed: Instant::now(),
@@ -904,7 +907,6 @@ impl Directory {
 
     fn current(&self, allocation: &Allocation) -> bool {
         self.selected == allocation.exit
-            && self.relay_latency_allowed(&allocation.node) != Some(false)
             && self
                 .requests
                 .get(&allocation.node.id)
@@ -1203,12 +1205,40 @@ impl Directory {
     }
 
     fn retire_slow_relays(&mut self) -> Vec<Allocation> {
+        let Some(latencies) = &self.latencies else {
+            return Vec::new();
+        };
+        let latencies = latencies.borrow();
+        let health = self.health.borrow();
+        let fresh = health.checked.elapsed() < Duration::from_secs(2);
         let slow: Vec<_> = self
             .requests
             .values()
-            .filter(|request| self.relay_latency_allowed(&request.node) == Some(false))
+            .filter(|request| {
+                if latencies.accepts(&self.selected, &request.node, &self.nodes) != Some(false) {
+                    return false;
+                }
+                // A directory probe can share the queue of a busy data path.
+                // Keep an established entrance while its transport is healthy.
+                let live = fresh
+                    && self
+                        .leases
+                        .get(&request.node.id)
+                        .is_some_and(|lease| health.addresses.contains(&lease.reply.address));
+                if live {
+                    tracing::debug!(
+                        relay = %request.node.id,
+                        exit_rtt_ms = ?latencies.rtt(&self.selected).map(|rtt| rtt.as_millis()),
+                        relay_rtt_ms = ?latencies.rtt(&request.node).map(|rtt| rtt.as_millis()),
+                        "retained live relay after slow client RTT probe"
+                    );
+                }
+                !live
+            })
             .map(|request| request.node.id.clone())
             .collect();
+        drop(health);
+        drop(latencies);
         slow.into_iter()
             .filter_map(|id| {
                 self.leases.remove(&id);
@@ -1404,6 +1434,83 @@ async fn renew(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn slow_control_probe_leaves_live_relay_and_its_renewal_intact() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("identity");
+        transport::initialize(&dir, NAME).unwrap();
+        let exit = Node {
+            id: "exit".into(),
+            alternate: None,
+            incarnation: 0,
+            address: "127.0.0.1:10001".parse().unwrap(),
+        };
+        let relay = Node {
+            id: "relay".into(),
+            alternate: None,
+            incarnation: 0,
+            address: "127.0.0.1:10002".parse().unwrap(),
+        };
+        let address = "127.0.0.1:10003".parse().unwrap();
+        let (health_tx, health) = watch::channel(PathHealth {
+            checked: Instant::now(),
+            addresses: vec![exit.address, address],
+            samples: Vec::new(),
+        });
+        let nodes = vec![exit.clone(), relay.clone()];
+        let mut latencies = ClientLatencies::default();
+        latencies.update(
+            &nodes,
+            vec![
+                (exit.clone(), Duration::from_millis(40)),
+                (relay.clone(), Duration::from_millis(150)),
+            ],
+        );
+        let mut directory = Directory {
+            health,
+            latencies: Some(watch::channel(latencies).1),
+            control: Arc::new(Control::new(&dir.join("cert.pem"), false).unwrap()),
+            recovery: None,
+            auth: String::new(),
+            selected: exit.clone(),
+            direct: None,
+            cache: discovery::Cache::open(dir),
+            nodes: nodes.clone(),
+            known: nodes,
+            leases: BTreeMap::from([(
+                relay.id.clone(),
+                ClientLease {
+                    node: relay.clone(),
+                    reply: RelayReply {
+                        lease: "0".repeat(32),
+                        address,
+                    },
+                    renewed: Instant::now(),
+                },
+            )]),
+            requests: BTreeMap::new(),
+            limit: 2,
+            discovery_cursor: 0,
+            allocation_cursor: 0,
+            explorer: selection::Explorer::default(),
+        };
+        let renewal = directory.request_for(&relay);
+        assert_eq!(directory.relay_latency_allowed(&relay), Some(false));
+        assert!(directory.retire_slow_relays().is_empty());
+        assert!(directory.current(&renewal));
+        assert!(directory.addresses().contains(&address));
+
+        health_tx.send_replace(PathHealth {
+            checked: Instant::now() - Duration::from_secs(3),
+            addresses: vec![exit.address, address],
+            samples: Vec::new(),
+        });
+        assert_eq!(directory.retire_slow_relays().len(), 1);
+        assert!(!directory.current(&renewal));
+        assert!(!directory.addresses().contains(&address));
+    }
 
     #[test]
     fn unknown_or_partial_failure_does_not_discard_discovery_candidates() {
