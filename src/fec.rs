@@ -66,16 +66,15 @@ impl Shard {
     }
 }
 
-fn symbol(payload: &[u8]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(payload.len() + 2);
-    bytes.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-    bytes.extend_from_slice(payload);
-    bytes
-}
-
-fn xor_into(target: &mut Vec<u8>, source: &[u8]) {
-    target.resize(target.len().max(source.len()), 0);
-    for (dst, src) in target.iter_mut().zip(source) {
+fn xor_payload(target: &mut Vec<u8>, payload: &[u8]) {
+    target.resize(target.len().max(payload.len() + 2), 0);
+    for (dst, src) in target[..2]
+        .iter_mut()
+        .zip((payload.len() as u16).to_be_bytes())
+    {
+        *dst ^= src;
+    }
+    for (dst, src) in target[2..].iter_mut().zip(payload) {
         *dst ^= src;
     }
 }
@@ -124,7 +123,7 @@ impl Encoder {
             index: self.count,
             payload: payload.to_vec(),
         });
-        xor_into(&mut self.parity, &symbol(payload));
+        xor_payload(&mut self.parity, payload);
         self.count += 1;
         if self.count == self.k {
             out.extend(self.flush());
@@ -315,11 +314,10 @@ impl Decoder {
             let mut bytes = repair.1.clone();
             for (i, data) in self.data[..count].iter().enumerate() {
                 if let Some(data) = data {
-                    let input = symbol(data);
                     if weighted {
-                        dual::weighted_xor(&mut bytes, &input, (i + 1) as u8);
+                        dual::weighted_xor_payload(&mut bytes, data, (i + 1) as u8);
                     } else {
-                        xor_into(&mut bytes, &input);
+                        xor_payload(&mut bytes, data);
                     }
                 }
             }

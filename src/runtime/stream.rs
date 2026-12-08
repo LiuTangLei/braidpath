@@ -28,7 +28,8 @@ pub const MAX_STREAM_ID: u32 = ((1 << 27) - 1) | (1 << 28);
 const DATA_HEADER: usize = 10;
 pub const MAX_SEGMENT: usize = MAX_PAYLOAD - DATA_HEADER;
 /// Negotiated reliable carriers may amortize framing over larger chunks.
-pub(crate) const RELIABLE_PAYLOAD: usize = 32 * 1024 + DATA_HEADER;
+pub(crate) const RELIABLE_SEGMENT: usize = 32 * 1024;
+pub(crate) const RELIABLE_PAYLOAD: usize = RELIABLE_SEGMENT + DATA_HEADER;
 /// Both peers assume this window before the first acknowledgment.
 pub const INITIAL_WINDOW: u64 = 256 * 1024;
 /// A stream's flight plus the data held behind one hole while it is repaired,
@@ -53,10 +54,14 @@ const REORDER_BASE: f64 = 1.25;
 const REORDER_MAX: f64 = 2.0;
 const MAX_PTO: Duration = Duration::from_secs(2);
 const DEAD_AFTER: Duration = Duration::from_secs(30);
+/// A stalled native head may receive this many bounded rescue copies before
+/// QUIC's ordinary carrier recovery remains the sole owner.
+const HEAD_RESCUE_LIMIT: u8 = 3;
 /// Copies sent without a loss declaration may produce up to this many duplicate
 /// bytes that are not evidence of reordering.
-const EXPECTED_DUPLICATES_MAX: u64 = 2 * (RELIABLE_PAYLOAD - DATA_HEADER) as u64;
-/// A persistent SACK hole in a bulk flight may get one bounded extra copy.
+const EXPECTED_DUPLICATES_MAX: u64 =
+    HEAD_RESCUE_LIMIT as u64 * (RELIABLE_PAYLOAD - DATA_HEADER) as u64;
+/// A persistent SACK hole in a bulk flight may get bounded extra copies.
 /// Small tails already have their separate probe policy.
 const HEAD_PROBE_MIN_FLIGHT: u64 = 64 * 1024;
 
@@ -354,6 +359,8 @@ struct Segment {
     /// Backed-off deadline while stalled; otherwise timed from `sent_at`.
     deadline: Option<Instant>,
     probe_transmission: Option<u32>,
+    head_rescue_transmission: Option<u32>,
+    head_rescues: u8,
     local_retry_pending: bool,
     /// The native reliable writer owns recovery while its path is reachable.
     reliable: Option<Arc<AtomicBool>>,
@@ -503,6 +510,10 @@ impl Sender {
     /// Highest data offset the application has supplied.
     pub fn written(&self) -> u64 {
         self.written
+    }
+    /// True once the producer has formed its first data segment.
+    pub(crate) fn has_started_data(&self) -> bool {
+        self.next != 0
     }
     /// (next offset, retained segments, fresh timers, backed-off timers, ready losses).
     pub(crate) fn recovery_state(&self) -> (u64, usize, usize, usize, usize) {
@@ -662,6 +673,8 @@ impl Sender {
             stalls: 0,
             deadline: None,
             probe_transmission: None,
+            head_rescue_transmission: None,
+            head_rescues: 0,
             local_retry_pending: false,
             reliable: None,
         });
@@ -677,6 +690,13 @@ impl Sender {
         segment.transmissions += 1;
         if !probe && !local_retry {
             segment.network_transmissions += 1;
+            // mark_lost/split_for_payload may already have cleared the owner.
+            // Retire only native-rescue state, not a datagram repair's probe.
+            if segment.head_rescues != 0 {
+                segment.probe_transmission = None;
+                segment.head_rescue_transmission = None;
+                segment.head_rescues = 0;
+            }
         }
         let transmission = segment.transmissions;
         if probe {
@@ -810,6 +830,9 @@ impl Sender {
                 };
                 (t.tail_probe, t.head_copy, t.avoid_path, t.avoid_mask) =
                     (false, true, avoid_path, avoid_mask);
+                if avoid_path.is_some() {
+                    self.note_head_rescue(start, t.transmission);
+                }
                 return Some(t);
             }
         }
@@ -1000,7 +1023,16 @@ impl Sender {
     /// A transmission left the local queue without admission. Retransmit it
     /// unless a later transmission or an acknowledgment has superseded it.
     pub fn locally_dropped(&mut self, start: u64, transmission: u32) -> bool {
-        if self.pending_copies.remove(&(start, transmission)).is_some() {
+        let reliable_rescue = self.segments.get(&start).is_some_and(|segment| {
+            segment.reliable.is_some() && segment.head_rescue_transmission == Some(transmission)
+        });
+        if self.pending_copies.remove(&(start, transmission)).is_some() || reliable_rescue {
+            if reliable_rescue && self.clear_head_rescue(start, transmission) {
+                let now = Instant::now();
+                self.head_probe = None;
+                self.head_probe_due = false;
+                self.schedule_head_probe(now, false);
+            }
             return false;
         }
         if self.segments.get(&start).is_none_or(|s| {
@@ -1089,7 +1121,10 @@ impl Sender {
         let mut newest_sample: Option<Instant> = None;
         let mut path_samples: [Option<Instant>; MAX_PATHS] = [None; MAX_PATHS];
         for segment in delivered {
-            if segment.network_transmissions == 1 && segment.probe_transmission.is_none() {
+            if segment.network_transmissions == 1
+                && segment.probe_transmission.is_none()
+                && segment.head_rescues == 0
+            {
                 newest_sample =
                     Some(newest_sample.map_or(segment.sent_at, |at| at.max(segment.sent_at)));
                 if segment.path != UNKNOWN_PATH {
@@ -1141,6 +1176,7 @@ impl Sender {
         if self.needs_probe() {
             self.probe_at = Some(now);
         }
+        self.rearm_head_rescue(now);
         self.detect_losses(now);
         self.schedule_head_probe(now, small_udp_hole);
         Some((released, spurious))
@@ -1176,6 +1212,68 @@ impl Sender {
             && s.probe_transmission.is_none()
             && !self.lost.contains(&start))
         .then_some((start, s.end))
+    }
+
+    fn note_head_rescue(&mut self, start: u64, transmission: u32) {
+        let segment = self.segments.get_mut(&start).expect("head rescue segment");
+        segment.head_rescue_transmission = Some(transmission);
+        segment.head_rescues = segment.head_rescues.saturating_add(1);
+    }
+
+    fn head_rescue_retry_delay(&self, segment: &Segment) -> Duration {
+        let rtt = self
+            .transport_rtt
+            .iter()
+            .enumerate()
+            .filter(|(path, rtt)| *path != segment.path && !rtt.is_zero())
+            .map(|(_, rtt)| *rtt)
+            .min()
+            .unwrap_or_else(|| self.transport_rtt[segment.path].max(Duration::from_millis(100)));
+        rtt.mul_f64(2.0)
+            .clamp(Duration::from_millis(120), Duration::from_millis(300))
+    }
+
+    fn clear_head_rescue(&mut self, start: u64, transmission: u32) -> bool {
+        let Some(segment) = self.segments.get_mut(&start) else {
+            return false;
+        };
+        if segment.head_rescue_transmission != Some(transmission) {
+            return false;
+        }
+        if segment.probe_transmission == Some(transmission) {
+            segment.probe_transmission = None;
+        }
+        segment.head_rescue_transmission = None;
+        true
+    }
+
+    fn rearm_head_rescue(&mut self, now: Instant) {
+        let Some((&start, segment)) = self.segments.first_key_value() else {
+            return;
+        };
+        let Some(transmission) = segment.head_rescue_transmission else {
+            return;
+        };
+        if start != self.acked
+            || segment.reliable.is_none()
+            || segment.head_rescues >= HEAD_RESCUE_LIMIT
+            || self.lost.contains(&start)
+            || self.pending_copies.contains_key(&(start, transmission))
+        {
+            return;
+        }
+        let retry_at = self
+            .last_head_probe
+            .map(|at| at + self.head_rescue_retry_delay(segment));
+        if retry_at.is_some_and(|at| now < at) {
+            return;
+        }
+        if !self.clear_head_rescue(start, transmission) {
+            return;
+        }
+        self.head_probe = None;
+        self.head_probe_due = false;
+        self.schedule_head_probe(now, false);
     }
 
     /// The next transmit may use the mux reserve if it repairs a short piece
@@ -1340,6 +1438,7 @@ impl Sender {
         if start != self.acked
             || segment.network_transmissions != 1
             || segment.probe_transmission.is_some()
+            || segment.head_rescues >= HEAD_RESCUE_LIMIT
             || segment.path == UNKNOWN_PATH
             || self.lost.contains(&start)
             || (!overtaken && !is_reliable_tail)
@@ -1502,6 +1601,7 @@ impl Sender {
     }
     /// Returns true when a window or open probe became due.
     pub fn on_timeout(&mut self, now: Instant) -> bool {
+        self.rearm_head_rescue(now);
         self.detect_losses(now);
         let head =
             !self.head_probe_due && self.head_probe_deadline().is_some_and(|(_, at)| now >= at);
@@ -2892,9 +2992,12 @@ mod tests {
         );
         s.admitted(0, repair.transmission, 1, Duration::from_millis(50), loss);
         let deadline = s.next_deadline(loss);
+        let head_probe_clock = s.last_head_probe;
         assert!(s.has_transmit());
         let copy = s.poll_transmit(loss).unwrap();
         assert!(copy.head_copy && !copy.tail_probe && copy.start == 0);
+        assert_eq!(s.last_head_probe, head_probe_clock);
+        assert_eq!(s.segments[&0].head_rescues, 0);
         s.admitted(0, copy.transmission, 2, Duration::from_millis(10), loss);
         assert_eq!(
             s.next_deadline(loss),
@@ -3981,6 +4084,146 @@ mod tests {
         assert!(
             !spurious,
             "expected duplicate from rescued 32 KiB segment must not count as spurious"
+        );
+    }
+
+    fn stalled_native_head() -> (Sender, u64) {
+        let t0 = Instant::now();
+        let mut sender = Sender::new(false);
+        sender.push(&vec![9; 64 * 1024]);
+        let seg0 = sender.poll_transmit_reliable(t0, RELIABLE_PAYLOAD).unwrap();
+        let seg1 = sender
+            .poll_transmit_reliable(t0 + Duration::from_millis(1), RELIABLE_PAYLOAD)
+            .unwrap();
+        sender.admitted_reliable(
+            seg0.start,
+            seg0.transmission,
+            1,
+            Duration::from_millis(100),
+            t0,
+            Arc::new(AtomicBool::new(true)),
+        );
+        sender.admitted_reliable(
+            seg1.start,
+            seg1.transmission,
+            2,
+            Duration::from_millis(100),
+            t0 + Duration::from_millis(1),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let seg1_end = match &seg1.frame {
+            Frame::Data { data, .. } => seg1.start + data.len() as u64,
+            _ => unreachable!(),
+        };
+        sender.on_ack(
+            &Ack {
+                limit: INITIAL_WINDOW,
+                ranges: vec![(seg1.start, seg1_end)],
+                ..Default::default()
+            },
+            t0 + Duration::from_millis(110),
+        );
+        (sender, seg0.start)
+    }
+
+    #[test]
+    fn dropped_native_head_rescues_rearm_only_while_the_bound_remains() {
+        let (mut sender, head) = stalled_native_head();
+
+        for rescue_index in 1..=HEAD_RESCUE_LIMIT {
+            let (start, due) = sender.head_probe_deadline().expect("bounded rescue armed");
+            assert!(sender.on_timeout(due));
+            let rescue = sender
+                .poll_transmit_reliable(due, RELIABLE_PAYLOAD)
+                .expect("rescue copy");
+            assert_eq!(start, head);
+            assert!(rescue.head_copy);
+            assert_eq!(rescue.avoid_path, Some(1));
+            assert!(!sender.locally_dropped(rescue.start, rescue.transmission));
+            if rescue_index < HEAD_RESCUE_LIMIT {
+                assert!(
+                    sender.head_probe_deadline().is_some(),
+                    "a failed rescue must not strand the native head until DEAD_AFTER"
+                );
+            }
+        }
+        assert!(
+            sender.head_probe_deadline().is_none(),
+            "the stalled transmission cannot emit an unbounded copy stream"
+        );
+        assert_eq!(sender.segments[&head].head_rescues, HEAD_RESCUE_LIMIT);
+    }
+
+    #[test]
+    fn admitted_native_head_rescue_rearms_after_a_missing_business_ack() {
+        let (mut sender, head) = stalled_native_head();
+        let (_, first_due) = sender.head_probe_deadline().expect("first rescue");
+        sender.on_timeout(first_due);
+        let first = sender
+            .poll_transmit_reliable(first_due, RELIABLE_PAYLOAD)
+            .expect("first native rescue");
+        sender.admitted_reliable(
+            first.start,
+            first.transmission,
+            2,
+            Duration::from_millis(100),
+            first_due,
+            Arc::new(AtomicBool::new(true)),
+        );
+        sender.on_timeout(first_due + Duration::from_millis(260));
+        let (_, next_due) = sender
+            .head_probe_deadline()
+            .expect("admitted copy without ACK must re-arm");
+        assert!(
+            next_due >= first_due + Duration::from_millis(260)
+                && next_due <= first_due + Duration::from_millis(360)
+        );
+        assert!(sender.on_timeout(next_due));
+        let second = sender
+            .poll_transmit_reliable(next_due, RELIABLE_PAYLOAD)
+            .expect("second native rescue");
+        assert!(second.head_copy);
+        assert_eq!(second.start, head);
+        assert_eq!(second.avoid_path, Some(1));
+        assert_eq!(sender.segments[&head].head_rescues, 2);
+    }
+
+    #[test]
+    fn rearmed_native_rescue_does_not_sample_ambiguous_ack() {
+        let (mut sender, head) = stalled_native_head();
+        let (_, due) = sender.head_probe_deadline().unwrap();
+        sender.on_timeout(due);
+        let copy = sender
+            .poll_transmit_reliable(due, RELIABLE_PAYLOAD)
+            .unwrap();
+        sender.admitted_reliable(
+            copy.start,
+            copy.transmission,
+            2,
+            Duration::from_millis(100),
+            due,
+            Arc::new(AtomicBool::new(true)),
+        );
+        let at = due + Duration::from_millis(260);
+        sender.on_timeout(at);
+        assert!(sender.head_probe_deadline().is_some());
+        assert!(sender.segments[&head].probe_transmission.is_none());
+        let end = sender.segments[&head].end;
+        let before = sender.path_rtt[1].observed_max(at);
+        sender
+            .on_ack(
+                &Ack {
+                    cumulative: end,
+                    limit: INITIAL_WINDOW,
+                    ..Default::default()
+                },
+                at,
+            )
+            .unwrap();
+        assert_eq!(
+            sender.path_rtt[1].observed_max(at),
+            before,
+            "an ACK after a rescue cannot distinguish the original and its copy"
         );
     }
 

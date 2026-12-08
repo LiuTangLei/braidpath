@@ -16,6 +16,7 @@ use super::{
     proxy::{self, Destination},
 };
 use crate::runtime::{
+    stats::RETURN,
     stream::{self, Frame},
     wire::Record,
 };
@@ -2074,6 +2075,8 @@ impl Mux {
                 0
             }
             + 2 * self.payload_limit;
+        let ordinary_downlink =
+            self.native_return && self.game_events.is_none() && self.scope.direction == RETURN;
         while self.gauge.queued() < interactive_limit && idle < self.turns.len() {
             let id = self.turns.pop_front().expect("turn");
             self.turns.push_back(id);
@@ -2092,8 +2095,17 @@ impl Mux {
             }
             let before_splits = s.send.pmtu_splits;
             let reliable_rescue = self.native_return && s.send.head_probe_is_reliable();
-            let interactive = !reliable_rescue
-                && (s.send.written() - s.send.retained_from() <= INTERACTIVE_BYTES);
+            let buffered = s.send.written() - s.send.retained_from();
+            // One DATAGRAM exposes the first bytes of a medium response under
+            // bulk load. Once that segment is formed, move a full record of
+            // buffered data to H3 instead of building a long DATAGRAM prefix.
+            let short = if ordinary_downlink && !ordered_udp {
+                buffered < stream::RELIABLE_SEGMENT as u64
+                    || (buffered <= INTERACTIVE_BYTES && !s.send.has_started_data())
+            } else {
+                buffered <= INTERACTIVE_BYTES
+            };
+            let interactive = !reliable_rescue && short;
             let transmit = if self.native_return && !interactive {
                 s.send.poll_transmit_reliable(now, self.payload_limit)
             } else {
@@ -3998,9 +4010,14 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn native_bulk_keeps_large_frames_while_short_responses_fit_the_bypass_lane() {
-        for direction in [stats::RETURN, stats::FORWARD] {
+        for (direction, game_mode) in [
+            (stats::RETURN, false),
+            (stats::FORWARD, false),
+            (stats::RETURN, true),
+        ] {
             let mut policy = proxy_policy();
             policy.native_return = true;
+            policy.game_mode = game_mode;
             let scope = stats::Metrics::new("peer").scope("native-mixed", direction);
             let mut mux = Mux::new(
                 Listeners::default(),
@@ -4009,7 +4026,7 @@ mod tests {
                 scope.clone(),
             );
             mux.set_payload_limit(stream::RELIABLE_PAYLOAD);
-            for (id, size) in [(1, 8192), (2, 128 * 1024)] {
+            for (id, size) in [(1, 8192), (2, 128 * 1024), (3, stream::RELIABLE_SEGMENT)] {
                 assert!(mux.open(id, false));
                 mux.streams.get_mut(&id).unwrap().send.push(&vec![7; size]);
             }
@@ -4024,23 +4041,45 @@ mod tests {
                 },
                 Instant::now(),
             );
-            let mut small = false;
-            let mut bulk = false;
+            let ordinary_downlink = direction == stats::RETURN && !game_mode;
+            let mut seen = 0u8;
+            let mut medium_segments = Vec::new();
             while let Ok(item) = rx.try_recv() {
-                if item.record.flow == stream::data_flow(1) {
-                    assert!(item.record.payload.len() <= crate::runtime::MAX_PAYLOAD);
-                    assert!(item.hold.as_ref().unwrap().interactive());
-                    small = true;
-                } else {
+                let id = stream::stream_id(item.record.flow).unwrap();
+                let interactive = item.hold.as_ref().unwrap().interactive();
+                if id == 3 && ordinary_downlink {
+                    let Frame::Data { offset, data, .. } =
+                        Frame::decode(&item.record.payload).unwrap()
+                    else {
+                        panic!("expected a response data segment");
+                    };
+                    medium_segments.push((offset, data.len(), interactive));
+                } else if id == 2 {
+                    assert!(!interactive);
                     assert_eq!(item.record.payload.len(), stream::RELIABLE_PAYLOAD);
-                    assert!(!item.hold.as_ref().unwrap().interactive());
-                    bulk = true;
+                } else {
+                    assert!(interactive);
+                    assert!(item.record.payload.len() <= crate::runtime::MAX_PAYLOAD);
                 }
+                seen |= 1 << id;
             }
-            assert!(
-                small && bulk,
-                "both carriers must retain producer progress for {direction}"
+            assert_eq!(
+                seen, 0b1110,
+                "all responses must make progress for {direction}"
             );
+            if ordinary_downlink {
+                assert_eq!(
+                    medium_segments,
+                    [
+                        (0, stream::MAX_SEGMENT, true),
+                        (
+                            stream::MAX_SEGMENT as u64,
+                            stream::RELIABLE_SEGMENT - stream::MAX_SEGMENT,
+                            false,
+                        )
+                    ]
+                );
+            }
         }
     }
 

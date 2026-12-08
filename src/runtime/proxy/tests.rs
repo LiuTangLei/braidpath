@@ -13,6 +13,53 @@ fn normal(exit: &str) -> SessionKey {
     SessionKey::new(exit, SessionMode::Normal)
 }
 
+fn test_pool(
+    identity: mesh::ClientIdentity,
+    nodes: Vec<mesh::Node>,
+    sessions: Vec<SessionKey>,
+) -> Arc<client::Pool> {
+    client::Pool::new(identity, nodes, sessions, None).unwrap()
+}
+
+async fn wait_discovered(pool: &client::Pool, exit: &str, count: usize, seconds: u64) {
+    timeout(Duration::from_secs(seconds), async {
+        while pool.test_addresses(&normal(exit)).await.len() < count {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn prepare_paths(
+    pool: &client::Pool,
+    exit: &str,
+    count: usize,
+) -> std::result::Result<(), tokio::time::error::Elapsed> {
+    pool.prepare_stream(&normal(exit)).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while pool.transport_snapshot(&normal(exit)).len() != count {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+}
+
+async fn associate_udp(listen: SocketAddr, udp: &UdpSocket) -> (TcpStream, SocketAddr) {
+    let (control, status, bound) = socks(listen, UDP, Address::Ip(udp.local_addr().unwrap())).await;
+    assert_eq!(status, 0);
+    let Address::Ip(bound) = bound else { panic!() };
+    (control, bound)
+}
+
+async fn echo_datagrams(socket: UdpSocket, capacity: usize) {
+    let mut bytes = vec![0; capacity];
+    loop {
+        let (n, peer) = socket.recv_from(&mut bytes).await.unwrap();
+        socket.send_to(&bytes[..n], peer).await.unwrap();
+    }
+}
+
 struct Task<T>(tokio::task::JoinHandle<T>);
 impl<T> Drop for Task<T> {
     fn drop(&mut self) {
@@ -268,13 +315,11 @@ async fn separate_tcp_listeners_pin_exits_half_close_and_share_connections() {
     let (a, _a, metrics_a) = start_metered(root, "a", None, true).await;
     let (b, _b) = start(root, "b", Some(a), true).await;
     let identity = identity(root, "client");
-    let pool = client::Pool::new(
+    let pool = test_pool(
         identity.clone(),
         vec![node("a", a), node("b", b)],
         vec![normal("a"), normal("b")],
-        None,
-    )
-    .unwrap();
+    );
     let (listen_a, _listen_a) = local_listener(pool.clone(), "a").await;
     let (listen_b, _listen_b) = local_listener(pool.clone(), "b").await;
     let (target, _echo) = echo().await;
@@ -338,13 +383,7 @@ async fn socks_tcp_negotiates_larger_records_without_changing_byte_budgets() {
     let root = tempfile::tempdir().unwrap();
     let (at, _server, metrics) = start_metered(root.path(), "a", None, true).await;
     let identity = identity(root.path(), "large-stream-client");
-    let pool = client::Pool::new(
-        identity.clone(),
-        vec![node("a", at)],
-        vec![normal("a")],
-        None,
-    )
-    .unwrap();
+    let pool = test_pool(identity.clone(), vec![node("a", at)], vec![normal("a")]);
     let (listen, _listener) = local_listener(pool.clone(), "a").await;
     let (target, _echo) = echo().await;
     let (mut tcp, status, _) = socks(listen, TCP, Address::Ip(target)).await;
@@ -401,13 +440,7 @@ async fn default_ordered_udp_carries_arbitrary_ports_and_large_datagrams_over_ag
     let root = tempfile::tempdir().unwrap();
     let (at, _server) = start(root.path(), "a", None, true).await;
     let identity = identity(root.path(), "client");
-    let pool = client::Pool::new(
-        identity.clone(),
-        vec![node("a", at)],
-        vec![normal("a")],
-        None,
-    )
-    .unwrap();
+    let pool = test_pool(identity.clone(), vec![node("a", at)], vec![normal("a")]);
     let first_target = udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let second_target = udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let targets = [
@@ -416,27 +449,11 @@ async fn default_ordered_udp_carries_arbitrary_ports_and_large_datagrams_over_ag
     ];
     let mut echoes = tokio::task::JoinSet::new();
     for echo in [first_target, second_target] {
-        echoes.spawn(async move {
-            let mut bytes = vec![0; 65_536];
-            loop {
-                let (n, source) = echo.recv_from(&mut bytes).await.unwrap();
-                echo.send_to(&bytes[..n], source).await.unwrap();
-            }
-        });
+        echoes.spawn(echo_datagrams(echo, 65_536));
     }
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let listen = listener.local_addr().unwrap();
-    let _listener = Task(tokio::spawn(client::listen(
-        listener,
-        pool,
-        normal("a"),
-        Arc::new(Semaphore::new(2)),
-        false,
-    )));
+    let (listen, _listener) = local_listener_capacity(pool, "a", 2).await;
     let udp = udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
-    let (control, status, bound) = socks(listen, UDP, Address::Ip(udp.local_addr().unwrap())).await;
-    assert_eq!(status, 0);
-    let Address::Ip(bound) = bound else { panic!() };
+    let (control, bound) = associate_udp(listen, &udp).await;
     let mut response = vec![0; 65_536];
     for (target, sizes) in [
         (targets[0], &[0, 60_000, 1_470][..]),
@@ -476,26 +493,10 @@ async fn ordered_udp_handles_domain_refusal_and_releases_resources() {
     let (at, _server, metrics) = start_metered(root.path(), "a", None, false).await;
     let identity = identity(root.path(), "client");
     // Refused ordered destination (private address when allow_private=false) must release server resources.
-    let pool = client::Pool::new(
-        identity.clone(),
-        vec![node("a", at)],
-        vec![normal("a")],
-        None,
-    )
-    .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let listen = listener.local_addr().unwrap();
-    let _listener = Task(tokio::spawn(client::listen(
-        listener,
-        pool,
-        normal("a"),
-        Arc::new(Semaphore::new(4)),
-        false,
-    )));
+    let pool = test_pool(identity.clone(), vec![node("a", at)], vec![normal("a")]);
+    let (listen, _listener) = local_listener_capacity(pool, "a", 4).await;
     let udp = udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
-    let (control, status, bound) = socks(listen, UDP, Address::Ip(udp.local_addr().unwrap())).await;
-    assert_eq!(status, 0);
-    let Address::Ip(bound) = bound else { panic!() };
+    let (control, bound) = associate_udp(listen, &udp).await;
     let mut refused = vec![0, 0, 0];
     Address::Domain("localhost".into(), 4500).encode(&mut refused);
     refused.extend_from_slice(b"blocked");
@@ -528,35 +529,13 @@ async fn ordered_udp_supports_domain_and_reopens_after_peer_close() {
     let root = tempfile::tempdir().unwrap();
     let (at, _server) = start(root.path(), "a", None, true).await;
     let identity = identity(root.path(), "client");
-    let pool = client::Pool::new(
-        identity.clone(),
-        vec![node("a", at)],
-        vec![normal("a")],
-        None,
-    )
-    .unwrap();
+    let pool = test_pool(identity.clone(), vec![node("a", at)], vec![normal("a")]);
     let echo_sock = udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let echo_port = echo_sock.local_addr().unwrap().port();
-    let _echo = Task(tokio::spawn(async move {
-        let mut bytes = vec![0; 4096];
-        loop {
-            let (n, source) = echo_sock.recv_from(&mut bytes).await.unwrap();
-            echo_sock.send_to(&bytes[..n], source).await.unwrap();
-        }
-    }));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let listen = listener.local_addr().unwrap();
-    let _listener = Task(tokio::spawn(client::listen(
-        listener,
-        pool,
-        normal("a"),
-        Arc::new(Semaphore::new(4)),
-        false,
-    )));
+    let _echo = Task(tokio::spawn(echo_datagrams(echo_sock, 4096)));
+    let (listen, _listener) = local_listener_capacity(pool, "a", 4).await;
     let udp = udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
-    let (control, status, bound) = socks(listen, UDP, Address::Ip(udp.local_addr().unwrap())).await;
-    assert_eq!(status, 0);
-    let Address::Ip(bound) = bound else { panic!() };
+    let (control, bound) = associate_udp(listen, &udp).await;
     let mut request = vec![0, 0, 0];
     Address::Domain("localhost".into(), echo_port).encode(&mut request);
     request.extend_from_slice(b"domain-ordered");
@@ -581,28 +560,18 @@ async fn separate_udp_listeners_pin_exits_fragment_and_release_independently() {
     let (at, _server) = start(root, "a", None, true).await;
     let (b, _server_b) = start(root, "b", Some(at), true).await;
     let identity = identity(root, "client");
-    let pool = client::Pool::new(
+    let pool = test_pool(
         identity.clone(),
         vec![node("a", at), node("b", b)],
         vec![normal("a"), normal("b")],
-        None,
-    )
-    .unwrap();
+    );
     let (listen, _listen) = local_listener(pool.clone(), "a").await;
     let (listen_b, _listen_b) = local_listener(pool, "b").await;
     let echo = udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let target = echo.local_addr().unwrap();
-    let _echo = Task(tokio::spawn(async move {
-        let mut b = vec![0; 65_536];
-        loop {
-            let (n, p) = echo.recv_from(&mut b).await.unwrap();
-            echo.send_to(&b[..n], p).await.unwrap();
-        }
-    }));
+    let _echo = Task(tokio::spawn(echo_datagrams(echo, 65_536)));
     let udp = udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
-    let (tcp, status, bound) = socks(listen, UDP, Address::Ip(udp.local_addr().unwrap())).await;
-    assert_eq!(status, 0);
-    let Address::Ip(bound) = bound else { panic!() };
+    let (tcp, bound) = associate_udp(listen, &udp).await;
     let mut reply = vec![0; 65_536];
     for size in [0, 1472, 4096, 60_000] {
         let data: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
@@ -645,12 +614,7 @@ async fn separate_udp_listeners_pin_exits_fragment_and_release_independently() {
         0
     );
     let udp_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let (tcp_b, status, bound_b) =
-        socks(listen_b, UDP, Address::Ip(udp_b.local_addr().unwrap())).await;
-    assert_eq!(status, 0);
-    let Address::Ip(bound_b) = bound_b else {
-        panic!()
-    };
+    let (tcp_b, bound_b) = associate_udp(listen_b, &udp_b).await;
     drop(tcp);
     empty(&identity, at).await;
     // Closing a's association must leave b's socket and exit usable.
@@ -676,13 +640,7 @@ async fn private_destination_and_unsupported_command_are_rejected() {
     let root = root.path();
     let (at, _server) = start(root, "a", None, false).await;
     let identity = identity(root, "client");
-    let pool = client::Pool::new(
-        identity.clone(),
-        vec![node("a", at)],
-        vec![normal("a")],
-        None,
-    )
-    .unwrap();
+    let pool = test_pool(identity.clone(), vec![node("a", at)], vec![normal("a")]);
     let (listen, _listen) = local_listener(pool, "a").await;
     let (target, _echo) = echo().await;
     for address in [
@@ -702,13 +660,7 @@ async fn tcp_connect_failure_is_reported_before_socks_success() {
     let root = tempfile::tempdir().unwrap();
     let (at, _server) = start(root.path(), "a", None, true).await;
     let identity = identity(root.path(), "connect-failure-client");
-    let pool = client::Pool::new(
-        identity.clone(),
-        vec![node("a", at)],
-        vec![normal("a")],
-        None,
-    )
-    .unwrap();
+    let pool = test_pool(identity.clone(), vec![node("a", at)], vec![normal("a")]);
     let (listen, _listener) = local_listener(pool.clone(), "a").await;
     let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = unused.local_addr().unwrap();
@@ -751,13 +703,7 @@ async fn aggregate_proxy_rejects_bad_credentials_and_wrong_exit_before_target_co
     let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target_address = target.local_addr().unwrap();
     for (client_identity, exit) in [(bad, "a"), (valid.clone(), "wrong")] {
-        let pool = client::Pool::new(
-            client_identity,
-            vec![node(exit, at)],
-            vec![normal(exit)],
-            None,
-        )
-        .unwrap();
+        let pool = test_pool(client_identity, vec![node(exit, at)], vec![normal(exit)]);
         let (listen, listener) = local_listener(pool.clone(), exit).await;
         let (_, status, _) = timeout(
             Duration::from_secs(8),
@@ -814,7 +760,7 @@ async fn aggregate_proxy_requires_the_advertised_stream_capability() {
             .iter()
             .any(|f| f == "proxy-stream-v3")
     );
-    let pool = client::Pool::new(identity, vec![node("a", at)], vec![normal("a")], None).unwrap();
+    let pool = test_pool(identity, vec![node("a", at)], vec![normal("a")]);
     let (listen, _listener) = local_listener(pool.clone(), "a").await;
     let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (_, code, _) = timeout(
@@ -865,13 +811,11 @@ async fn failed_exit_never_falls_back_and_other_listener_keeps_serving() {
     let (a, server_a) = start(root, "a", None, true).await;
     let (b, _server_b) = start(root, "b", Some(a), true).await;
     let identity = identity(root, "client");
-    let pool = client::Pool::new(
+    let pool = test_pool(
         identity.clone(),
         vec![node("a", a), node("b", b)],
         vec![normal("a"), normal("b")],
-        None,
-    )
-    .unwrap();
+    );
     let (listen_a, _listener_a) = local_listener(pool.clone(), "a").await;
     let (listen_b, _listener_b) = local_listener(pool, "b").await;
     let (target, _echo) = echo().await;
@@ -936,20 +880,12 @@ async fn one_tcp_connection_uses_multiple_servers_and_survives_a_relay_stopping(
     let (b, relay_b, _mb) = start_metered(root, "b", Some(a), true).await;
     let (c, _c, _mc) = start_metered(root, "c", Some(a), true).await;
     let identity = identity(root, "bond-client");
-    let pool = client::Pool::new(
+    let pool = test_pool(
         identity.clone(),
         vec![node("a", a), node("b", b), node("c", c)],
         vec![normal("a")],
-        None,
-    )
-    .unwrap();
-    timeout(Duration::from_secs(5), async {
-        while pool.test_addresses(&normal("a")).await.len() < 3 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    );
+    wait_discovered(&pool, "a", 3, 5).await;
     let (listen, _listener) = local_listener(pool.clone(), "a").await;
     let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = target.local_addr().unwrap();
@@ -1027,13 +963,7 @@ async fn aggregate_client_reset_reclaims_tcp_and_payload_resources() {
     let root = root.path();
     let (a, _server) = start(root, "a", None, true).await;
     let identity = identity(root, "reset-client");
-    let pool = client::Pool::new(
-        identity.clone(),
-        vec![node("a", a)],
-        vec![normal("a")],
-        None,
-    )
-    .unwrap();
+    let pool = test_pool(identity.clone(), vec![node("a", a)], vec![normal("a")]);
     let (listen, _listener) = local_listener(pool, "a").await;
     let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = target.local_addr().unwrap();
@@ -1084,13 +1014,7 @@ async fn data_blackhole_is_quarantined_and_rejoins_the_same_tcp_flow_after_recov
     let root = root.path();
     let (a, _server, server_metrics) = start_metered(root, "a", None, true).await;
     let identity = identity(root, "blackhole-client");
-    let pool = client::Pool::new(
-        identity.clone(),
-        vec![node("a", a)],
-        vec![normal("a")],
-        None,
-    )
-    .unwrap();
+    let pool = test_pool(identity.clone(), vec![node("a", a)], vec![normal("a")]);
     let front = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let via = front.local_addr().unwrap();
     let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1213,20 +1137,12 @@ async fn aggregate_shutdown_releases_optional_leases_and_flow_admission_credit()
     let (a, _a) = start(root, "a", None, true).await;
     let (b, _b) = start(root, "b", Some(a), true).await;
     let identity = identity(root, "shutdown-client");
-    let pool = client::Pool::new(
+    let pool = test_pool(
         identity.clone(),
         vec![node("a", a), node("b", b)],
         vec![normal("a")],
-        None,
-    )
-    .unwrap();
-    timeout(Duration::from_secs(3), async {
-        while pool.test_addresses(&normal("a")).await.len() < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    );
+    wait_discovered(&pool, "a", 2, 3).await;
     assert_eq!(identity.status(b).await.unwrap().leases, 1);
     let (listen, listener) = local_listener(pool.clone(), "a").await;
     let (target, _echo) = echo().await;
@@ -1247,13 +1163,7 @@ async fn queued_stream_bytes_are_charged_and_reset_reclaims_them_with_downlink_b
     let root = tempfile::tempdir().unwrap();
     let (at, _server) = start(root.path(), "a", None, true).await;
     let identity = identity(root.path(), "queued-client");
-    let pool = client::Pool::new(
-        identity.clone(),
-        vec![node("a", at)],
-        vec![normal("a")],
-        None,
-    )
-    .unwrap();
+    let pool = test_pool(identity.clone(), vec![node("a", at)], vec![normal("a")]);
     let front = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let via = front.local_addr().unwrap();
     let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1333,13 +1243,11 @@ async fn socks_tcp_and_udp_connect_when_only_a_mesh_relay_can_reach_the_exit() {
     // authenticated directory still has the reachable address for exit a.
     let blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let direct = blackhole.local_addr().unwrap();
-    let pool = client::Pool::new(
+    let pool = test_pool(
         identity.clone(),
         vec![node("a", direct), node("b", relay)],
         vec![normal("a")],
-        None,
-    )
-    .unwrap();
+    );
     let (listen, _listener) = local_listener(pool.clone(), "a").await;
     let (target, _echo) = echo().await;
     let (mut tcp, status, _) = socks(listen, TCP, Address::Ip(target)).await;
@@ -1353,10 +1261,7 @@ async fn socks_tcp_and_udp_connect_when_only_a_mesh_relay_can_reach_the_exit() {
     assert_eq!(&response, b"over mesh");
 
     let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let (udp_control, status, bound) =
-        socks(listen, UDP, Address::Ip(udp.local_addr().unwrap())).await;
-    assert_eq!(status, 0);
-    let Address::Ip(bound) = bound else { panic!() };
+    let (udp_control, bound) = associate_udp(listen, &udp).await;
     let destination = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let payloads = [vec![0x61; 1200], vec![0x62; 1370]];
     let requests = payloads.each_ref().map(|payload| {
@@ -1559,13 +1464,7 @@ async fn prepared_paths_do_not_open_targets_and_cold_relays_do_not_hold_download
     let root = root.path();
     let (at, _server) = start(root, "a", None, true).await;
     let identity = identity(root, "prepare-client");
-    let pool = client::Pool::new(
-        identity.clone(),
-        vec![node("a", at)],
-        vec![normal("a")],
-        None,
-    )
-    .unwrap();
+    let pool = test_pool(identity.clone(), vec![node("a", at)], vec![normal("a")]);
     let blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let cold = blackhole.local_addr().unwrap();
     pool.test_set_routes(&normal("a"), vec![at, cold]);
@@ -1616,13 +1515,11 @@ async fn failed_proxy_relay_is_reported_and_replaced_by_another_server() {
     let (c, relay_c) = start(root, "c", Some(a), true).await;
     let (d, relay_d) = start(root, "d", Some(a), true).await;
     let identity = identity(root, "health-client");
-    let pool = client::Pool::new(
+    let pool = test_pool(
         identity.clone(),
         vec![node("a", a), node("b", b), node("c", c), node("d", d)],
         vec![normal("a")],
-        None,
-    )
-    .unwrap();
+    );
     pool.set_path_limit(3);
     let original = timeout(Duration::from_secs(5), async {
         loop {
@@ -1635,14 +1532,9 @@ async fn failed_proxy_relay_is_reported_and_replaced_by_another_server() {
     })
     .await
     .unwrap();
-    pool.prepare_stream(&normal("a")).await.unwrap();
-    timeout(Duration::from_secs(3), async {
-        while pool.transport_snapshot(&normal("a")).len() != 3 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("aggregate paths did not authenticate");
+    prepare_paths(&pool, "a", 3)
+        .await
+        .expect("aggregate paths did not authenticate");
     let (listen, _listener) = local_listener(pool.clone(), "a").await;
     let (target, _echo) = echo().await;
     let (mut tcp, status, _) = socks(listen, TCP, Address::Ip(target)).await;
@@ -1696,28 +1588,15 @@ async fn one_tcp_upload_repairs_loss_without_duplicating_target_bytes() {
     let (b, relay_b) = start(root, "b", Some(a), true).await;
     let (c, _c) = start(root, "c", Some(a), true).await;
     let identity = identity(root, "upload-replay");
-    let pool = client::Pool::new(
+    let pool = test_pool(
         identity.clone(),
         vec![node("a", a), node("b", b), node("c", c)],
         vec![normal("a")],
-        None,
-    )
-    .unwrap();
-    timeout(Duration::from_secs(4), async {
-        while pool.test_addresses(&normal("a")).await.len() < 3 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    pool.prepare_stream(&normal("a")).await.unwrap();
-    timeout(Duration::from_secs(3), async {
-        while pool.transport_snapshot(&normal("a")).len() != 3 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("upload paths did not authenticate before fault injection");
+    );
+    wait_discovered(&pool, "a", 3, 4).await;
+    prepare_paths(&pool, "a", 3)
+        .await
+        .expect("upload paths did not authenticate before fault injection");
     let (listen, listener) = local_listener(pool.clone(), "a").await;
     let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = target.local_addr().unwrap();
@@ -1806,7 +1685,7 @@ async fn single_tcp_external_route_diagnostic() {
         let root = tempfile::tempdir().unwrap();
         let identity = mesh::ClientIdentity::open(root.path().join("client"), &case.connection_key).unwrap();
         let nodes = identity.discover(case.bootstrap).await.unwrap();
-        let pool = client::Pool::new(identity.clone(), nodes, vec![normal(&case.exit)], None).unwrap();
+        let pool = test_pool(identity.clone(), nodes, vec![normal(&case.exit)]);
         pool.test_set_routes(&normal(&case.exit), case.routes);
         let (listen, listener) = local_listener(pool.clone(), &case.exit).await;
         let (mut tcp, status, _) = socks(listen, TCP, Address::Ip(case.target)).await;
@@ -1841,13 +1720,7 @@ async fn live_lanes_deliver_interactive_turns_before_batch_completion_or_tcp_eof
     let root = root.path();
     let (a, _server) = start(root, "a", None, true).await;
     let identity = identity(root, "interactive-lane");
-    let pool = client::Pool::new(
-        identity.clone(),
-        vec![node("a", a)],
-        vec![normal("a")],
-        None,
-    )
-    .unwrap();
+    let pool = test_pool(identity.clone(), vec![node("a", a)], vec![normal("a")]);
     let (listen, listener) = local_listener(pool.clone(), "a").await;
     let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = target.local_addr().unwrap();
@@ -1897,13 +1770,7 @@ async fn idle_streaming_flows_do_not_starve_an_active_flow_and_all_release() {
     let root = root.path();
     let (a, _server) = start(root, "a", None, true).await;
     let identity = identity(root, "idle-lanes");
-    let pool = client::Pool::new(
-        identity.clone(),
-        vec![node("a", a)],
-        vec![normal("a")],
-        None,
-    )
-    .unwrap();
+    let pool = test_pool(identity.clone(), vec![node("a", a)], vec![normal("a")]);
     let (listen, listener) = local_listener_capacity(
         pool.clone(),
         "a",
@@ -1958,13 +1825,7 @@ async fn game_socks_download_and_fragmented_udp_share_one_aggregate_session() {
     let (at, _server, server_metrics) = start_metered(root.path(), "a", None, true).await;
     let identity = identity(root.path(), "game-socks");
     let game = SessionKey::new("a", SessionMode::Game);
-    let pool = client::Pool::new(
-        identity.clone(),
-        vec![node("a", at)],
-        vec![game.clone()],
-        None,
-    )
-    .unwrap();
+    let pool = test_pool(identity.clone(), vec![node("a", at)], vec![game.clone()]);
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let listen = socket.local_addr().unwrap();
     let listener = Task(tokio::spawn(client::listen(
@@ -2387,42 +2248,19 @@ async fn default_ordered_udp_survives_single_path_failure_within_same_associatio
     let (b, relay_b) = start(root, "b", Some(a), true).await;
     let (c, _c) = start(root, "c", Some(a), true).await;
     let identity = identity(root, "udp-failover-client");
-    let pool = client::Pool::new(
+    let pool = test_pool(
         identity.clone(),
         vec![node("a", a), node("b", b), node("c", c)],
         vec![normal("a")],
-        None,
-    )
-    .unwrap();
-    timeout(Duration::from_secs(5), async {
-        while pool.test_addresses(&normal("a")).await.len() < 3 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    pool.prepare_stream(&normal("a")).await.unwrap();
-    timeout(Duration::from_secs(3), async {
-        while pool.transport_snapshot(&normal("a")).len() != 3 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    );
+    wait_discovered(&pool, "a", 3, 5).await;
+    prepare_paths(&pool, "a", 3).await.unwrap();
     let (listen, _listener) = local_listener(pool.clone(), "a").await;
     let echo = udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let target = echo.local_addr().unwrap();
-    let _echo = Task(tokio::spawn(async move {
-        let mut buf = vec![0; 65_536];
-        loop {
-            let (n, peer) = echo.recv_from(&mut buf).await.unwrap();
-            echo.send_to(&buf[..n], peer).await.unwrap();
-        }
-    }));
+    let _echo = Task(tokio::spawn(echo_datagrams(echo, 65_536)));
     let udp = udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
-    let (control, status, bound) = socks(listen, UDP, Address::Ip(udp.local_addr().unwrap())).await;
-    assert_eq!(status, 0);
-    let Address::Ip(bound) = bound else { panic!() };
+    let (control, bound) = associate_udp(listen, &udp).await;
     let mut reply = vec![0; 65_536];
     for (seq, size) in [(1u8, 1_200usize), (2u8, 32_768usize)] {
         let mut req = vec![0, 0, 0];
@@ -2465,13 +2303,7 @@ async fn ordered_udp_flows_do_not_consume_tcp_flow_permits() {
     let root = tempfile::tempdir().unwrap();
     let (at, _server) = start(root.path(), "a", None, true).await;
     let identity = identity(root.path(), "udp-tcp-isolation");
-    let pool = client::Pool::new(
-        identity.clone(),
-        vec![node("a", at)],
-        vec![normal("a")],
-        None,
-    )
-    .unwrap();
+    let pool = test_pool(identity.clone(), vec![node("a", at)], vec![normal("a")]);
     let (listen, _listener) = local_listener(pool.clone(), "a").await;
     let mut udp_targets = Vec::new();
     let mut echoes = tokio::task::JoinSet::new();
@@ -2487,9 +2319,7 @@ async fn ordered_udp_flows_do_not_consume_tcp_flow_permits() {
         });
     }
     let udp = udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
-    let (control, status, bound) = socks(listen, UDP, Address::Ip(udp.local_addr().unwrap())).await;
-    assert_eq!(status, 0);
-    let Address::Ip(bound) = bound else { panic!() };
+    let (control, bound) = associate_udp(listen, &udp).await;
     let mut reply = [0; 2048];
     for target in &udp_targets {
         let mut req = vec![0, 0, 0];
@@ -2530,13 +2360,7 @@ async fn proxy_native_upload_handles_slow_target_backpressure_without_stalling_i
     let root = tempfile::tempdir().unwrap();
     let (at, _server, server_metrics) = start_metered(root.path(), "a", None, true).await;
     let identity = identity(root.path(), "native-upload-backpressure");
-    let pool = client::Pool::new(
-        identity.clone(),
-        vec![node("a", at)],
-        vec![normal("a")],
-        None,
-    )
-    .unwrap();
+    let pool = test_pool(identity.clone(), vec![node("a", at)], vec![normal("a")]);
     let (listen, _listener) = local_listener(pool.clone(), "a").await;
     let slow_target = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let slow_at = slow_target.local_addr().unwrap();
@@ -2590,9 +2414,7 @@ async fn proxy_native_upload_handles_slow_target_backpressure_without_stalling_i
         }
     }));
     let udp = udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
-    let (control, status, bound) = socks(listen, UDP, Address::Ip(udp.local_addr().unwrap())).await;
-    assert_eq!(status, 0);
-    let Address::Ip(bound) = bound else { panic!() };
+    let (control, bound) = associate_udp(listen, &udp).await;
     let mut req = vec![0, 0, 0];
     Address::Ip(udp_target).encode(&mut req);
     req.extend_from_slice(b"udp-under-upload");
@@ -2635,13 +2457,7 @@ async fn concurrent_cold_socks_streams_coalesce_with_background_warmup() {
     let root = root.path();
     let (at, _server) = start(root, "a", None, true).await;
     let identity = identity(root, "cold-coalesce-client");
-    let pool = client::Pool::new(
-        identity.clone(),
-        vec![node("a", at)],
-        vec![normal("a")],
-        None,
-    )
-    .unwrap();
+    let pool = test_pool(identity.clone(), vec![node("a", at)], vec![normal("a")]);
     let (listen, _listener) = local_listener(pool.clone(), "a").await;
     let (target, _echo) = echo().await;
     let warmup = {

@@ -2,7 +2,7 @@
 //! P is the legacy XOR equation; Q weights source i by the distinct nonzero
 //! field element i+1. Any two erased symbols in a k+2 block are recoverable.
 //! This is a private codec extension, not RFC 5510 wire interoperability.
-use super::{Error, MAX_DATA_SHARDS, MAX_PAYLOAD, Shard, symbol, xor_into};
+use super::{Encoder, Error, Shard};
 use std::time::{Duration, Instant};
 
 // A row stays hot while encoding one source or eliminating one known symbol.
@@ -44,98 +44,89 @@ pub(super) fn inverse(value: u8) -> u8 {
     result
 }
 
-pub(super) fn weighted_xor(target: &mut Vec<u8>, input: &[u8], weight: u8) {
-    target.resize(target.len().max(input.len()), 0);
+pub(super) fn weighted_xor_payload(target: &mut Vec<u8>, payload: &[u8], weight: u8) {
+    target.resize(target.len().max(payload.len() + 2), 0);
     let row = &MULTIPLICATION[usize::from(weight)];
-    for (out, value) in target.iter_mut().zip(input) {
+    for (out, value) in target[..2]
+        .iter_mut()
+        .zip((payload.len() as u16).to_be_bytes())
+    {
+        *out ^= row[usize::from(value)];
+    }
+    for (out, value) in target[2..].iter_mut().zip(payload) {
         *out ^= row[usize::from(*value)];
     }
 }
 
 /// Independent of the unchanged single-repair Encoder API and byte output.
 pub struct DualEncoder {
-    k: u8,
-    max_age: Duration,
-    block: u64,
-    count: u8,
-    started: Option<Instant>,
-    p: Vec<u8>,
+    encoder: Encoder,
     q: Vec<u8>,
 }
 
 impl DualEncoder {
     pub fn new(k: u8, max_age: Duration) -> Result<Self, Error> {
-        if k == 0 || usize::from(k) > MAX_DATA_SHARDS || max_age.is_zero() {
-            return Err(Error::InvalidConfig);
-        }
         Ok(Self {
-            k,
-            max_age,
-            block: 0,
-            count: 0,
-            started: None,
-            p: Vec::new(),
+            encoder: Encoder::new(k, max_age)?,
             q: Vec::new(),
         })
     }
 
     pub fn push(&mut self, payload: &[u8], now: Instant) -> Result<Vec<Shard>, Error> {
-        if payload.len() > MAX_PAYLOAD {
-            return Err(Error::PayloadTooLarge);
+        match self.encoder.push(payload, now) {
+            Ok(out) => Ok(self.with_q(out)),
+            Err(error) => {
+                // An expired final block is flushed before ID exhaustion is
+                // reported. Release Q together with the inner encoder's P.
+                if error == Error::BlockIdExhausted {
+                    self.q = Vec::new();
+                }
+                Err(error)
+            }
         }
-        if self.block == u64::MAX {
-            return Err(Error::BlockIdExhausted);
-        }
-        let mut out = self.flush_due(now);
-        if self.block == u64::MAX {
-            return Err(Error::BlockIdExhausted);
-        }
-        self.started.get_or_insert(now);
-        out.push(Shard::Data {
-            block: self.block,
-            index: self.count,
-            payload: payload.to_vec(),
-        });
-        let bytes = symbol(payload);
-        xor_into(&mut self.p, &bytes);
-        weighted_xor(&mut self.q, &bytes, self.count + 1);
-        self.count += 1;
-        if self.count == self.k {
-            out.extend(self.flush());
-        }
-        Ok(out)
     }
 
     pub fn flush_due(&mut self, now: Instant) -> Vec<Shard> {
-        if self
-            .started
-            .is_some_and(|at| now.saturating_duration_since(at) >= self.max_age)
-        {
-            self.flush()
-        } else {
-            Vec::new()
-        }
+        let repair = self.encoder.flush_due(now);
+        self.with_repair(repair)
     }
 
     pub fn flush(&mut self) -> Vec<Shard> {
-        if self.count == 0 {
-            return Vec::new();
+        let repair = self.encoder.flush();
+        self.with_repair(repair)
+    }
+
+    fn with_repair(&mut self, repair: Option<Shard>) -> Vec<Shard> {
+        let mut out = Vec::new();
+        if let Some(repair) = repair {
+            out.reserve_exact(2);
+            out.push(repair);
         }
-        let out = vec![
-            Shard::Repair {
-                block: self.block,
-                count: self.count,
-                coded: std::mem::take(&mut self.p),
-            },
-            Shard::RepairQ {
-                block: self.block,
-                count: self.count,
-                coded: std::mem::take(&mut self.q),
-            },
-        ];
-        self.block += 1;
-        self.count = 0;
-        self.started = None;
+        self.with_q(out)
+    }
+
+    /// The single-parity encoder owns block timing, IDs and P. Add Q directly
+    /// after each P, preserving the output order without a second output vector.
+    fn with_q(&mut self, mut out: Vec<Shard>) -> Vec<Shard> {
+        let mut i = 0;
+        while i < out.len() {
+            match &out[i] {
+                Shard::Data { index, payload, .. } => {
+                    weighted_xor_payload(&mut self.q, payload, index + 1);
+                }
+                Shard::Repair { block, count, .. } => {
+                    let q = Shard::RepairQ {
+                        block: *block,
+                        count: *count,
+                        coded: std::mem::take(&mut self.q),
+                    };
+                    i += 1;
+                    out.insert(i, q);
+                }
+                Shard::RepairQ { .. } => unreachable!("single-parity encoder"),
+            }
+            i += 1;
+        }
         out
     }
 }
@@ -174,12 +165,17 @@ mod tests {
         for weight in 0..=255 {
             for len in [0, 17, 256, 279] {
                 let mut expected = vec![0x5a; len];
-                expected.resize(len.max(input.len()), 0);
-                for (out, value) in expected.iter_mut().zip(&input) {
+                let symbol: Vec<_> = (input.len() as u16)
+                    .to_be_bytes()
+                    .into_iter()
+                    .chain(input.iter().copied())
+                    .collect();
+                expected.resize(len.max(symbol.len()), 0);
+                for (out, value) in expected.iter_mut().zip(&symbol) {
                     *out ^= reference_mul(*value, weight);
                 }
                 let mut actual = vec![0x5a; len];
-                weighted_xor(&mut actual, &input, weight);
+                weighted_xor_payload(&mut actual, &input, weight);
                 assert_eq!(actual, expected, "weight={weight} len={len}");
             }
         }
@@ -198,11 +194,26 @@ mod tests {
         assert!(DualEncoder::new(33, Duration::from_millis(1)).is_err());
         assert!(DualEncoder::new(16, Duration::ZERO).is_err());
         let mut encoder = DualEncoder::new(1, Duration::from_millis(1)).unwrap();
-        encoder.block = u64::MAX - 1;
+        encoder.encoder.block = u64::MAX - 1;
         assert_eq!(encoder.push(&[1], Instant::now()).unwrap().len(), 3);
         assert_eq!(
             encoder.push(&[2], Instant::now()),
             Err(Error::BlockIdExhausted)
         );
+    }
+
+    #[test]
+    fn expired_last_block_releases_both_parities_before_reporting_exhaustion() {
+        let now = Instant::now();
+        let age = Duration::from_millis(1);
+        let mut encoder = DualEncoder::new(2, age).unwrap();
+        encoder.encoder.block = u64::MAX - 1;
+        assert_eq!(encoder.push(&[7; 1000], now).unwrap().len(), 1);
+        assert!(!encoder.q.is_empty());
+        assert_eq!(encoder.push(&[9], now + age), Err(Error::BlockIdExhausted));
+        assert_eq!(encoder.q.capacity(), 0);
+        assert!(encoder.encoder.parity.is_empty());
+        assert!(encoder.flush_due(now + age).is_empty());
+        assert!(encoder.flush().is_empty());
     }
 }

@@ -20,6 +20,7 @@ pub(super) struct Pacer {
     prev: Instant,
     rate: Option<u64>,
     waiting_until: Option<Instant>,
+    timer_late_ewma_us: u64,
     observation: Observation,
 }
 
@@ -44,6 +45,7 @@ impl Pacer {
             prev: now,
             rate: None,
             waiting_until: None,
+            timer_late_ewma_us: 0,
             observation: Observation::default(),
         }
     }
@@ -113,7 +115,17 @@ impl Pacer {
             if self.tokens >= bytes_to_send {
                 return None;
             }
-            let missing = bytes_to_send.max(self.capacity) - self.tokens;
+            // Ask the runtime to wake a little before the bucket is full if its
+            // recent wakeups were late. Only elapsed time adds tokens, and the
+            // refill still cannot exceed the ordinary burst capacity.
+            let lead_bytes =
+                (rate as u128 * u128::from(self.timer_late_ewma_us.min(1_000)) / 1_000_000) as u64;
+            let target = self
+                .capacity
+                .saturating_sub(lead_bytes)
+                .max(self.capacity / 2)
+                .max(bytes_to_send);
+            let missing = target - self.tokens;
             let nanos = (missing as u128 * 1_000_000_000).div_ceil(rate as u128);
             let until = now + Duration::from_nanos(nanos.min(u64::MAX as u128) as u64);
             self.waiting_until = Some(until);
@@ -177,7 +189,8 @@ impl Pacer {
             .observation
             .discarded_bytes
             .saturating_add(self.tokens.saturating_add(refill).saturating_sub(limit));
-        let micros = late.as_micros().min(u128::from(u64::MAX)) as u64;
+        let micros = late.as_micros() as u64;
+        self.timer_late_ewma_us = (self.timer_late_ewma_us * 7 + micros) / 8;
         self.observation.late_us = self.observation.late_us.saturating_add(micros);
         self.observation.max_late_us = self.observation.max_late_us.max(micros);
     }
@@ -265,6 +278,52 @@ mod tests {
         pacer.set_rate(None);
         pacer.delay(rtt, 1000, 1000, window, next);
         assert_eq!(pacer.capacity, optimal_capacity(rtt, window, 1000));
+    }
+
+    #[test]
+    fn modeled_rate_advances_repeatedly_late_wakes_without_larger_bursts() {
+        let start = Instant::now();
+        let rtt = Duration::from_millis(88);
+        let window = 4 * 1024 * 1024;
+        let mtu = 1_000;
+        let mut pacer = Pacer::new(rtt, window, mtu, start);
+        pacer.set_rate(Some(10_000_000));
+        let mut now = start;
+
+        for lap in 0..16 {
+            for _ in 0..20 {
+                assert_eq!(pacer.delay(rtt, 1_000, mtu, window, now), None);
+                pacer.on_transmit(mtu);
+            }
+            let due = pacer.delay(rtt, 1_000, mtu, window, now).unwrap();
+            assert!(due >= now + Duration::from_millis(1));
+            if lap == 0 {
+                assert_eq!(due, now + Duration::from_millis(2));
+            } else {
+                assert!(due < now + Duration::from_millis(2));
+            }
+            now = due + Duration::from_micros(1_500);
+        }
+        assert!(now - start < Duration::from_millis(47));
+        assert_eq!(pacer.capacity, 20_000);
+        assert_eq!(pacer.delay(rtt, 1_000, mtu, window, now), None);
+        assert_eq!(pacer.tokens, 20_000);
+    }
+
+    #[test]
+    fn precise_wakes_erase_lead_and_long_idle_does_not_inflate_it() {
+        let now = Instant::now();
+        let rtt = Duration::from_millis(88);
+        let mut pacer = Pacer::new(rtt, 4 * 1024 * 1024, 1_000, now);
+        pacer.timer_late_ewma_us = 850;
+        pacer.waiting_until = Some(now);
+        pacer.observe_refill(now + Duration::from_millis(40), 20_000, 20_000);
+        assert_eq!(pacer.timer_late_ewma_us, 850);
+        for _ in 0..24 {
+            pacer.waiting_until = Some(now);
+            pacer.observe_refill(now, 20_000, 20_000);
+        }
+        assert!(pacer.timer_late_ewma_us < 40);
     }
 
     #[test]

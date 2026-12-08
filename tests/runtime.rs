@@ -203,42 +203,31 @@ fn mesh_fixed_tcp_fixture(stop_relay: bool) {
     let decoy_addr = decoy.local_addr().unwrap().to_string();
     let exit_addr = port();
     let mut exit = launch(
-        &args(&[
-            "mesh-server",
-            "--dir",
-            root.join("exit").to_str().unwrap(),
-            "--id",
+        &mesh_server_args(
+            &root.join("exit"),
             "exit",
-            "--listen",
             &exit_addr,
-            "--advertise",
-            &exit_addr,
-            "--tcp-target",
-            &target_addr,
-        ]),
+            &["--tcp-target", &target_addr],
+        ),
         root,
         "fixed-exit",
     );
     ready(&mut exit, "HTTP/3 server ready");
     let relay_addr = port();
     let mut relay = launch(
-        &args(&[
-            "mesh-server",
-            "--dir",
-            root.join("relay").to_str().unwrap(),
-            "--id",
+        &mesh_server_args(
+            &root.join("relay"),
             "relay",
-            "--listen",
             &relay_addr,
-            "--advertise",
-            &relay_addr,
-            "--tcp-target",
-            &decoy_addr,
-            "--join",
-            &exit_addr,
-            "--join-key",
-            root.join("exit/server-key.json").to_str().unwrap(),
-        ]),
+            &[
+                "--tcp-target",
+                &decoy_addr,
+                "--join",
+                &exit_addr,
+                "--join-key",
+                root.join("exit/server-key.json").to_str().unwrap(),
+            ],
+        ),
         root,
         "fixed-relay",
     );
@@ -426,42 +415,31 @@ fn proxy_cli_creates_one_socks_endpoint_per_exit_with_remote_half_close() {
     let state = root.join("server");
     let server_addr = port();
     let mut server = launch(
-        &args(&[
-            "mesh-server",
-            "--dir",
-            state.to_str().unwrap(),
-            "--id",
+        &mesh_server_args(
+            &state,
             "node-a",
-            "--listen",
             &server_addr,
-            "--advertise",
-            &server_addr,
-            "--proxy",
-            "--proxy-allow-private",
-        ]),
+            &["--proxy", "--proxy-allow-private"],
+        ),
         root,
         "proxy-server",
     );
     ready(&mut server, "HTTP/3 server ready");
     let server_b_addr = port();
     let mut server_b = launch(
-        &args(&[
-            "mesh-server",
-            "--dir",
-            root.join("server-b").to_str().unwrap(),
-            "--id",
+        &mesh_server_args(
+            &root.join("server-b"),
             "node-b",
-            "--listen",
             &server_b_addr,
-            "--advertise",
-            &server_b_addr,
-            "--proxy",
-            "--proxy-allow-private",
-            "--join",
-            &server_addr,
-            "--join-key",
-            state.join("server-key.json").to_str().unwrap(),
-        ]),
+            &[
+                "--proxy",
+                "--proxy-allow-private",
+                "--join",
+                &server_addr,
+                "--join-key",
+                state.join("server-key.json").to_str().unwrap(),
+            ],
+        ),
         root,
         "proxy-server-b",
     );
@@ -611,6 +589,72 @@ fn args(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
 
+fn init_identity(root: &Path) -> PathBuf {
+    let identity = root.join("identity");
+    assert!(
+        run(&args(&[
+            "init",
+            "--dir",
+            identity.to_str().unwrap(),
+            "--name",
+            "localhost"
+        ]))
+        .status
+        .success()
+    );
+    identity
+}
+
+fn mesh_server_args(state: &Path, id: &str, listen: &str, extra: &[&str]) -> Vec<String> {
+    let mut command = args(&[
+        "mesh-server",
+        "--dir",
+        state.to_str().unwrap(),
+        "--id",
+        id,
+        "--listen",
+        listen,
+        "--advertise",
+        listen,
+    ]);
+    command.extend(args(extra));
+    command
+}
+
+fn server_args(identity: &Path, listen: &str, target: &str, extra: &[&str]) -> Vec<String> {
+    let mut command = args(&[
+        "server",
+        "--listen",
+        listen,
+        "--cert",
+        identity.join("cert.pem").to_str().unwrap(),
+        "--key",
+        identity.join("key.pem").to_str().unwrap(),
+        "--token-file",
+        identity.join("token").to_str().unwrap(),
+        "--target",
+        target,
+    ]);
+    command.extend(args(extra));
+    command
+}
+
+fn probe_args(target: &str, count: u64, size: usize, pps: u64, deadline_ms: u64) -> Vec<String> {
+    args(&[
+        "probe",
+        "--target",
+        target,
+        "--count",
+        &count.to_string(),
+        "--size",
+        &size.to_string(),
+        "--pps",
+        &pps.to_string(),
+        "--deadline-ms",
+        &deadline_ms.to_string(),
+    ])
+}
+
 fn latest_stats(file: &Path) -> Value {
     fs::read_to_string(file)
         .unwrap_or_default()
@@ -672,18 +716,7 @@ fn authenticated_http3_three_paths_and_udp_integrity() {
 fn ack_requests_are_directional_on_real_http3() {
     let _fixture = socket_fixture();
     let directory = tempfile::tempdir().unwrap();
-    let identity = directory.path().join("identity");
-    assert!(
-        run(&args(&[
-            "init",
-            "--dir",
-            identity.to_str().unwrap(),
-            "--name",
-            "localhost"
-        ]))
-        .status
-        .success()
-    );
+    let identity = init_identity(directory.path());
     for profile in ["unchanged", "every-two", "every-eight"] {
         let folder = directory.path().join(profile);
         fs::create_dir(&folder).unwrap();
@@ -691,32 +724,25 @@ fn ack_requests_are_directional_on_real_http3() {
         let server_addr = port();
         let client_addr = port();
         let cert = identity.join("cert.pem");
-        let key = identity.join("key.pem");
         let token = identity.join("token");
         let server_stats = folder.join("server.jsonl");
         let client_stats = folder.join("client.jsonl");
         let mut echo = launch(&args(&["echo", "--listen", &echo_addr]), &folder, "echo");
         ready(&mut echo, "test echo ready");
         let mut server = launch(
-            &args(&[
-                "server",
-                "--listen",
+            &server_args(
+                &identity,
                 &server_addr,
-                "--cert",
-                cert.to_str().unwrap(),
-                "--key",
-                key.to_str().unwrap(),
-                "--token-file",
-                token.to_str().unwrap(),
-                "--target",
                 &echo_addr,
-                "--ack-request",
-                profile,
-                "--stats-jsonl",
-                server_stats.to_str().unwrap(),
-                "--stats-interval-ms",
-                "50",
-            ]),
+                &[
+                    "--ack-request",
+                    profile,
+                    "--stats-jsonl",
+                    server_stats.to_str().unwrap(),
+                    "--stats-interval-ms",
+                    "50",
+                ],
+            ),
             &folder,
             "server",
         );
@@ -830,20 +856,8 @@ fn four_connection_integrity(native_service_guard: bool) {
     let _fixture = socket_fixture();
     use std::collections::BTreeSet;
     let dir = tempfile::tempdir().unwrap();
-    let identity = dir.path().join("identity");
-    assert!(
-        run(&args(&[
-            "init",
-            "--dir",
-            identity.to_str().unwrap(),
-            "--name",
-            "localhost"
-        ]))
-        .status
-        .success()
-    );
+    let identity = init_identity(dir.path());
     let cert = identity.join("cert.pem");
-    let key = identity.join("key.pem");
     let token = identity.join("token");
     let echo_addr = port();
     let server_addr = port();
@@ -853,25 +867,19 @@ fn four_connection_integrity(native_service_guard: bool) {
     let mut echo = launch(&args(&["echo", "--listen", &echo_addr]), dir.path(), "echo");
     ready(&mut echo, "test echo ready");
     let mut server = launch(
-        &args(&[
-            "server",
-            "--listen",
+        &server_args(
+            &identity,
             &server_addr,
-            "--cert",
-            cert.to_str().unwrap(),
-            "--key",
-            key.to_str().unwrap(),
-            "--token-file",
-            token.to_str().unwrap(),
-            "--target",
             &echo_addr,
-            "--max-rate-bps",
-            "10000000",
-            "--stats-jsonl",
-            server_stats.to_str().unwrap(),
-            "--stats-interval-ms",
-            "50",
-        ])
+            &[
+                "--max-rate-bps",
+                "10000000",
+                "--stats-jsonl",
+                server_stats.to_str().unwrap(),
+                "--stats-interval-ms",
+                "50",
+            ],
+        )
         .into_iter()
         .chain(native_service_guard.then(|| "--native-service-guard".to_owned()))
         .collect::<Vec<_>>(),
@@ -948,19 +956,7 @@ fn four_connection_integrity(native_service_guard: bool) {
         );
         thread::sleep(Duration::from_millis(20));
     }
-    let result = run(&args(&[
-        "probe",
-        "--target",
-        &client_addr,
-        "--count",
-        "40",
-        "--size",
-        "100",
-        "--pps",
-        "20",
-        "--deadline-ms",
-        "1000",
-    ]));
+    let result = run(&probe_args(&client_addr, 40, 100, 20, 1000));
     assert!(
         result.status.success(),
         "{}",
@@ -1044,15 +1040,8 @@ fn three_paths(mode: u8) {
     fs::create_dir_all(&root).unwrap();
     let dir = tempfile::tempdir_in(root).unwrap();
     let _evidence = FailureEvidence(dir.path().to_owned());
-    let identity = dir.path().join("identity");
-    let ident = identity.to_str().unwrap();
-    assert!(
-        run(&args(&["init", "--dir", ident, "--name", "localhost"]))
-            .status
-            .success()
-    );
+    let identity = init_identity(dir.path());
     let cert = identity.join("cert.pem");
-    let key = identity.join("key.pem");
     let token = identity.join("token");
     // Keep future listeners bound while earlier subprocesses allocate their
     // own ephemeral sockets. Release only the listener being handed off.
@@ -1069,23 +1058,17 @@ fn three_paths(mode: u8) {
     let client_stats = dir.path().join("client-stats.jsonl");
     drop(main_port);
     let mut server = launch(
-        &args(&[
-            "server",
-            "--stats-jsonl",
-            server_stats.to_str().unwrap(),
-            "--stats-interval-ms",
-            "100",
-            "--listen",
+        &server_args(
+            &identity,
             &main_addr,
-            "--cert",
-            cert.to_str().unwrap(),
-            "--key",
-            key.to_str().unwrap(),
-            "--token-file",
-            token.to_str().unwrap(),
-            "--target",
             &echo_addr,
-        ])
+            &[
+                "--stats-jsonl",
+                server_stats.to_str().unwrap(),
+                "--stats-interval-ms",
+                "100",
+            ],
+        )
         .into_iter()
         .chain((mode >= 5).then(|| "--adaptive-fec-retention".to_owned()))
         .chain(frontier_enabled.then(|| "--frontier-scheduler".to_owned()))
@@ -1301,19 +1284,13 @@ fn three_paths(mode: u8) {
     let logs = fs::read_to_string(&client.log).unwrap();
     assert_eq!(logs.matches("client path ready").count(), 3, "{logs}");
     let result = run_bounded(
-        &args(&[
-            "probe",
-            "--target",
+        &probe_args(
             &client_addr,
-            "--count",
-            if mode == 3 { "1200" } else { "200" },
-            "--size",
-            if mode == 4 { "128" } else { "700" },
-            "--pps",
-            if dual { "2000" } else { "200" },
-            "--deadline-ms",
-            "1000",
-        ]),
+            if mode == 3 { 1200 } else { 200 },
+            if mode == 4 { 128 } else { 700 },
+            if dual { 2000 } else { 200 },
+            1000,
+        ),
         Duration::from_secs(if mode == 3 { 45 } else { 15 }),
     );
     assert!(
@@ -1456,19 +1433,7 @@ fn three_paths(mode: u8) {
                 assert!(!old.is_empty());
                 assert_ne!(old[0]["local_socket"], path["local_socket"]);
                 let pid = path["path_id"].as_u64().unwrap();
-                let fresh = run(&args(&[
-                    "probe",
-                    "--target",
-                    &client_addr,
-                    "--count",
-                    "200",
-                    "--size",
-                    "700",
-                    "--pps",
-                    "200",
-                    "--deadline-ms",
-                    "1000",
-                ]));
+                let fresh = run(&probe_args(&client_addr, 200, 700, 200, 1000));
                 assert!(
                     fresh.status.success(),
                     "{}",
@@ -1513,19 +1478,7 @@ fn three_paths(mode: u8) {
     if matches!(mode, 8 | 9) {
         // Exercise the configured small lane too; bulk-only traffic cannot
         // prove that finish preference and small-copy accounting coexist.
-        let result = run(&args(&[
-            "probe",
-            "--target",
-            &client_addr,
-            "--count",
-            "40",
-            "--size",
-            "128",
-            "--pps",
-            "20",
-            "--deadline-ms",
-            "200",
-        ]));
+        let result = run(&probe_args(&client_addr, 40, 128, 20, 200));
         assert!(
             result.status.success(),
             "{}",
@@ -1582,19 +1535,7 @@ fn three_paths(mode: u8) {
     }
     // Losing a relay must not terminate the surviving independent paths.
     drop(relay2);
-    let result = run(&args(&[
-        "probe",
-        "--target",
-        &client_addr,
-        "--count",
-        "100",
-        "--size",
-        "100",
-        "--pps",
-        "100",
-        "--deadline-ms",
-        "1000",
-    ]));
+    let result = run(&probe_args(&client_addr, 100, 100, 100, 1000));
     assert!(
         result.status.success(),
         "{}",
@@ -1615,20 +1556,8 @@ fn guided_recovery_negotiates_without_promoting_idle_probe_bytes_to_business() {
 fn independent_probe_session(guided: bool) {
     let _fixture = socket_fixture();
     let dir = tempfile::tempdir().unwrap();
-    let identity = dir.path().join("identity");
-    assert!(
-        run(&args(&[
-            "init",
-            "--dir",
-            identity.to_str().unwrap(),
-            "--name",
-            "localhost"
-        ]))
-        .status
-        .success()
-    );
+    let identity = init_identity(dir.path());
     let cert = identity.join("cert.pem");
-    let key = identity.join("key.pem");
     let token = identity.join("token");
     let target = UdpSocket::bind("127.0.0.1:0").unwrap();
     target
@@ -1640,25 +1569,19 @@ fn independent_probe_session(guided: bool) {
     let client_stats = dir.path().join("client.jsonl");
     let server_stats = dir.path().join("server.jsonl");
     let mut server = launch(
-        &args(&[
-            "server",
-            "--listen",
+        &server_args(
+            &identity,
             &main_addr,
-            "--cert",
-            cert.to_str().unwrap(),
-            "--key",
-            key.to_str().unwrap(),
-            "--token-file",
-            token.to_str().unwrap(),
-            "--target",
             &target_addr,
-            "--max-rate-bps",
-            "2000000",
-            "--stats-jsonl",
-            server_stats.to_str().unwrap(),
-            "--stats-interval-ms",
-            "100",
-        ]),
+            &[
+                "--max-rate-bps",
+                "2000000",
+                "--stats-jsonl",
+                server_stats.to_str().unwrap(),
+                "--stats-interval-ms",
+                "100",
+            ],
+        ),
         dir.path(),
         "server",
     );
@@ -1779,21 +1702,17 @@ fn mesh_client_and_proxy_client_survive_offline_boot_and_recover_on_same_listene
     // Bootstrap credentials once, then stop the server so clients boot offline.
     {
         let mut init = launch(
-            &args(&[
-                "mesh-server",
-                "--dir",
-                server_dir.to_str().unwrap(),
-                "--id",
+            &mesh_server_args(
+                &server_dir,
                 "node-a",
-                "--listen",
                 &server_addr,
-                "--advertise",
-                &server_addr,
-                "--tcp-target",
-                &target_addr.to_string(),
-                "--proxy",
-                "--proxy-allow-private",
-            ]),
+                &[
+                    "--tcp-target",
+                    &target_addr.to_string(),
+                    "--proxy",
+                    "--proxy-allow-private",
+                ],
+            ),
             root,
             "offline-init-server",
         );
@@ -1924,21 +1843,17 @@ fn mesh_client_and_proxy_client_survive_offline_boot_and_recover_on_same_listene
 
     // Bring the mesh server back online on the exact same address.
     let mut server = launch(
-        &args(&[
-            "mesh-server",
-            "--dir",
-            server_dir.to_str().unwrap(),
-            "--id",
+        &mesh_server_args(
+            &server_dir,
             "node-a",
-            "--listen",
             &server_addr,
-            "--advertise",
-            &server_addr,
-            "--tcp-target",
-            &target_addr.to_string(),
-            "--proxy",
-            "--proxy-allow-private",
-        ]),
+            &[
+                "--tcp-target",
+                &target_addr.to_string(),
+                "--proxy",
+                "--proxy-allow-private",
+            ],
+        ),
         root,
         "online-mesh-server",
     );
@@ -2085,21 +2000,17 @@ fn proxy_client_warms_discovered_exits_without_waiting_for_missing_exit() {
     });
 
     let mut server = launch(
-        &args(&[
-            "mesh-server",
-            "--dir",
-            server_dir.to_str().unwrap(),
-            "--id",
+        &mesh_server_args(
+            &server_dir,
             "node-a",
-            "--listen",
             &server_addr,
-            "--advertise",
-            &server_addr,
-            "--tcp-target",
-            &target_addr.to_string(),
-            "--proxy",
-            "--proxy-allow-private",
-        ]),
+            &[
+                "--tcp-target",
+                &target_addr.to_string(),
+                "--proxy",
+                "--proxy-allow-private",
+            ],
+        ),
         root,
         "partial-disc-server",
     );

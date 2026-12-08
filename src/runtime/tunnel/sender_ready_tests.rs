@@ -1056,6 +1056,16 @@ impl Accounting {
         }
     }
 
+    fn allows_repair(&self, prepared: &PreparedSend) -> bool {
+        repair_allowed(
+            &self.policy,
+            &self.budget,
+            &self.blocks,
+            &prepared.front,
+            prepared.data.len(),
+        )
+    }
+
     fn commit(&mut self, prepared: &PreparedSend, at: Instant, next_cursor: usize) {
         self.commit_on_paths(
             prepared,
@@ -2110,13 +2120,7 @@ async fn mixed_small_copy_uses_its_own_bounded_admission_credit_on_wider_http_st
         );
     }
     let repair = accounting.prepare(&repair_path, true);
-    assert!(!repair_allowed(
-        &accounting.policy,
-        &accounting.budget,
-        &accounting.blocks,
-        &repair.front,
-        repair.data.len(),
-    ));
+    assert!(!accounting.allows_repair(&repair));
     let original = accounting.prepare(&path, false);
     assert_eq!(repair.data.len(), original.data.len() + 9);
     assert_eq!(
@@ -2144,13 +2148,7 @@ async fn mixed_small_copy_uses_its_own_bounded_admission_credit_on_wider_http_st
             .mixed_small_repair_reserved_bytes,
         repair.data.len() as u64,
     );
-    assert!(repair_allowed(
-        &accounting.policy,
-        &accounting.budget,
-        &accounting.blocks,
-        &repair.front,
-        repair.data.len(),
-    ));
+    assert!(accounting.allows_repair(&repair));
     assert!(!repair_allowed(
         &accounting.policy,
         &accounting.budget,
@@ -2170,13 +2168,7 @@ async fn mixed_small_copy_uses_its_own_bounded_admission_credit_on_wider_http_st
         Duration::from_secs(1),
         poll_fn(|cx| {
             wait.poll(cx, &shared, Duration::from_secs(1), |attempt, _, _| {
-                repair_allowed(
-                    &accounting.policy,
-                    &accounting.budget,
-                    &accounting.blocks,
-                    &attempt.front,
-                    attempt.data.len(),
-                )
+                accounting.allows_repair(attempt)
             })
         }),
     )
@@ -2188,13 +2180,7 @@ async fn mixed_small_copy_uses_its_own_bounded_admission_credit_on_wider_http_st
     let repair = wait.cancel();
     accounting.commit(&repair, at, 0);
     assert_eq!(pair.receive().await, repair.data);
-    assert!(!repair_allowed(
-        &accounting.policy,
-        &accounting.budget,
-        &accounting.blocks,
-        &repair.front,
-        repair.data.len(),
-    ));
+    assert!(!accounting.allows_repair(&repair));
     let symbols = accounting.direction().symbols;
     assert_eq!(symbols.mixed_small_repairs_quinn_admitted, 1);
     assert_eq!(
@@ -2334,13 +2320,7 @@ async fn cold_small_copy_is_authorized_only_by_its_actual_original_admission() {
         accounting.enqueue(symbol, created);
     }
     let repair = accounting.prepare(&path, true);
-    assert!(!repair_allowed(
-        &accounting.policy,
-        &accounting.budget,
-        &accounting.blocks,
-        &repair.front,
-        repair.data.len()
-    ));
+    assert!(!accounting.allows_repair(&repair));
     let original = accounting.prepare(&path, false);
     let at = send_datagram_before_deadline(
         &path,
@@ -2353,13 +2333,7 @@ async fn cold_small_copy_is_authorized_only_by_its_actual_original_admission() {
     .unwrap();
     accounting.commit(&original, at, 0);
     assert!(
-        repair_allowed(
-            &accounting.policy,
-            &accounting.budget,
-            &accounting.blocks,
-            &repair.front,
-            repair.data.len()
-        ),
+        accounting.allows_repair(&repair),
         "one small copy must not wait for unrelated bulk credit"
     );
     assert!(
@@ -2375,13 +2349,8 @@ async fn cold_small_copy_is_authorized_only_by_its_actual_original_admission() {
         Duration::from_secs(1),
         poll_fn(|cx| {
             wait.poll(cx, &shared, Duration::from_secs(1), |attempt, _, _| {
-                repair_allowed(
-                    &accounting.policy,
-                    &accounting.budget,
-                    &accounting.blocks,
-                    &attempt.front,
-                    attempt.data.len(),
-                ) && accounting.pacer.available(attempt.data.len() + 80)
+                accounting.allows_repair(attempt)
+                    && accounting.pacer.available(attempt.data.len() + 80)
                     && accounting.groups[2].available(attempt.data.len() + 80)
             })
         }),
@@ -2394,13 +2363,7 @@ async fn cold_small_copy_is_authorized_only_by_its_actual_original_admission() {
     let repair = wait.cancel();
     accounting.commit(&repair, at, 0);
     assert!(
-        !repair_allowed(
-            &accounting.policy,
-            &accounting.budget,
-            &accounting.blocks,
-            &repair.front,
-            repair.data.len()
-        ),
+        !accounting.allows_repair(&repair),
         "successful copy consumes its one-original authorization"
     );
     assert_eq!(accounting.direction().symbols.repairs_quinn_admitted, 1);

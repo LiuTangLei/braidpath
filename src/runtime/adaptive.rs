@@ -4435,6 +4435,143 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
 
+    // Test-only domain operations keep paired evidence fields and access
+    // invariants explicit while sharing their setup across regression cases.
+    impl Observation {
+        fn set_rtt(&mut self, rtt_ms: f64) {
+            self.rtt_ms = rtt_ms;
+            self.set_probe_rtt(Some(rtt_ms));
+        }
+
+        fn set_probe_rtt(&mut self, rtt_ms: Option<f64>) {
+            self.probe_rtt_ms = rtt_ms;
+            self.probe_latest_rtt_ms = rtt_ms;
+        }
+
+        fn set_delivery_age(&mut self, age_us: Option<u64>) {
+            self.feedback_age_us = age_us;
+            self.positive_delivery_age_us = age_us;
+        }
+
+        fn set_evidence_age(&mut self, age_us: Option<u64>) {
+            self.set_delivery_age(age_us);
+            self.probe_age_us = age_us;
+        }
+
+        fn set_finalized(&mut self, expected: Option<u64>, lost: Option<u64>) {
+            self.finalized_expected = expected;
+            self.finalized_lost = lost;
+        }
+
+        fn set_admitted(&mut self, symbols: Option<u64>, bytes: Option<u64>) {
+            self.admitted_symbols = symbols;
+            self.admitted_symbol_bytes = bytes;
+        }
+    }
+
+    impl PathController {
+        #[track_caller]
+        fn monitor(&self) -> &GrowthMonitor {
+            self.growth_monitor.as_ref().unwrap()
+        }
+
+        #[track_caller]
+        fn control_monitor(&self) -> &GrowthMonitor {
+            self.last_control.growth_monitor.as_ref().unwrap()
+        }
+
+        #[track_caller]
+        fn service_admission(&self) -> &ServiceAdmission {
+            self.last_control.service_admission.as_ref().unwrap()
+        }
+
+        #[track_caller]
+        fn brake_loss(&self) -> &BrakeLoss {
+            self.last_control.brake_loss.as_ref().unwrap()
+        }
+
+        #[track_caller]
+        fn last_reason(&self) -> RateReason {
+            self.rate_changes.back().unwrap().reason
+        }
+    }
+
+    // Replay the same 100ms admitted-report/probe sequence until the first
+    // successful increase. Callers retain their distinct bounds and assertions.
+    fn seek_growth(
+        controller: &mut PathController,
+        sample: &mut Observation,
+        times: std::ops::RangeInclusive<u64>,
+        above_bps: u64,
+    ) -> Option<u64> {
+        for now in times.step_by(100_000) {
+            controller.probe_admitted(now - 100_000);
+            *sample = monitor_step(controller, sample, now, 80.0, now - 100_000);
+            if controller.rate_bps > above_bps {
+                return Some(now);
+            }
+        }
+        None
+    }
+
+    fn wire_step(controller: &mut PathController, previous: &Observation, now: u64) -> Observation {
+        controller.probe_admitted(now - 100_000);
+        let mut sample = wire_admitted_report_060(controller, previous, now);
+        sample.probe_age_us = Some(20_000);
+        controller.observe(&sample);
+        sample
+    }
+
+    fn monitor_step(
+        controller: &mut PathController,
+        previous: &Observation,
+        now: u64,
+        rtt_ms: f64,
+        request_us: u64,
+    ) -> Observation {
+        let sample = monitor_reply_034(controller, previous, now, rtt_ms, request_us);
+        controller.observe(&sample);
+        sample
+    }
+
+    fn advance_native_delivery(
+        controller: &mut PathController,
+        sample: &mut Observation,
+        now: u64,
+        rtt: f64,
+    ) {
+        let admitted = exercise_budget(controller, sample.now_us, now - sample.now_us);
+        sample.now_us = now;
+        sample.report_number += 1;
+        sample.delivered_bytes += admitted;
+        sample.delivered_bps = Some(admitted as f64 * 80.0);
+        sample.delivery_report_time_us = Some(now);
+        sample.set_rtt(rtt);
+        sample.probe_sample_id += 1;
+    }
+
+    fn first_growth_observation(rtt_ms: f64) -> (PathController, Observation) {
+        let mut controller = PathController::new(20_000_000, 20);
+        let mut sample = observation(0, rtt_ms);
+        sample.delivery_sample_span_us = 100_000;
+        sample.delivery_report_time_us = Some(100_000_000);
+        sample.delivered_bps = Some(START_BPS as f64);
+        controller.observe(&sample);
+        exercise_budget(&mut controller, 0, CONTROL_US);
+        sample.now_us = CONTROL_US;
+        sample.report_number = 2;
+        sample.delivered_bytes = 6400;
+        sample.delivery_report_time_us = Some(100_200_000);
+        (controller, sample)
+    }
+
+    fn has_rate_reason(controller: &PathController, reason: RateReason) -> bool {
+        controller
+            .rate_changes
+            .iter()
+            .any(|change| std::mem::discriminant(&change.reason) == std::mem::discriminant(&reason))
+    }
+
     fn native_service_fixture() -> (PathController, Observation) {
         let mut controller = PathController::new(100_000_000, 100);
         let mut sample = observation(0, 50.0);
@@ -4602,7 +4739,7 @@ mod tests {
         controller.observe_native_service(&sample, 2_000_000, 50_000);
         assert_eq!(controller.rate_bps, 1_920_000);
         assert!(matches!(
-            controller.rate_changes.back().unwrap().reason,
+            controller.last_reason(),
             RateReason::NativeIdleRestart
         ));
     }
@@ -4616,7 +4753,7 @@ mod tests {
         assert_eq!(controller.rate_bps, 1_920_000);
         assert_eq!(controller.tokens, ordinary.tokens);
         assert!(matches!(
-            controller.rate_changes.back().unwrap().reason,
+            controller.last_reason(),
             RateReason::NativeIdleRestart
         ));
         let count = controller.native_service_recoveries;
@@ -4629,20 +4766,12 @@ mod tests {
         let (mut controller, mut sample) = idle_native_fixture();
         sample.transport_blocked = true;
         controller.observe_native_service(&sample, 2_000_000, 50_000);
-        assert!(
-            !controller
-                .rate_changes
-                .iter()
-                .any(|change| matches!(change.reason, RateReason::NativeIdleRestart))
-        );
+        assert!(!has_rate_reason(&controller, RateReason::NativeIdleRestart));
         sample.now_us += 100_000;
         sample.transport_blocked = false;
         controller.observe_native_service(&sample, 2_000_000, 50_000);
         assert!(
-            controller
-                .rate_changes
-                .iter()
-                .any(|change| matches!(change.reason, RateReason::NativeIdleRestart)),
+            has_rate_reason(&controller, RateReason::NativeIdleRestart),
             "a transient native block consumed the idle restart"
         );
     }
@@ -4661,10 +4790,7 @@ mod tests {
         controller.observe_native_service(&sample, 2_000_000, 50_000);
         assert_eq!(controller.native_restart_until_us, None);
         assert!(
-            !controller
-                .rate_changes
-                .iter()
-                .any(|change| matches!(change.reason, RateReason::NativeIdleRestart)),
+            !has_rate_reason(&controller, RateReason::NativeIdleRestart),
             "deferred startup must not undo an intervening brake"
         );
     }
@@ -4681,7 +4807,7 @@ mod tests {
         assert_eq!(controller.rate_bps, measured);
         assert_eq!(controller.tokens, ordinary.tokens);
         assert!(matches!(
-            controller.rate_changes.back().unwrap().reason,
+            controller.last_reason(),
             RateReason::NativeIdleRestart
         ));
     }
@@ -4696,10 +4822,8 @@ mod tests {
         sample.loss_sample_rate = Some(1.0);
         sample.loss_rate = 1.0;
         sample.feedback_sample_symbols = 1000;
-        sample.finalized_expected = Some(1000);
-        sample.finalized_lost = Some(1000);
-        sample.admitted_symbols = Some(1000);
-        sample.admitted_symbol_bytes = Some(1_025_000);
+        sample.set_finalized(Some(1000), Some(1000));
+        sample.set_admitted(Some(1000), Some(1_025_000));
         controller.observe_native_service(&sample, 2_000_000, 50_000);
         assert_eq!(controller.native_restart_until_us, None);
     }
@@ -4712,7 +4836,7 @@ mod tests {
         controller.observe_native_service(&sample, 2_000_000, 50_000);
         assert_eq!(controller.rate_bps, 1_920_000);
         assert!(matches!(
-            controller.rate_changes.back().unwrap().reason,
+            controller.last_reason(),
             RateReason::NativeIdleRestart
         ));
     }
@@ -4725,12 +4849,7 @@ mod tests {
         sample.now_us += NATIVE_IDLE_RESTART_US + 1;
         sample.transport_blocked = false;
         controller.observe_native_service(&sample, 2_000_000, 50_000);
-        assert!(
-            !controller
-                .rate_changes
-                .iter()
-                .any(|change| matches!(change.reason, RateReason::NativeIdleRestart))
-        );
+        assert!(!has_rate_reason(&controller, RateReason::NativeIdleRestart));
         assert_eq!(controller.native_restart_until_us, None);
     }
 
@@ -4741,9 +4860,7 @@ mod tests {
             match case {
                 0 => sample.transport_blocked = true,
                 1 => {
-                    sample.rtt_ms = 200.0;
-                    sample.probe_rtt_ms = Some(200.0);
-                    sample.probe_latest_rtt_ms = Some(200.0);
+                    sample.set_rtt(200.0);
                 }
                 2 => {
                     controller.loss_test = Some(LossTest {
@@ -4760,10 +4877,8 @@ mod tests {
                     sample.loss_sample_rate = Some(1.0);
                     sample.loss_rate = 1.0;
                     sample.feedback_sample_symbols = 1000;
-                    sample.finalized_expected = Some(1000);
-                    sample.finalized_lost = Some(1000);
-                    sample.admitted_symbols = Some(1000);
-                    sample.admitted_symbol_bytes = Some(1_025_000);
+                    sample.set_finalized(Some(1000), Some(1000));
+                    sample.set_admitted(Some(1000), Some(1_025_000));
                 }
                 6 => {
                     controller.loss_test = Some(LossTest {
@@ -4778,10 +4893,7 @@ mod tests {
             }
             controller.observe_native_service(&sample, 2_000_000, 50_000);
             assert!(
-                !controller
-                    .rate_changes
-                    .iter()
-                    .any(|change| matches!(change.reason, RateReason::NativeIdleRestart)),
+                !has_rate_reason(&controller, RateReason::NativeIdleRestart),
                 "case {case}"
             );
         }
@@ -4803,7 +4915,7 @@ mod tests {
         controller.observe_native_service(&sample, 2_000_000, 50_000);
         assert_eq!(controller.rate_bps, 1_920_000);
         assert!(matches!(
-            controller.rate_changes.back().unwrap().reason,
+            controller.last_reason(),
             RateReason::NativeIdleRestart
         ));
     }
@@ -4825,7 +4937,7 @@ mod tests {
             Some(32_000_000)
         );
         assert!(matches!(
-            candidate.rate_changes.back().unwrap().reason,
+            candidate.last_reason(),
             RateReason::NativeServiceRecovery
         ));
         assert!(!candidate.allow(sample.now_us, 1000, 101.0));
@@ -4863,7 +4975,7 @@ mod tests {
         controller.observe_native_service(&sample, 200_000, 50_000);
         assert!(controller.rate_bps > previous);
         assert!(matches!(
-            controller.rate_changes.back().unwrap().reason,
+            controller.last_reason(),
             RateReason::NativeServiceRecovery
         ));
     }
@@ -4884,9 +4996,7 @@ mod tests {
                     sample.loss_rate = 1.0;
                 }
                 7 => {
-                    sample.rtt_ms = 150.0;
-                    sample.probe_rtt_ms = Some(150.0);
-                    sample.probe_latest_rtt_ms = Some(150.0);
+                    sample.set_rtt(150.0);
                 }
                 8 => controller.growth_not_before_us = sample.now_us + 1,
                 9 => controller.last_brake_us = Some(sample.now_us - 1),
@@ -4896,10 +5006,7 @@ mod tests {
             }
             controller.observe_native_service(&sample, 200_000, 50_000);
             assert!(
-                !controller
-                    .rate_changes
-                    .iter()
-                    .any(|r| matches!(r.reason, RateReason::NativeServiceRecovery)),
+                !has_rate_reason(&controller, RateReason::NativeServiceRecovery),
                 "case {case}"
             );
         }
@@ -4936,12 +5043,10 @@ mod tests {
             let (mut controller, sample) = native_service_fixture();
             controller.observe_native_service(&sample, cwnd, rtt);
             assert_eq!(controller.last_control.native_service_hint_bps, None);
-            assert!(
-                !controller
-                    .rate_changes
-                    .iter()
-                    .any(|r| matches!(r.reason, RateReason::NativeServiceRecovery))
-            );
+            assert!(!has_rate_reason(
+                &controller,
+                RateReason::NativeServiceRecovery
+            ));
         }
         let (mut controller, sample) = native_service_fixture();
         controller.observe_native_service(&sample, u64::MAX, 1);
@@ -5020,16 +5125,7 @@ mod tests {
         let recovered = controller.rate_bps;
         assert_eq!(controller.native_service_recoveries, 1);
         for now in [200_000, 300_000, 400_000] {
-            let admitted = exercise_budget(&mut controller, sample.now_us, now - sample.now_us);
-            sample.now_us = now;
-            sample.report_number += 1;
-            sample.delivered_bytes += admitted;
-            sample.delivered_bps = Some(admitted as f64 * 80.0);
-            sample.delivery_report_time_us = Some(now);
-            sample.rtt_ms = 150.0;
-            sample.probe_rtt_ms = Some(150.0);
-            sample.probe_latest_rtt_ms = Some(150.0);
-            sample.probe_sample_id += 1;
+            advance_native_delivery(&mut controller, &mut sample, now, 150.0);
             controller.observe_native_service(&sample, 2_000_000, 150_000);
         }
         assert!(controller.rate_bps < recovered);
@@ -5068,16 +5164,7 @@ mod tests {
             controller.observe_native_service(&sample, 200_000, 50_000);
             let before = controller.rate_bps;
             for now in [200_000, 300_000, 400_000] {
-                let admitted = exercise_budget(&mut controller, sample.now_us, now - sample.now_us);
-                sample.now_us = now;
-                sample.report_number += 1;
-                sample.delivered_bytes += admitted;
-                sample.delivered_bps = Some(admitted as f64 * 80.0);
-                sample.delivery_report_time_us = Some(now);
-                sample.rtt_ms = 150.0;
-                sample.probe_rtt_ms = Some(150.0);
-                sample.probe_latest_rtt_ms = Some(150.0);
-                sample.probe_sample_id += 1;
+                advance_native_delivery(&mut controller, &mut sample, now, 150.0);
                 controller.observe_native_service(&sample, 2_000_000, 150_000);
             }
             assert!(controller.rate_bps < before);
@@ -5096,16 +5183,7 @@ mod tests {
             controller.observe_native_service(&sample, 200_000, 50_000);
             let before = controller.rate_bps;
             for now in [200_000, 300_000, 400_000] {
-                let admitted = exercise_budget(&mut controller, sample.now_us, now - sample.now_us);
-                sample.now_us = now;
-                sample.report_number += 1;
-                sample.delivered_bytes += admitted;
-                sample.delivered_bps = Some(admitted as f64 * 80.0);
-                sample.delivery_report_time_us = Some(now);
-                sample.rtt_ms = 150.0;
-                sample.probe_rtt_ms = Some(150.0);
-                sample.probe_latest_rtt_ms = Some(150.0);
-                sample.probe_sample_id += 1;
+                advance_native_delivery(&mut controller, &mut sample, now, 150.0);
                 // This report still describes ACK/status service. The first
                 // TLS record has only just entered the sender queue.
                 sample.startup_backlog = now == 300_000;
@@ -5153,16 +5231,7 @@ mod tests {
     #[test]
     fn native_service_cannot_double_past_a_measured_queue_brake() {
         fn report(controller: &mut PathController, sample: &mut Observation, now: u64, rtt: f64) {
-            let admitted = exercise_budget(controller, sample.now_us, now - sample.now_us);
-            sample.now_us = now;
-            sample.report_number += 1;
-            sample.delivered_bytes += admitted;
-            sample.delivered_bps = Some(admitted as f64 * 80.0);
-            sample.delivery_report_time_us = Some(now);
-            sample.rtt_ms = rtt;
-            sample.probe_rtt_ms = Some(rtt);
-            sample.probe_latest_rtt_ms = Some(rtt);
-            sample.probe_sample_id += 1;
+            advance_native_delivery(controller, sample, now, rtt);
             // The native window claims the 100 Mbit/s maximum throughout.
             controller.observe_native_service(sample, 2_000_000, (rtt * 1000.0) as u64);
         }
@@ -5380,10 +5449,8 @@ mod tests {
         sample.delivered_bytes = 0;
         sample.delivered_bps = None;
         sample.probe_age_us = None;
-        sample.probe_rtt_ms = None;
-        sample.probe_latest_rtt_ms = None;
-        sample.feedback_age_us = None;
-        sample.positive_delivery_age_us = None;
+        sample.set_probe_rtt(None);
+        sample.set_delivery_age(None);
         sample.feedback_sample_symbols = 0;
         controller.observe_native(&sample, None, 12_000, 1_000);
         assert_eq!(
@@ -5427,8 +5494,7 @@ mod tests {
         sample.generation += 1;
         sample.report_number = 1;
         sample.probe_age_us = None;
-        sample.probe_rtt_ms = None;
-        sample.probe_latest_rtt_ms = None;
+        sample.set_probe_rtt(None);
         controller.observe_native(&sample, None, 12_000, 80_000);
         assert_eq!(controller.rate_bps, 1_200_000);
         assert_eq!(controller.tokens, 2400.0);
@@ -5440,8 +5506,7 @@ mod tests {
         let mut loss = observation(0, 1.0);
         loss.feedback_sample_symbols = 64;
         loss.loss_sample_rate = Some(1.0);
-        loss.finalized_expected = Some(64);
-        loss.finalized_lost = Some(64);
+        loss.set_finalized(Some(64), Some(64));
         loss.admitted_symbols = Some(64);
         loss.delivered_bps = Some(0.0);
         loss.delivered_bytes = 0;
@@ -5449,12 +5514,7 @@ mod tests {
         loss.probe_age_us = None;
         controller.observe_native(&loss, None, 12_000, 1_000);
         assert!(controller.rate_bps <= START_BPS);
-        assert!(
-            !controller
-                .rate_changes
-                .iter()
-                .any(|change| matches!(change.reason, RateReason::NativeStartup))
-        );
+        assert!(!has_rate_reason(&controller, RateReason::NativeStartup));
 
         // Establish the RTT baseline first. A first absolute probe RTT alone
         // cannot prove queue growth; two actual subsequent elevated samples do.
@@ -5506,8 +5566,7 @@ mod tests {
             sample.admitted_symbol_bytes = Some(received);
             sample.admitted_symbols = Some(received / 1000);
             sample.feedback_sample_symbols = 900;
-            sample.finalized_expected = Some(received / 1000);
-            sample.finalized_lost = Some(0);
+            sample.set_finalized(Some(received / 1000), Some(0));
             controller.observe(&sample);
             assert_eq!(
                 controller.rate_bps, 100_000_000,
@@ -5533,12 +5592,10 @@ mod tests {
             controller.observe(&sample);
         }
         assert!(controller.rate_bps < 100_000_000);
-        assert!(
-            controller
-                .rate_changes
-                .iter()
-                .any(|change| matches!(change.reason, RateReason::TransportBlockedBrake))
-        );
+        assert!(has_rate_reason(
+            &controller,
+            RateReason::TransportBlockedBrake
+        ));
     }
 
     #[derive(serde::Serialize)]
@@ -6007,8 +6064,7 @@ mod tests {
         sample.delivery_sample_span_us = 197_867;
         sample.admitted_symbol_bytes = Some(3_764_390);
         sample.admitted_symbols = Some(4_041);
-        sample.finalized_expected = Some(3_753);
-        sample.finalized_lost = Some(299);
+        sample.set_finalized(Some(3_753), Some(299));
         sample.feedback_sample_symbols = 753;
         sample.loss_rate = 0.08;
         sample.loss_sample_rate = Some(59.0 / 753.0);
@@ -6613,8 +6669,10 @@ mod tests {
         sample.delivered_bytes = previous.delivered_bytes + delivered;
         sample.delivered_bps = Some(delivered as f64 * 8_000_000.0 / span as f64);
         sample.delivery_sample_span_us = span;
-        sample.admitted_symbols = Some(previous.admitted_symbols.unwrap_or(0) + admitted / 1000);
-        sample.admitted_symbol_bytes = Some(previous.admitted_symbol_bytes.unwrap_or(0) + admitted);
+        sample.set_admitted(
+            Some(previous.admitted_symbols.unwrap_or(0) + admitted / 1000),
+            Some(previous.admitted_symbol_bytes.unwrap_or(0) + admitted),
+        );
         sample
     }
 
@@ -6651,8 +6709,10 @@ mod tests {
         let mut sample = short_observation_022(now, 80.0);
         sample.delivered_bytes = previous.delivered_bytes + bytes;
         sample.delivered_bps = Some(bytes as f64 * 8_000_000.0 / (now - previous.now_us) as f64);
-        sample.admitted_symbols = Some(previous.admitted_symbols.unwrap_or(0) + symbols);
-        sample.admitted_symbol_bytes = Some(previous.admitted_symbol_bytes.unwrap_or(0) + bytes);
+        sample.set_admitted(
+            Some(previous.admitted_symbols.unwrap_or(0) + symbols),
+            Some(previous.admitted_symbol_bytes.unwrap_or(0) + bytes),
+        );
         sample
     }
 
@@ -6661,18 +6721,15 @@ mod tests {
         let mut sample = short_observation_022(200_000, 80.0);
         sample.delivered_bytes = 0;
         sample.delivered_bps = Some(0.0);
-        sample.admitted_symbols = Some(0);
-        sample.admitted_symbol_bytes = Some(0);
-        sample.finalized_expected = Some(0);
-        sample.finalized_lost = Some(0);
+        sample.set_admitted(Some(0), Some(0));
+        sample.set_finalized(Some(0), Some(0));
         controller.observe(&sample);
         controller.tokens = 0.0;
         for now in (300_000..=5_000_000).step_by(100_000) {
             controller.probe_admitted(now - 100_000);
             sample = wire_admitted_report_060(&mut controller, &sample, now);
             sample.probe_age_us = Some(20_000);
-            sample.finalized_expected = Some(0);
-            sample.finalized_lost = Some(0);
+            sample.set_finalized(Some(0), Some(0));
             if (2_500_000..=2_800_000).contains(&now) {
                 sample.delivered_bytes -= 1025;
                 sample.delivered_bps = sample.delivered_bps.map(|bps| bps - 82_000.0);
@@ -6698,8 +6755,10 @@ mod tests {
             controller.probe_admitted(now - 100_000);
             sample = wire_admitted_report_060(&mut controller, &sample, now);
             sample.probe_age_us = Some(20_000);
-            sample.finalized_expected = Some(if now == 5_100_000 { 32 } else { 64 });
-            sample.finalized_lost = Some(if now == 5_100_000 { 2 } else { 4 });
+            sample.set_finalized(
+                Some(if now == 5_100_000 { 32 } else { 64 }),
+                Some(if now == 5_100_000 { 2 } else { 4 }),
+            );
             sample.loss_sample_rate = Some(0.0625);
             sample.feedback_sample_symbols = if now <= 5_200_000 { 32 } else { 0 };
             add_loss_queue(&controller, &mut sample);
@@ -6713,8 +6772,7 @@ mod tests {
         controller.probe_admitted(5_400_000);
         let mut sample = wire_admitted_report_060(controller, previous, 5_500_000);
         sample.probe_age_us = Some(20_000);
-        sample.finalized_expected = Some(64);
-        sample.finalized_lost = Some(4);
+        sample.set_finalized(Some(64), Some(4));
         sample.feedback_sample_symbols = 0;
         add_loss_queue(controller, &mut sample);
         sample
@@ -6737,8 +6795,7 @@ mod tests {
             (sample.delivered_bytes - previous.delivered_bytes) as f64 * 8_000_000.0
                 / (now - previous.now_us) as f64,
         );
-        sample.finalized_expected = Some(expected);
-        sample.finalized_lost = Some(lost);
+        sample.set_finalized(Some(expected), Some(lost));
         sample.feedback_sample_symbols = expected - previous_expected;
         sample.loss_sample_rate = Some(
             (lost - previous.finalized_lost.unwrap()) as f64
@@ -6883,8 +6940,7 @@ mod tests {
         endpoint.delivery_report_time_us = Some(500_586);
         endpoint.delivered_bytes = 320_978;
         endpoint.delivered_bps = Some(5_129_646.313812839);
-        endpoint.admitted_symbols = Some(356);
-        endpoint.admitted_symbol_bytes = Some(bytes + 1020);
+        endpoint.set_admitted(Some(356), Some(bytes + 1020));
         controller.observe(&endpoint);
         assert_eq!(controller.rate_bps, 6_857_088);
         // The later short control interval, probe and queue coordinates are
@@ -6894,10 +6950,8 @@ mod tests {
         sample.delivered_bytes = endpoint.delivered_bytes;
         sample.delivered_bps = Some(4_427_557.244275573);
         sample.delivery_report_time_us = Some(600_596);
-        sample.admitted_symbols = endpoint.admitted_symbols;
-        sample.admitted_symbol_bytes = endpoint.admitted_symbol_bytes;
-        sample.finalized_expected = Some(24_187);
-        sample.finalized_lost = Some(3_182);
+        sample.set_admitted(endpoint.admitted_symbols, endpoint.admitted_symbol_bytes);
+        sample.set_finalized(Some(24_187), Some(3_182));
         sample.probe_sample_id = 156;
         sample.probe_age_us = Some(8_812);
         sample.rtt_ms = 132.194981;
@@ -6926,7 +6980,7 @@ mod tests {
         controller.observe(&sample);
         assert!(controller.loss_evidence.ordinary());
         assert!(!controller.loss_pressure);
-        let pair = controller.last_control.service_admission.as_ref().unwrap();
+        let pair = controller.service_admission();
         assert_eq!(pair.span_us, 500_534);
         assert_eq!(pair.symbols, 355);
         assert_eq!(pair.symbol_bytes, 362_131);
@@ -7061,8 +7115,7 @@ mod tests {
         let mut sample = short_observation_022(0, 80.0);
         sample.delivered_bytes = 0;
         sample.delivered_bps = Some(0.0);
-        sample.admitted_symbols = Some(0);
-        sample.admitted_symbol_bytes = Some(0);
+        sample.set_admitted(Some(0), Some(0));
         observe_monitor_fixture(&mut controller, &sample, guided);
         controller.tokens = 0.0;
         for now in (100_000..=1_000_000).step_by(100_000) {
@@ -7094,10 +7147,7 @@ mod tests {
         }
         let grown = controller.rate_bps;
         assert!(grown > 138_000);
-        assert_eq!(
-            controller.growth_monitor.as_ref().unwrap().armed_us,
-            1_200_000
-        );
+        assert_eq!(controller.monitor().armed_us, 1_200_000);
         controller.tokens = 0.0;
         let before_reply = sample.probe_sample_id;
         controller.probe_admitted(1_250_000);
@@ -7187,8 +7237,7 @@ mod tests {
                     sample.probe_latest_rtt_ms = Some(200.0);
                 }
                 "stale" => {
-                    sample.positive_delivery_age_us = Some(FRESH_US + 1);
-                    sample.feedback_age_us = Some(FRESH_US + 1);
+                    sample.set_delivery_age(Some(FRESH_US + 1));
                     sample.probe_age_us = Some(FRESH_US + 1);
                 }
                 "generation" => sample.generation += 1,
@@ -7217,17 +7266,11 @@ mod tests {
     fn a_pending_growth_monitor_keeps_underfilled_actual_admissions() {
         let (mut controller, mut sample) = quantized_admission_at_rate(146_640);
         for now in [1_100_000, 1_200_000] {
-            controller.probe_admitted(now - 100_000);
-            sample = wire_admitted_report_060(&mut controller, &sample, now);
-            sample.probe_age_us = Some(20_000);
-            controller.observe(&sample);
+            sample = wire_step(&mut controller, &sample, now);
         }
         let grown = controller.rate_bps;
         assert!(grown > 146_640);
-        assert_eq!(
-            controller.growth_monitor.as_ref().unwrap().armed_us,
-            1_200_000
-        );
+        assert_eq!(controller.monitor().armed_us, 1_200_000);
         // Use a whole-packet phase with no residual credit after actual growth.
         controller.tokens = 0.0;
         let before_reply = sample.probe_sample_id;
@@ -7263,7 +7306,7 @@ mod tests {
             controller.last_control.admitted_bytes as f64
                 >= controller.last_control.integrated_allowance_bytes * 0.9
         );
-        let settled = controller.last_control.growth_monitor.as_ref().unwrap();
+        let settled = controller.control_monitor();
         assert_eq!(settled.armed_us, 1_200_000);
         assert!(settled.second_reply.is_some() && !settled.withdrawn);
     }
@@ -7279,10 +7322,7 @@ mod tests {
         controller.tokens = 0.0;
         let baseline = controller.rate_bps;
         for now in [300_000, 400_000, 500_000] {
-            controller.probe_admitted(now - 100_000);
-            sample = wire_admitted_report_060(&mut controller, &sample, now);
-            sample.probe_age_us = Some(20_000);
-            controller.observe(&sample);
+            sample = wire_step(&mut controller, &sample, now);
             if now <= 400_000 {
                 assert_eq!(controller.rate_bps, baseline);
             }
@@ -7312,10 +7352,7 @@ mod tests {
             controller.tokens = 0.0;
             let baseline = controller.rate_bps;
             for now in [300_000, 400_000] {
-                controller.probe_admitted(now - 100_000);
-                sample = wire_admitted_report_060(&mut controller, &sample, now);
-                sample.probe_age_us = Some(20_000);
-                controller.observe(&sample);
+                sample = wire_step(&mut controller, &sample, now);
             }
             assert_eq!(controller.last_control_us, 200_000);
             for now in [500_000, 600_000, 700_000] {
@@ -7323,8 +7360,7 @@ mod tests {
                 // cannot manufacture byte feedback or renew its original age.
                 let mut next = sample.clone();
                 next.now_us = now;
-                next.positive_delivery_age_us = Some(now - 400_000);
-                next.feedback_age_us = Some(now - 400_000);
+                next.set_delivery_age(Some(now - 400_000));
                 controller.probe_admitted(now - 100_000);
                 next.probe_sample_id += (now - 400_000) / 100_000;
                 next.probe_age_us = Some(20_000);
@@ -7354,10 +7390,7 @@ mod tests {
         let (mut controller, mut sample) = quantized_admission_060();
         let baseline = controller.rate_bps;
         for now in [1_100_000, 1_200_000, 1_300_000] {
-            controller.probe_admitted(now - 100_000);
-            sample = wire_admitted_report_060(&mut controller, &sample, now);
-            sample.probe_age_us = Some(20_000);
-            controller.observe(&sample);
+            sample = wire_step(&mut controller, &sample, now);
             if now <= 1_200_000 {
                 assert_eq!(controller.rate_bps, baseline);
             }
@@ -7387,10 +7420,7 @@ mod tests {
             let (mut controller, mut sample) = quantized_admission_060();
             let baseline = controller.rate_bps;
             for now in [1_100_000, 1_200_000] {
-                controller.probe_admitted(now - 100_000);
-                sample = wire_admitted_report_060(&mut controller, &sample, now);
-                sample.probe_age_us = Some(20_000);
-                controller.observe(&sample);
+                sample = wire_step(&mut controller, &sample, now);
             }
             assert_eq!(controller.last_control_us, 1_000_000);
             for now in [1_300_000, 1_400_000, 1_500_000] {
@@ -7398,17 +7428,14 @@ mod tests {
                 let mut next = short_observation_022(now, 80.0);
                 next.delivered_bytes = sample.delivered_bytes;
                 next.delivered_bps = Some(0.0);
-                next.admitted_symbols = sample.admitted_symbols;
-                next.admitted_symbol_bytes = sample.admitted_symbol_bytes;
+                next.set_admitted(sample.admitted_symbols, sample.admitted_symbol_bytes);
                 next.probe_age_us = Some(20_000);
                 next.positive_delivery_age_us = Some(now - 1_200_000);
                 match boundary {
                     "idle" => next.offered_backlog = false,
                     "pressure" => next.send_queue_bytes = 10_000,
                     "stale" => {
-                        next.feedback_age_us = Some(FRESH_US + 1);
-                        next.positive_delivery_age_us = Some(FRESH_US + 1);
-                        next.probe_age_us = Some(FRESH_US + 1);
+                        next.set_evidence_age(Some(FRESH_US + 1));
                     }
                     "generation" => next.generation += 1,
                     _ => {}
@@ -7553,10 +7580,10 @@ mod tests {
         controller.observe(&second);
         assert_eq!(controller.rate_bps, 307_200);
         assert!(matches!(
-            controller.rate_changes.back().unwrap().reason,
+            controller.last_reason(),
             RateReason::GrowthWithdrawalBrake
         ));
-        let monitor = controller.last_control.growth_monitor.as_ref().unwrap();
+        let monitor = controller.control_monitor();
         assert_eq!(
             monitor.successful_request_us,
             [Some(601_000), Some(701_000)]
@@ -7594,9 +7621,7 @@ mod tests {
             match boundary {
                 "idle" => sample.offered_backlog = false,
                 "pressure" => {
-                    sample.rtt_ms = 110.0;
-                    sample.probe_rtt_ms = Some(110.0);
-                    sample.probe_latest_rtt_ms = Some(110.0);
+                    sample.set_rtt(110.0);
                 }
                 "legacy" => {
                     controller.fast_feedback_seen = false;
@@ -7633,12 +7658,12 @@ mod tests {
         // Another path can wake this sender while this path's report remains
         // unchanged. Its real admissions continue, and report/probe ages advance.
         let admitted = exercise_budget(&mut controller, 300_000, 99_000);
-        sample.admitted_symbols = Some(sample.admitted_symbols.unwrap() + admitted / 1000);
-        sample.admitted_symbol_bytes = Some(sample.admitted_symbol_bytes.unwrap() + admitted);
+        sample.set_admitted(
+            Some(sample.admitted_symbols.unwrap() + admitted / 1000),
+            Some(sample.admitted_symbol_bytes.unwrap() + admitted),
+        );
         sample.now_us = 399_000;
-        sample.feedback_age_us = Some(99_000);
-        sample.positive_delivery_age_us = Some(99_000);
-        sample.probe_age_us = Some(99_000);
+        sample.set_evidence_age(Some(99_000));
         schedule.evidence_received();
         assert!(schedule.take_due(sample.now_us).is_some());
         controller.observe(&sample);
@@ -7649,12 +7674,12 @@ mod tests {
         schedule.evidence_received();
         assert!(schedule.take_due(399_999).is_none());
         let admitted = exercise_budget(&mut controller, 399_000, 1000);
-        sample.admitted_symbols = Some(sample.admitted_symbols.unwrap() + admitted / 1000);
-        sample.admitted_symbol_bytes = Some(sample.admitted_symbol_bytes.unwrap() + admitted);
+        sample.set_admitted(
+            Some(sample.admitted_symbols.unwrap() + admitted / 1000),
+            Some(sample.admitted_symbol_bytes.unwrap() + admitted),
+        );
         sample.now_us = 400_000;
-        sample.feedback_age_us = Some(100_000);
-        sample.positive_delivery_age_us = Some(100_000);
-        sample.probe_age_us = Some(100_000);
+        sample.set_evidence_age(Some(100_000));
         assert!(schedule.take_due(sample.now_us).is_some());
         controller.observe(&sample);
         assert!(controller.rate_bps > grown_at_200);
@@ -7665,14 +7690,13 @@ mod tests {
         let mut previous_at = 400_000;
         for at in [401_000, 450_000, 500_000, 501_000] {
             let admitted = exercise_budget(&mut controller, previous_at, at - previous_at);
-            sample.admitted_symbols = Some(sample.admitted_symbols.unwrap() + admitted / 1000);
-            sample.admitted_symbol_bytes = Some(sample.admitted_symbol_bytes.unwrap() + admitted);
+            sample.set_admitted(
+                Some(sample.admitted_symbols.unwrap() + admitted / 1000),
+                Some(sample.admitted_symbol_bytes.unwrap() + admitted),
+            );
             sample.now_us = at;
-            sample.feedback_age_us = Some(at - 300_000);
-            sample.positive_delivery_age_us = Some(at - 300_000);
-            sample.rtt_ms = 95.0;
-            sample.probe_rtt_ms = Some(95.0);
-            sample.probe_latest_rtt_ms = Some(95.0);
+            sample.set_delivery_age(Some(at - 300_000));
+            sample.set_rtt(95.0);
             sample.probe_sample_id = pressure_probe;
             sample.probe_age_us = Some(at - 401_000);
             schedule.evidence_received();
@@ -7688,10 +7712,7 @@ mod tests {
             } else {
                 assert!(controller.rate_bps < before_pressure);
                 assert_eq!(controller.last_brake_us, Some(501_000));
-                assert!(matches!(
-                    controller.rate_changes.back().unwrap().reason,
-                    RateReason::QueueBrake
-                ));
+                assert!(matches!(controller.last_reason(), RateReason::QueueBrake));
             }
             previous_at = at;
         }
@@ -7733,7 +7754,7 @@ mod tests {
         let sample = admitted_report_026(&mut controller, &sample, 600_000, u64::MAX);
         controller.observe(&sample);
         assert_eq!(controller.rate_bps, 334_506);
-        let monitor = controller.growth_monitor.as_ref().unwrap();
+        let monitor = controller.monitor();
         assert_eq!(
             (monitor.previous_bps, monitor.pacing_bps),
             (307_200, 334_506)
@@ -7751,7 +7772,7 @@ mod tests {
         controller.observe(&sample);
         let grown = controller.rate_bps;
         assert!(grown > baseline);
-        let armed = controller.growth_monitor.as_ref().unwrap().armed_us;
+        let armed = controller.monitor().armed_us;
         let first_request = armed + 1;
         controller.probe_admitted(first_request);
         let mut first = monitor_reply_034(
@@ -7764,22 +7785,8 @@ mod tests {
         first.probe_sample_id = sample.probe_sample_id + 1;
         first.report_number = sample.report_number + 1;
         controller.observe(&first);
-        assert!(
-            controller
-                .growth_monitor
-                .as_ref()
-                .unwrap()
-                .first_reply
-                .is_some()
-        );
-        assert!(
-            controller
-                .growth_monitor
-                .as_ref()
-                .unwrap()
-                .second_reply
-                .is_none()
-        );
+        assert!(controller.monitor().first_reply.is_some());
+        assert!(controller.monitor().second_reply.is_none());
         let second_request = first_request + FAST_PROBE_US;
         controller.probe_admitted(second_request);
         let mut second = monitor_reply_034(
@@ -7818,7 +7825,7 @@ mod tests {
             controller.observe(&sample);
             let grown = controller.rate_bps;
             assert!(grown > baseline);
-            let armed = controller.growth_monitor.as_ref().unwrap().armed_us;
+            let armed = controller.monitor().armed_us;
             let first_request = (last_request + FAST_PROBE_US).max(armed + 1);
             assert!(!controller.decision(first_request - 1).probe_due);
             assert!(controller.decision(first_request).probe_due);
@@ -7976,18 +7983,8 @@ mod tests {
             controller.rate_bps, grown,
             "one clear reply cannot replace the increment still awaiting its second actual reply"
         );
-        assert_eq!(
-            controller.growth_monitor.as_ref().unwrap().armed_us,
-            original.armed_us
-        );
-        assert!(
-            controller
-                .growth_monitor
-                .as_ref()
-                .unwrap()
-                .first_reply
-                .is_some()
-        );
+        assert_eq!(controller.monitor().armed_us, original.armed_us);
+        assert!(controller.monitor().first_reply.is_some());
     }
 
     fn monitor_reply_034(
@@ -8001,8 +7998,7 @@ mod tests {
         // This fixture uses the actual probe source, without a synthetic Quinn
         // RTT that could mask its queue in the selected minimum.
         sample.rtt_ms = 0.0;
-        sample.probe_rtt_ms = Some(rtt_ms);
-        sample.probe_latest_rtt_ms = Some(rtt_ms);
+        sample.set_probe_rtt(Some(rtt_ms));
         sample.probe_age_us = Some(now - request_us - (rtt_ms * 1000.0).ceil() as u64);
         sample
     }
@@ -8010,23 +8006,15 @@ mod tests {
     fn first_monitored_reply_034(rtt_ms: f64) -> (PathController, Observation) {
         let (mut controller, sample) = monitored_growth_034();
         controller.probe_admitted(600_000);
-        assert_eq!(
-            controller
-                .growth_monitor
-                .as_ref()
-                .unwrap()
-                .successful_request_us,
-            [None, None]
-        );
+        assert_eq!(controller.monitor().successful_request_us, [None, None]);
         let mut held = admitted_report_026(&mut controller, &sample, 700_000, u64::MAX);
         held.probe_sample_id = sample.probe_sample_id;
         held.probe_age_us = Some(100_000);
         controller.observe(&held);
         controller.probe_admitted(700_000);
-        let sample = monitor_reply_034(&mut controller, &held, 800_000, rtt_ms, 700_000);
-        controller.observe(&sample);
+        let sample = monitor_step(&mut controller, &held, 800_000, rtt_ms, 700_000);
         assert_eq!(controller.rate_bps, 334_506);
-        let monitor = controller.growth_monitor.as_ref().unwrap();
+        let monitor = controller.monitor();
         assert!(monitor.first_reply.is_some());
         assert!(monitor.second_reply.is_none());
         controller.probe_admitted(800_000);
@@ -8047,8 +8035,7 @@ mod tests {
             let (mut controller, previous) = service_endpoint_032();
             let mut sample = admitted_report_026(&mut controller, &previous, 800_000, u64::MAX);
             sample.rtt_ms = 0.0;
-            sample.probe_rtt_ms = Some(88.0);
-            sample.probe_latest_rtt_ms = Some(88.0);
+            sample.set_probe_rtt(Some(88.0));
             let baseline = controller.rate_bps;
             controller.observe(&sample);
             let grown = controller.rate_bps;
@@ -8078,15 +8065,7 @@ mod tests {
                 if withdraw { baseline } else { grown },
                 "88 -> {first_rtt} -> {second_rtt} must be compared with the actual growth baseline"
             );
-            assert_eq!(
-                controller
-                    .last_control
-                    .growth_monitor
-                    .as_ref()
-                    .unwrap()
-                    .withdrawn,
-                withdraw
-            );
+            assert_eq!(controller.control_monitor().withdrawn, withdraw);
             assert!(controller.growth_monitor.is_none());
             let events = controller.rate_changes_total;
             controller.observe(&second);
@@ -8099,9 +8078,8 @@ mod tests {
         let (mut controller, sample) = first_monitored_reply_034(80.0);
         assert_eq!(controller.clean_growth_streak, 0);
         assert_eq!(controller.cautious_gain(), 1.03);
-        let settled = monitor_reply_034(&mut controller, &sample, 900_000, 80.0, 800_000);
-        controller.observe(&settled);
-        let evidence = controller.last_control.growth_monitor.as_ref().unwrap();
+        monitor_step(&mut controller, &sample, 900_000, 80.0, 800_000);
+        let evidence = controller.control_monitor();
         assert!(evidence.second_reply.is_some() && !evidence.withdrawn);
         assert_eq!(controller.clean_growth_streak, 1);
         assert!((controller.cautious_gain() - 1.06).abs() < 1e-12);
@@ -8111,10 +8089,9 @@ mod tests {
         // A withdrawn increase restarts from the smallest step.
         let (mut controller, sample) = first_monitored_reply_034(85.5);
         controller.clean_growth_streak = 2;
-        let rising = monitor_reply_034(&mut controller, &sample, 900_000, 86.0, 800_000);
-        controller.observe(&rising);
+        monitor_step(&mut controller, &sample, 900_000, 86.0, 800_000);
         assert!(matches!(
-            controller.rate_changes.back().unwrap().reason,
+            controller.last_reason(),
             RateReason::GrowthWithdrawalBrake
         ));
         assert_eq!(controller.clean_growth_streak, 0);
@@ -8130,12 +8107,11 @@ mod tests {
         let remembered = controller.remembered_bps;
         let draining = controller.draining_bps;
         let count = controller.rate_changes_total;
-        let sample = monitor_reply_034(&mut controller, &sample, 900_000, 86.0, 800_000);
-        controller.observe(&sample);
+        let sample = monitor_step(&mut controller, &sample, 900_000, 86.0, 800_000);
         assert_eq!(controller.rate_bps, 307_200);
         assert_eq!(controller.rate_changes_total, count + 1);
         assert!(matches!(
-            controller.rate_changes.back().unwrap().reason,
+            controller.last_reason(),
             RateReason::GrowthWithdrawalBrake
         ));
         assert_eq!(controller.last_brake_us, Some(900_000));
@@ -8148,7 +8124,7 @@ mod tests {
         assert_eq!(controller.remembered_bps, remembered);
         assert_eq!(controller.draining_bps, draining);
         assert!(!controller.drain_restore_pending);
-        let evidence = controller.last_control.growth_monitor.as_ref().unwrap();
+        let evidence = controller.control_monitor();
         assert!(evidence.withdrawn);
         assert_eq!(
             evidence.first_reply.as_ref().unwrap().inferred_request_us,
@@ -8164,25 +8140,20 @@ mod tests {
         assert_eq!(controller.rate_changes_total, count + 1);
         assert!(controller.last_control.growth_monitor.is_none());
         controller.probe_admitted(900_000);
-        let clear = monitor_reply_034(&mut controller, &sample, 1_000_000, 80.0, 900_000);
-        controller.observe(&clear);
+        monitor_step(&mut controller, &sample, 1_000_000, 80.0, 900_000);
         assert_eq!(
             controller.rate_bps, 307_200,
             "cooldown prevents immediate re-increase"
         );
 
         let (mut controller, sample) = first_monitored_reply_034(95.0);
-        let previous = controller.growth_monitor.as_ref().unwrap().previous_bps;
-        let sample = monitor_reply_034(&mut controller, &sample, 900_000, 100.0, 800_000);
-        controller.observe(&sample);
+        let previous = controller.monitor().previous_bps;
+        monitor_step(&mut controller, &sample, 900_000, 100.0, 800_000);
         assert!(
             controller.rate_bps < previous,
             "original queue brake may reduce further"
         );
-        assert!(matches!(
-            controller.rate_changes.back().unwrap().reason,
-            RateReason::QueueBrake
-        ));
+        assert!(matches!(controller.last_reason(), RateReason::QueueBrake));
         assert_eq!(controller.last_brake_us, Some(900_000));
         assert!(controller.growth_monitor.is_none());
         assert!(
@@ -8195,65 +8166,61 @@ mod tests {
     fn growth_withdrawal_retries_a_smaller_increment_at_the_same_rate() {
         let (mut controller, sample) = first_monitored_reply_034(85.5);
         let rejected_rate = controller.rate_bps;
-        let sample = monitor_reply_034(&mut controller, &sample, 900_000, 86.0, 800_000);
-        controller.observe(&sample);
+        let sample = monitor_step(&mut controller, &sample, 900_000, 86.0, 800_000);
         let baseline = controller.rate_bps;
         assert_eq!(baseline, 307_200);
         let mut sample = sample;
-        for now in (1_000_000..=2_000_000).step_by(100_000) {
-            controller.probe_admitted(now - 100_000);
-            sample = monitor_reply_034(&mut controller, &sample, now, 80.0, now - 100_000);
-            controller.observe(&sample);
-            if controller.rate_bps > baseline {
-                assert!(now >= 900_000 + RETRY_GROWTH_US);
-                assert!(
-                    controller.rate_bps < rejected_rate,
-                    "a rejected increment must not be retried unchanged at the same baseline"
-                );
-                assert_eq!(
-                    controller.rate_bps,
-                    baseline + (rejected_rate - baseline) / 2
-                );
-                assert_eq!(
-                    controller.growth_monitor.as_ref().unwrap().previous_bps,
-                    baseline
-                );
-                assert_eq!(
-                    controller.last_control.growth_retry_ceiling_bps,
-                    Some(controller.rate_bps)
-                );
-                assert_eq!(
-                    controller.growth_retry.as_ref().unwrap().baseline_bps,
-                    controller.rate_bps
-                );
-                let retry = controller.rate_bps;
-                for next in [now + 100_000, now + 200_000] {
-                    controller.probe_admitted(next - 99_000);
-                    sample = monitor_reply_034(&mut controller, &sample, next, 80.0, next - 99_000);
-                    controller.observe(&sample);
-                }
-                assert!(
-                    controller
-                        .last_control
-                        .growth_monitor
-                        .as_ref()
-                        .is_some_and(|monitor| monitor.armed_us == now
-                            && monitor.second_reply.is_some()
-                            && !monitor.withdrawn),
-                    "two clear replies complete the owned retry before another gain"
-                );
-                for next in (now + 300_000..=now + 1_000_000).step_by(100_000) {
-                    controller.probe_admitted(next - 100_000);
-                    sample =
-                        monitor_reply_034(&mut controller, &sample, next, 80.0, next - 100_000);
-                    controller.observe(&sample);
-                    if controller.rate_bps > retry {
-                        assert!(controller.rate_bps <= retry + 2 * (retry - baseline));
-                        return;
-                    }
-                }
-                panic!("a successful retry must not leave a permanent growth ceiling");
+        if let Some(now) = seek_growth(
+            &mut controller,
+            &mut sample,
+            1_000_000..=2_000_000,
+            baseline,
+        ) {
+            assert!(now >= 900_000 + RETRY_GROWTH_US);
+            assert!(
+                controller.rate_bps < rejected_rate,
+                "a rejected increment must not be retried unchanged at the same baseline"
+            );
+            assert_eq!(
+                controller.rate_bps,
+                baseline + (rejected_rate - baseline) / 2
+            );
+            assert_eq!(controller.monitor().previous_bps, baseline);
+            assert_eq!(
+                controller.last_control.growth_retry_ceiling_bps,
+                Some(controller.rate_bps)
+            );
+            assert_eq!(
+                controller.growth_retry.as_ref().unwrap().baseline_bps,
+                controller.rate_bps
+            );
+            let retry = controller.rate_bps;
+            for next in [now + 100_000, now + 200_000] {
+                controller.probe_admitted(next - 99_000);
+                sample = monitor_step(&mut controller, &sample, next, 80.0, next - 99_000);
             }
+            assert!(
+                controller
+                    .last_control
+                    .growth_monitor
+                    .as_ref()
+                    .is_some_and(|monitor| monitor.armed_us == now
+                        && monitor.second_reply.is_some()
+                        && !monitor.withdrawn),
+                "two clear replies complete the owned retry before another gain"
+            );
+            if seek_growth(
+                &mut controller,
+                &mut sample,
+                now + 300_000..=now + 1_000_000,
+                retry,
+            )
+            .is_some()
+            {
+                assert!(controller.rate_bps <= retry + 2 * (retry - baseline));
+                return;
+            }
+            panic!("a successful retry must not leave a permanent growth ceiling");
         }
         panic!("fresh service, actual admissions and clear probes must permit a bounded retry");
     }
@@ -8261,25 +8228,19 @@ mod tests {
     #[test]
     fn successful_smaller_retry_recovers_its_step_without_jumping_to_the_rejected_gain() {
         let (mut controller, sample) = first_monitored_reply_034(85.5);
-        let mut sample = monitor_reply_034(&mut controller, &sample, 900_000, 86.0, 800_000);
-        controller.observe(&sample);
+        let mut sample = monitor_step(&mut controller, &sample, 900_000, 86.0, 800_000);
         let baseline = controller.rate_bps;
-        let mut retry_at = None;
-        for now in (1_000_000..=2_000_000).step_by(100_000) {
-            controller.probe_admitted(now - 100_000);
-            sample = monitor_reply_034(&mut controller, &sample, now, 80.0, now - 100_000);
-            controller.observe(&sample);
-            if controller.rate_bps > baseline {
-                retry_at = Some(now);
-                break;
-            }
-        }
+        let retry_at = seek_growth(
+            &mut controller,
+            &mut sample,
+            1_000_000..=2_000_000,
+            baseline,
+        );
         let at = retry_at.expect("fresh service must authorize the smaller retry");
         let retry = controller.rate_bps;
         for now in [at + 100_000, at + 200_000] {
             controller.probe_admitted(now - 99_000);
-            sample = monitor_reply_034(&mut controller, &sample, now, 80.0, now - 99_000);
-            controller.observe(&sample);
+            sample = monitor_step(&mut controller, &sample, now, 80.0, now - 99_000);
         }
         assert!(
             controller
@@ -8295,18 +8256,20 @@ mod tests {
             assert!(controller.last_control.growth_retry_ceiling_bps.is_some());
             return;
         }
-        for now in (at + 300_000..=at + 1_000_000).step_by(100_000) {
-            controller.probe_admitted(now - 100_000);
-            sample = monitor_reply_034(&mut controller, &sample, now, 80.0, now - 100_000);
-            controller.observe(&sample);
-            if controller.rate_bps > retry {
-                assert!(
-                    controller.rate_bps <= retry + 2 * (retry - baseline),
-                    "two clear replies recover at most twice the confirmed increment"
-                );
-                assert!(controller.last_control.growth_retry_ceiling_bps.is_some());
-                return;
-            }
+        if seek_growth(
+            &mut controller,
+            &mut sample,
+            at + 300_000..=at + 1_000_000,
+            retry,
+        )
+        .is_some()
+        {
+            assert!(
+                controller.rate_bps <= retry + 2 * (retry - baseline),
+                "two clear replies recover at most twice the confirmed increment"
+            );
+            assert!(controller.last_control.growth_retry_ceiling_bps.is_some());
+            return;
         }
         panic!("confirmation must permit step recovery, not permanently freeze growth");
     }
@@ -8314,39 +8277,33 @@ mod tests {
     #[test]
     fn another_retry_withdrawal_halves_only_the_new_failed_increment() {
         let (mut controller, sample) = first_monitored_reply_034(85.5);
-        let mut sample = monitor_reply_034(&mut controller, &sample, 900_000, 86.0, 800_000);
-        controller.observe(&sample);
+        let mut sample = monitor_step(&mut controller, &sample, 900_000, 86.0, 800_000);
         let baseline = controller.rate_bps;
-        let mut retry_at = None;
-        for now in (1_000_000..=2_000_000).step_by(100_000) {
-            controller.probe_admitted(now - 100_000);
-            sample = monitor_reply_034(&mut controller, &sample, now, 80.0, now - 100_000);
-            controller.observe(&sample);
-            if controller.rate_bps > baseline {
-                retry_at = Some(now);
-                break;
-            }
-        }
+        let retry_at = seek_growth(
+            &mut controller,
+            &mut sample,
+            1_000_000..=2_000_000,
+            baseline,
+        );
         let at = retry_at.unwrap();
         let increment = controller.rate_bps - baseline;
         for (now, rtt) in [(at + 100_000, 85.5), (at + 200_000, 86.0)] {
             controller.probe_admitted(now - 99_000);
-            sample = monitor_reply_034(&mut controller, &sample, now, rtt, now - 99_000);
-            controller.observe(&sample);
+            sample = monitor_step(&mut controller, &sample, now, rtt, now - 99_000);
         }
         assert_eq!(
             controller.rate_bps, baseline,
             "withdraw only the owned retry"
         );
-        for now in (at + 300_000..=at + 1_300_000).step_by(100_000) {
-            controller.probe_admitted(now - 100_000);
-            sample = monitor_reply_034(&mut controller, &sample, now, 80.0, now - 100_000);
-            controller.observe(&sample);
-            if controller.rate_bps > baseline {
-                assert!(now >= at + 200_000 + RETRY_GROWTH_US);
-                assert_eq!(controller.rate_bps, baseline + increment / 2);
-                return;
-            }
+        if let Some(now) = seek_growth(
+            &mut controller,
+            &mut sample,
+            at + 300_000..=at + 1_300_000,
+            baseline,
+        ) {
+            assert!(now >= at + 200_000 + RETRY_GROWTH_US);
+            assert_eq!(controller.rate_bps, baseline + increment / 2);
+            return;
         }
         panic!("the smaller step must remain discoverable after cooldown");
     }
@@ -8362,24 +8319,20 @@ mod tests {
             "queue_brake",
         ] {
             let (mut controller, sample) = first_monitored_reply_034(85.5);
-            let mut sample = monitor_reply_034(&mut controller, &sample, 900_000, 86.0, 800_000);
-            controller.observe(&sample);
+            let mut sample = monitor_step(&mut controller, &sample, 900_000, 86.0, 800_000);
             assert!(controller.growth_retry.is_some());
             sample.now_us = 1_000_000;
             match boundary {
                 "idle" => sample.offered_backlog = false,
                 "stale" => {
-                    sample.feedback_age_us = Some(FRESH_US + 1);
-                    sample.positive_delivery_age_us = Some(FRESH_US + 1);
-                    sample.probe_age_us = Some(FRESH_US + 1);
+                    sample.set_evidence_age(Some(FRESH_US + 1));
                 }
                 "gap" => sample.now_us += FRESH_US,
                 "regressed" => sample.now_us = 899_999,
                 "generation" => sample.generation += 1,
                 "queue_brake" => {
                     sample.probe_sample_id += 1;
-                    sample.probe_latest_rtt_ms = Some(110.0);
-                    sample.probe_rtt_ms = Some(110.0);
+                    sample.set_probe_rtt(Some(110.0));
                     sample.probe_age_us = Some(0);
                 }
                 _ => unreachable!(),
@@ -8393,10 +8346,7 @@ mod tests {
             assert!(controller.growth_retry.is_none(), "{boundary}");
             if boundary == "queue_brake" {
                 assert!(controller.rate_bps < 307_200);
-                assert!(matches!(
-                    controller.rate_changes.back().unwrap().reason,
-                    RateReason::QueueBrake
-                ));
+                assert!(matches!(controller.last_reason(), RateReason::QueueBrake));
             }
         }
     }
@@ -8406,25 +8356,15 @@ mod tests {
         for (third, withdraw) in [(80.9, false), (88.0, true)] {
             let (mut controller, sample) = first_monitored_reply_034(84.2);
             let grown = controller.rate_bps;
-            let sample = monitor_reply_034(&mut controller, &sample, 900_000, 87.4, 800_000);
-            controller.observe(&sample);
+            let sample = monitor_step(&mut controller, &sample, 900_000, 87.4, 800_000);
             assert_eq!(
                 controller.rate_bps, grown,
                 "one small threshold crossing is not a sustained queue increase"
             );
             assert!(controller.growth_monitor.is_some());
             controller.probe_admitted(900_000);
-            let sample = monitor_reply_034(&mut controller, &sample, 1_000_000, third, 900_000);
-            controller.observe(&sample);
-            assert_eq!(
-                controller
-                    .last_control
-                    .growth_monitor
-                    .as_ref()
-                    .unwrap()
-                    .withdrawn,
-                withdraw
-            );
+            monitor_step(&mut controller, &sample, 1_000_000, third, 900_000);
+            assert_eq!(controller.control_monitor().withdrawn, withdraw);
             if withdraw {
                 assert_eq!(controller.rate_bps, 307_200);
             } else {
@@ -8436,17 +8376,9 @@ mod tests {
         // owned increment, without waiting for another sample or a timer.
         for (first, second) in [(86.0, 87.4), (84.2, 92.0)] {
             let (mut controller, sample) = first_monitored_reply_034(first);
-            let sample = monitor_reply_034(&mut controller, &sample, 900_000, second, 800_000);
-            controller.observe(&sample);
+            monitor_step(&mut controller, &sample, 900_000, second, 800_000);
             assert_eq!(controller.rate_bps, 307_200, "{first} -> {second}");
-            assert!(
-                controller
-                    .last_control
-                    .growth_monitor
-                    .as_ref()
-                    .unwrap()
-                    .withdrawn
-            );
+            assert!(controller.control_monitor().withdrawn);
         }
     }
 
@@ -8456,8 +8388,7 @@ mod tests {
             let (mut controller, sample) = first_monitored_reply_034(83.3);
             let grown = controller.rate_bps;
             let count = controller.rate_changes_total;
-            let sample = monitor_reply_034(&mut controller, &sample, 900_000, 84.1, 800_000);
-            controller.observe(&sample);
+            let sample = monitor_step(&mut controller, &sample, 900_000, 84.1, 800_000);
             assert_eq!(controller.rate_bps, grown);
             assert_eq!(controller.rate_changes_total, count);
             let monitor = controller
@@ -8475,14 +8406,13 @@ mod tests {
             assert!(controller.growth_monitor.is_some());
             assert!(controller.decision(900_000).probe_due);
             controller.probe_admitted(900_000);
-            let sample = monitor_reply_034(&mut controller, &sample, 1_000_000, next_rtt, 900_000);
-            controller.observe(&sample);
-            let settled = controller.last_control.growth_monitor.as_ref().unwrap();
+            monitor_step(&mut controller, &sample, 1_000_000, next_rtt, 900_000);
+            let settled = controller.control_monitor();
             assert_eq!(settled.withdrawn, withdrawn);
             if withdrawn {
                 assert_eq!(controller.rate_bps, 307_200);
                 assert!(matches!(
-                    controller.rate_changes.back().unwrap().reason,
+                    controller.last_reason(),
                     RateReason::GrowthWithdrawalBrake
                 ));
             } else {
@@ -8496,11 +8426,10 @@ mod tests {
         for (first, second) in [(80.2, 84.9), (85.5, 85.75), (86.0, 85.5)] {
             let (mut controller, sample) = first_monitored_reply_034(first);
             let count = controller.rate_changes_total;
-            let sample = monitor_reply_034(&mut controller, &sample, 900_000, second, 800_000);
-            controller.observe(&sample);
+            let sample = monitor_step(&mut controller, &sample, 900_000, second, 800_000);
             assert_eq!(controller.rate_bps, 334_506, "{first} -> {second}");
             assert_eq!(controller.rate_changes_total, count);
-            let evidence = controller.last_control.growth_monitor.as_ref().unwrap();
+            let evidence = controller.control_monitor();
             assert!(evidence.second_reply.is_some());
             assert!(!evidence.withdrawn);
             let pending = first == 80.2;
@@ -8514,25 +8443,11 @@ mod tests {
     fn growth_monitor_034_bounds_requests_and_actual_reply_evidence() {
         let (mut controller, sample) = monitored_growth_034();
         controller.probe_admitted(600_000);
-        assert_eq!(
-            controller
-                .growth_monitor
-                .as_ref()
-                .unwrap()
-                .successful_request_us,
-            [None, None]
-        );
+        assert_eq!(controller.monitor().successful_request_us, [None, None]);
         for _ in 0..2 {
             assert!(controller.decision(700_000).probe_due);
             assert_eq!(controller.last_probe_us, Some(600_000));
-            assert_eq!(
-                controller
-                    .growth_monitor
-                    .as_ref()
-                    .unwrap()
-                    .successful_request_us,
-                [None, None]
-            );
+            assert_eq!(controller.monitor().successful_request_us, [None, None]);
         }
         controller.probe_admitted(700_000);
         let mut spacing = controller.growth_monitor.clone().unwrap();
@@ -8655,15 +8570,13 @@ mod tests {
             }
             let before = controller.rate_bps;
             sample = admitted_report_026(&mut controller, &sample, 600_000, u64::MAX);
-            sample.rtt_ms = 88.0;
-            sample.probe_rtt_ms = Some(88.0);
-            sample.probe_latest_rtt_ms = Some(88.0);
+            sample.set_rtt(88.0);
             controller.observe(&sample);
             let first = controller.rate_bps;
             assert_eq!(first, (before as f64 * (1.0 + 8.0 / 188.0)) as u64);
             assert_eq!(controller.last_growth_us, 600_000);
             assert!(matches!(
-                controller.rate_changes.back().unwrap().reason,
+                controller.last_reason(),
                 RateReason::KnownServiceRecovery
             ));
             assert!(!controller.drain_restore_pending);
@@ -8673,8 +8586,7 @@ mod tests {
             }
             for now in [800_000, 1_000_000] {
                 controller.probe_admitted(now - 100_000);
-                sample = monitor_reply_034(&mut controller, &sample, now, 88.0, now - 100_000);
-                controller.observe(&sample);
+                sample = monitor_step(&mut controller, &sample, now, 88.0, now - 100_000);
                 if now == 800_000 {
                     assert_eq!(controller.rate_bps, first, "endpoint already consumed");
                     assert_eq!(controller.last_growth_us, 600_000);
@@ -8832,10 +8744,8 @@ mod tests {
         next.report_number = 1;
         next.delivered_bytes = 0;
         next.delivered_bps = Some(0.0);
-        next.admitted_symbols = Some(0);
-        next.admitted_symbol_bytes = Some(0);
-        next.probe_rtt_ms = None;
-        next.probe_latest_rtt_ms = None;
+        next.set_admitted(Some(0), Some(0));
+        next.set_probe_rtt(None);
         next.probe_sample_id = 0;
         next.probe_age_us = None;
         controller.observe(&next);
@@ -9023,10 +8933,8 @@ mod tests {
         next.report_number = 1;
         next.delivered_bytes = 0;
         next.delivered_bps = Some(0.0);
-        next.admitted_symbols = Some(0);
-        next.admitted_symbol_bytes = Some(0);
-        next.probe_rtt_ms = None;
-        next.probe_latest_rtt_ms = None;
+        next.set_admitted(Some(0), Some(0));
+        next.set_probe_rtt(None);
         next.probe_sample_id = 0;
         next.probe_age_us = None;
         controller.observe(&next);
@@ -9251,8 +9159,10 @@ mod tests {
             });
             sample.delivered_bytes = received;
             sample.delivered_bps = Some((received - previous_received) as f64 * 80.0);
-            sample.admitted_symbols = Some(quality.snapshot.sent_symbols);
-            sample.admitted_symbol_bytes = Some(quality.snapshot.sent_bytes);
+            sample.set_admitted(
+                Some(quality.snapshot.sent_symbols),
+                Some(quality.snapshot.sent_bytes),
+            );
             if step == clear_step && standing_queue {
                 return (controller, sample);
             }
@@ -9307,7 +9217,7 @@ mod tests {
                     // allowance, independent of the old small-packet phase.
                     controller.tokens = 0.0;
                 }
-                let reason = controller.rate_changes.back().unwrap().reason;
+                let reason = controller.last_reason();
                 if standing_queue {
                     assert!(matches!(reason, RateReason::DeliveryShortfallBrake));
                 } else {
@@ -9415,8 +9325,10 @@ mod tests {
             } else {
                 now - 600_000
             });
-            sample.admitted_symbols = Some(quality.snapshot.sent_symbols);
-            sample.admitted_symbol_bytes = Some(quality.snapshot.sent_bytes);
+            sample.set_admitted(
+                Some(quality.snapshot.sent_symbols),
+                Some(quality.snapshot.sent_bytes),
+            );
             sample.delivered_bytes = received;
             sample.delivered_bps = Some((received - previous_received) as f64 * 80.0);
             if step == 11 {
@@ -9491,8 +9403,7 @@ mod tests {
                 "old_positive" => sample.positive_delivery_age_us = Some(CONTROL_US + 1),
                 "pre_brake" => {
                     // With zero age, this request began at the actual brake.
-                    sample.probe_latest_rtt_ms = Some(500.0);
-                    sample.probe_rtt_ms = Some(500.0);
+                    sample.set_probe_rtt(Some(500.0));
                 }
                 "idle" => sample.offered_backlog = false,
                 "interrupted" => controller.backlog_since_us = Some(600_001),
@@ -9503,8 +9414,7 @@ mod tests {
                 }
                 "missing_sender" => sample.admitted_symbols = None,
                 "below_severe" => {
-                    sample.probe_latest_rtt_ms = Some(140.0);
-                    sample.probe_rtt_ms = Some(140.0);
+                    sample.set_probe_rtt(Some(140.0));
                 }
                 "draining" | "sparse" => {}
                 _ => unreachable!(),
@@ -9532,16 +9442,14 @@ mod tests {
             sample = admitted_report_026(&mut controller, &sample, now, u64::MAX);
             sample.rtt_ms = 0.0;
             if now == 1_300_000 {
-                sample.probe_rtt_ms = Some(95.0);
-                sample.probe_latest_rtt_ms = Some(95.0);
+                sample.set_probe_rtt(Some(95.0));
             }
             controller.observe(&sample);
         }
         assert!(controller.last_brake_us.is_none());
         let mut next = admitted_report_026(&mut controller, &sample, 1_400_000, u64::MAX);
         next.rtt_ms = 0.0;
-        next.probe_rtt_ms = Some(98.0);
-        next.probe_latest_rtt_ms = Some(98.0);
+        next.set_probe_rtt(Some(98.0));
         (controller, next)
     }
 
@@ -9552,8 +9460,7 @@ mod tests {
         sample.rtt_ms = 20.0;
         sample.offered_backlog = false;
         sample.delivered_bytes = 0;
-        sample.admitted_symbols = Some(0);
-        sample.admitted_symbol_bytes = Some(0);
+        sample.set_admitted(Some(0), Some(0));
         controller.observe_native(&sample, None, 240_000, 20_000);
         for step in 1..=10 {
             let now = step * 100_000;
@@ -9561,8 +9468,7 @@ mod tests {
             sample = short_observation_022(now, 20.0);
             sample.rtt_ms = 20.0;
             sample.offered_backlog = false;
-            sample.admitted_symbols = Some(step);
-            sample.admitted_symbol_bytes = Some(step * 1000);
+            sample.set_admitted(Some(step), Some(step * 1000));
             sample.delivered_bytes = step * 1000;
             controller.observe_native(&sample, None, 240_000, 20_000);
         }
@@ -9571,10 +9477,8 @@ mod tests {
         sample = short_observation_022(1_100_000, 45.0);
         sample.rtt_ms = 45.0;
         sample.probe_age_us = None;
-        sample.probe_rtt_ms = None;
-        sample.probe_latest_rtt_ms = None;
-        sample.admitted_symbols = Some(50);
-        sample.admitted_symbol_bytes = Some(50_000);
+        sample.set_probe_rtt(None);
+        sample.set_admitted(Some(50), Some(50_000));
         sample.delivered_bytes = 30_000;
         // BBR has already expanded its window, but no complete busy receiver
         // interval exists. Reuse the original native window with today's RTT.
@@ -9609,9 +9513,7 @@ mod tests {
             sample.delivered_bps = Some(if step > 10 { 20_000_000.0 } else { 80_000.0 });
             if step == 12 {
                 remembered = controller.remembered_bps;
-                sample.rtt_ms = 110.0;
-                sample.probe_rtt_ms = Some(110.0);
-                sample.probe_latest_rtt_ms = Some(110.0);
+                sample.set_rtt(110.0);
             }
             controller.observe_native(&sample, None, 240_000, 20_000);
         }
@@ -9659,10 +9561,7 @@ mod tests {
             controller.rate_bps, expected,
             "brake from actual current delivery, not the older warmup allowance"
         );
-        assert!(matches!(
-            controller.rate_changes.back().unwrap().reason,
-            RateReason::QueueBrake
-        ));
+        assert!(matches!(controller.last_reason(), RateReason::QueueBrake));
         assert_eq!(controller.last_brake_us, Some(sample.now_us));
         assert_eq!(
             controller.last_control.service_symbol_delivery_bps,
@@ -9685,8 +9584,7 @@ mod tests {
             let before = controller.rate_bps;
             match mode {
                 "loss" => {
-                    sample.finalized_expected = Some(16);
-                    sample.finalized_lost = Some(8);
+                    sample.set_finalized(Some(16), Some(8));
                     sample.loss_sample_rate = Some(0.5);
                     sample.feedback_sample_symbols = 16;
                 }
@@ -9720,8 +9618,7 @@ mod tests {
     fn current_queue_brake_keeps_the_sudden_jump_cap_and_duplicate_guard() {
         let (mut controller, mut sample) = startup_brake_065();
         let before = controller.rate_bps;
-        sample.probe_latest_rtt_ms = Some(106.0);
-        sample.probe_rtt_ms = Some(106.0);
+        sample.set_probe_rtt(Some(106.0));
         controller.observe(&sample);
         assert_eq!(controller.queue_delay_ms, 26.0);
         assert!(
@@ -9759,8 +9656,7 @@ mod tests {
         sample.delivery_sample_span_us = 100_000;
         sample.admitted_symbol_bytes = Some(1_025_000);
         sample.admitted_symbols = Some(1000);
-        sample.finalized_expected = Some(1000);
-        sample.finalized_lost = Some(0);
+        sample.set_finalized(Some(1000), Some(0));
         controller.observe(&sample);
         controller.rate_bps = operational_bps;
         controller.min_rtt_ms = Some(80.5);
@@ -9883,14 +9779,11 @@ mod tests {
         controller.observe(&sample);
         let returned = controller.rate_bps;
         assert!(returned > before && returned <= target.target_bps);
-        assert!(matches!(
-            controller.rate_changes.back().unwrap().reason,
-            RateReason::DrainReturn
-        ));
+        assert!(matches!(controller.last_reason(), RateReason::DrainReturn));
         assert!(controller.drain_return.is_none());
         assert!(!controller.drain_restore_pending);
         // The increase owns the ordinary withdrawal monitor back to `before`.
-        let monitor = controller.growth_monitor.as_ref().unwrap();
+        let monitor = controller.monitor();
         assert_eq!(
             (monitor.previous_bps, monitor.pacing_bps),
             (before, returned)
@@ -9927,10 +9820,7 @@ mod tests {
             serde_json::to_string(&controller.rate_changes).unwrap()
         );
         controller.observe(&sample);
-        assert!(matches!(
-            controller.rate_changes.back().unwrap().reason,
-            RateReason::DrainReturn
-        ));
+        assert!(matches!(controller.last_reason(), RateReason::DrainReturn));
         assert!(controller.rate_bps > before && controller.rate_bps <= target.target_bps);
     }
 
@@ -10017,18 +9907,14 @@ mod tests {
                 // Sent at about 620 ms, before the brake: it cannot show drainage.
                 "pre_brake_reply" => sample.probe_age_us = Some(400_000),
                 "queue" => {
-                    sample.probe_rtt_ms = Some(280.0);
-                    sample.probe_latest_rtt_ms = Some(280.0);
+                    sample.set_probe_rtt(Some(280.0));
                 }
                 "idle" => sample.offered_backlog = false,
                 _ => unreachable!(),
             }
             controller.observe(&sample);
             assert!(
-                !controller
-                    .rate_changes
-                    .iter()
-                    .any(|change| matches!(change.reason, RateReason::DrainReturn)),
+                !has_rate_reason(&controller, RateReason::DrainReturn),
                 "{case}"
             );
             if case == "idle" {
@@ -10055,10 +9941,7 @@ mod tests {
             ..measured
         });
         controller.observe(&sample);
-        assert!(matches!(
-            controller.rate_changes.back().unwrap().reason,
-            RateReason::DrainReturn
-        ));
+        assert!(matches!(controller.last_reason(), RateReason::DrainReturn));
         assert!(controller.rate_bps < 1_000_000);
         // The clear report itself may extend the drain average once more.
         assert!(controller.rate_bps as f64 <= drain_bps * 1.5, "{drain_bps}");
@@ -10118,8 +10001,10 @@ mod tests {
         let mut replay = sample.clone();
         let admitted = exercise_budget(&mut controller, 300_000, 50_000);
         replay.now_us = 350_000;
-        replay.admitted_symbols = replay.admitted_symbols.map(|count| count + admitted / 1000);
-        replay.admitted_symbol_bytes = replay.admitted_symbol_bytes.map(|bytes| bytes + admitted);
+        replay.set_admitted(
+            replay.admitted_symbols.map(|count| count + admitted / 1000),
+            replay.admitted_symbol_bytes.map(|bytes| bytes + admitted),
+        );
         replay.probe_age_us = Some(50_000);
         replay.positive_delivery_age_us = Some(200_000);
         controller.observe(&replay);
@@ -10258,16 +10143,14 @@ mod tests {
         controller.observe(&sample);
         sample = short_observation_022(200_000, 180.0);
         sample.admitted_symbols = Some(64);
-        sample.finalized_expected = Some(16);
-        sample.finalized_lost = Some(16);
+        sample.set_finalized(Some(16), Some(16));
         controller.observe(&sample);
         assert_eq!(controller.rate_bps, 128_000);
         assert_eq!(controller.braked_queue_ms, Some(100.0));
         assert_eq!(controller.last_brake_us, Some(200_000));
         sample = short_observation_022(700_000, 170.0);
         sample.admitted_symbols = Some(64);
-        sample.finalized_expected = Some(16);
-        sample.finalized_lost = Some(16);
+        sample.set_finalized(Some(16), Some(16));
         controller.observe(&sample);
         assert_eq!(controller.rate_bps, 128_000);
         assert_eq!(controller.last_brake_us, Some(200_000));
@@ -10278,8 +10161,7 @@ mod tests {
         sample.probe_sample_id = probe_id;
         sample.probe_age_us = Some(100_000);
         sample.admitted_symbols = Some(64);
-        sample.finalized_expected = Some(32);
-        sample.finalized_lost = Some(32);
+        sample.set_finalized(Some(32), Some(32));
         (controller, sample)
     }
 
@@ -10301,7 +10183,7 @@ mod tests {
                 _ => unreachable!(),
             }
             controller.observe(&sample);
-            let loss = controller.last_control.brake_loss.as_ref().unwrap();
+            let loss = controller.brake_loss();
             assert!(controller.last_control.fast_loss);
             assert_eq!(controller.loss_evidence.counts(), (32, 32));
             assert_eq!(
@@ -10313,7 +10195,7 @@ mod tests {
             if evidence == "new_post_brake" {
                 assert!(controller.rate_bps < 128_000);
                 assert!(matches!(
-                    controller.rate_changes.back().unwrap().reason,
+                    controller.last_reason(),
                     RateReason::FastLossBrake
                 ));
             } else {
@@ -10342,7 +10224,7 @@ mod tests {
             }
             controller.observe(&sample);
             let expected = matches!(component, "local" | "transport");
-            let loss = controller.last_control.brake_loss.as_ref().unwrap();
+            let loss = controller.brake_loss();
             assert_eq!(loss.pressure_override, expected, "{component}");
             assert_eq!(loss.actionable, expected, "{component}");
             if expected {
@@ -10393,8 +10275,10 @@ mod tests {
             sample.delivery_report_time_us = Some(100_000_000 + now);
             sample.delivered_bytes = received;
             sample.delivered_bps = Some(delivered as f64 * 80.0);
-            sample.admitted_symbols = Some(quality.snapshot.sent_symbols);
-            sample.admitted_symbol_bytes = Some(quality.snapshot.sent_bytes);
+            sample.set_admitted(
+                Some(quality.snapshot.sent_symbols),
+                Some(quality.snapshot.sent_bytes),
+            );
             // Probe replies stop after the stable baseline. The old flat RTT
             // alone cannot reveal the later collapse in receiver service.
             sample.probe_sample_id = 1;
@@ -10445,7 +10329,7 @@ mod tests {
         assert_eq!(controller.pressure_episode_exercised, Some(false));
         assert!(controller.congestion_seen);
         assert!(matches!(
-            controller.rate_changes.back().unwrap().reason,
+            controller.last_reason(),
             RateReason::DeliveryShortfallBrake
         ));
 
@@ -10455,14 +10339,7 @@ mod tests {
         controller.observe(&sample);
         assert_eq!(controller.rate_bps, 1_600_000);
         assert_eq!(controller.rate_changes_total, changes);
-        assert!(
-            !controller
-                .last_control
-                .service_admission
-                .as_ref()
-                .unwrap()
-                .deficit
-        );
+        assert!(!controller.service_admission().deficit);
     }
 
     #[test]
@@ -10470,7 +10347,7 @@ mod tests {
         // The same intermittent demand as above, but 70% of the admitted
         // symbols arrive: loss on a lightly used path, not a lower capacity.
         let (controller, _) = paired_controller_023("lossy_active");
-        let paired = controller.last_control.service_admission.as_ref().unwrap();
+        let paired = controller.service_admission();
         assert_eq!(paired.backlog_since_us, None);
         assert!(!paired.deficit);
         assert_eq!(controller.rate_bps, 2_000_000);
@@ -10533,7 +10410,7 @@ mod tests {
         let (idle, _) = paired_controller_023("idle");
         assert_eq!(idle.demand_activity.since_us, None);
         let (interrupted, _) = paired_controller_023("interrupted");
-        let paired = interrupted.last_control.service_admission.as_ref().unwrap();
+        let paired = interrupted.service_admission();
         assert_eq!(paired.activity_since_us, Some(700_000));
         assert_eq!(paired.started_us, 500_000);
         assert!(!paired.deficit);
@@ -10560,8 +10437,7 @@ mod tests {
                     sample.report_number = 1;
                     sample.delivered_bytes = 0;
                     sample.delivered_bps = Some(0.0);
-                    sample.admitted_symbols = Some(0);
-                    sample.admitted_symbol_bytes = Some(0);
+                    sample.set_admitted(Some(0), Some(0));
                 }
                 "clock" => sample.now_us -= 1,
                 "gap" => {
@@ -10603,7 +10479,7 @@ mod tests {
     fn demand_activity_037_preserves_numeric_legacy_and_growth_guards() {
         for mode in ["normal", "sparse", "pace_change"] {
             let (controller, _) = paired_controller_023(mode);
-            let paired = controller.last_control.service_admission.as_ref().unwrap();
+            let paired = controller.service_admission();
             assert_eq!(paired.activity_since_us, Some(0), "{mode}");
             assert!(!paired.deficit, "{mode}");
             assert!(!controller.congestion_seen, "{mode}");
@@ -10621,8 +10497,7 @@ mod tests {
         let mut legacy = PathController::new(20_000_000, 20);
         let mut sample = observation(0, 80.0);
         sample.delivery_sample_span_us = PROBE_US;
-        sample.admitted_symbols = Some(0);
-        sample.admitted_symbol_bytes = Some(0);
+        sample.set_admitted(Some(0), Some(0));
         legacy.observe(&sample);
         let admitted = exercise_budget(&mut legacy, 0, PROBE_US);
         sample = observation(PROBE_US, 80.0);
@@ -10630,8 +10505,7 @@ mod tests {
         sample.delivered_bytes = admitted;
         sample.delivered_bps = Some(admitted as f64 * 8_000_000.0 / PROBE_US as f64);
         sample.delivery_report_time_us = Some(100_000_000 + PROBE_US);
-        sample.admitted_symbols = Some(admitted / 1000);
-        sample.admitted_symbol_bytes = Some(admitted);
+        sample.set_admitted(Some(admitted / 1000), Some(admitted));
         legacy.observe(&sample);
         assert!(legacy.demand_activity.since_us.is_some());
         assert!(!legacy.fast_feedback_seen);
@@ -10679,7 +10553,7 @@ mod tests {
             assert!(controller.congestion_seen);
             assert_eq!(controller.pressure_episode_exercised, Some(false));
             assert!(matches!(
-                controller.rate_changes.back().unwrap().reason,
+                controller.last_reason(),
                 RateReason::DeliveryShortfallBrake
             ));
             assert_eq!(
@@ -10696,14 +10570,7 @@ mod tests {
             controller.observe(&sample);
             assert_eq!(controller.rate_bps, expected_rate);
             assert_eq!(controller.rate_changes_total, changes);
-            assert!(
-                !controller
-                    .last_control
-                    .service_admission
-                    .as_ref()
-                    .unwrap()
-                    .deficit
-            );
+            assert!(!controller.service_admission().deficit);
         }
     }
 
@@ -10711,15 +10578,7 @@ mod tests {
     fn service_deficit_023_rejects_idle_sparse_interrupted_and_transition_windows() {
         for mode in ["normal", "idle", "sparse", "interrupted", "pace_change"] {
             let (controller, _) = paired_controller_023(mode);
-            assert!(
-                !controller
-                    .last_control
-                    .service_admission
-                    .as_ref()
-                    .unwrap()
-                    .deficit,
-                "{mode}"
-            );
+            assert!(!controller.service_admission().deficit, "{mode}");
             assert!(!controller.congestion_seen, "{mode}");
             assert_eq!(
                 controller.rate_bps,
@@ -10742,8 +10601,7 @@ mod tests {
             sample.delivery_report_time_us = Some(100_000_000 + now);
             if generation_change {
                 sample.generation += 1;
-                sample.admitted_symbols = Some(0);
-                sample.admitted_symbol_bytes = Some(0);
+                sample.set_admitted(Some(0), Some(0));
                 sample.delivered_bytes = 0;
             }
             controller.observe(&sample);
@@ -10860,12 +10718,7 @@ mod tests {
         for controller in [draining, growing] {
             assert_eq!(controller.min_rtt_ms, Some(80.0));
             assert_eq!(controller.baseline_refreshes, 0);
-            assert!(
-                !controller
-                    .rate_changes
-                    .iter()
-                    .any(|change| matches!(change.reason, RateReason::BaselineRefresh))
-            );
+            assert!(!has_rate_reason(&controller, RateReason::BaselineRefresh));
         }
     }
 
@@ -11101,8 +10954,7 @@ mod tests {
                 sample.offered_backlog = false;
                 sample.delivered_bytes = 0;
                 sample.delivered_bps = Some(0.0);
-                sample.feedback_age_us = None;
-                sample.positive_delivery_age_us = None;
+                sample.set_delivery_age(None);
                 controller.observe(&sample);
             }
             assert_eq!(controller.baseline_refreshes, 0, "rising={rising}");
@@ -11179,8 +11031,7 @@ mod tests {
     #[test]
     fn causal_braking_022_uses_only_provable_new_loss_and_falls_back_without_coordinates() {
         let mut sample = short_observation_022(1_000_000, 80.0);
-        sample.finalized_expected = Some(130);
-        sample.finalized_lost = Some(30);
+        sample.set_finalized(Some(130), Some(30));
         sample.admitted_symbols = Some(200);
         for (boundary, lost, expected_new, lost_new, actionable) in [
             (Some(130), 40, 0, 0, false),
@@ -11219,16 +11070,14 @@ mod tests {
         assert_eq!(controller.last_brake_admitted_symbols, None);
         let mut first_loss = short_observation_022(200_000, 80.0);
         first_loss.admitted_symbols = Some(quality.snapshot.sent_symbols);
-        first_loss.finalized_expected = Some(16);
-        first_loss.finalized_lost = Some(16);
+        first_loss.set_finalized(Some(16), Some(16));
         add_loss_queue(&controller, &mut first_loss);
         controller.observe(&first_loss);
         assert_eq!(controller.rate_bps, 128_000);
         assert_eq!(controller.last_brake_admitted_symbols, Some(64));
         let mut old_loss = short_observation_022(800_000, 80.0);
         old_loss.admitted_symbols = Some(64);
-        old_loss.finalized_expected = Some(32);
-        old_loss.finalized_lost = Some(32);
+        old_loss.set_finalized(Some(32), Some(32));
         (controller, old_loss)
     }
 
@@ -11255,7 +11104,7 @@ mod tests {
         let (mut controller, sample) = historic_loss_with_independent_service();
         controller.observe_with_delivery_probe(&sample, &probe_service::tests::probe(30));
         assert!(controller.last_control.fast_loss, "raw loss stays visible");
-        let loss = controller.last_control.brake_loss.as_ref().unwrap();
+        let loss = controller.brake_loss();
         assert_eq!((loss.expected, loss.lost), (0, 0));
         assert!(!loss.pressure_override);
         assert_eq!(controller.loss_evidence.counts(), (32, 32));
@@ -11294,8 +11143,7 @@ mod tests {
                 "blocked" => sample.transport_blocked = true,
                 "severe" => sample.probe_latest_rtt_ms = Some(170.0),
                 "new_loss" => {
-                    sample.finalized_expected = Some(80);
-                    sample.finalized_lost = Some(80);
+                    sample.set_finalized(Some(80), Some(80));
                     sample.admitted_symbols = Some(128);
                     add_loss_queue(&controller, &mut sample);
                 }
@@ -11325,14 +11173,7 @@ mod tests {
         assert_eq!(controller.rate_bps, 128_000);
         assert_eq!(controller.last_brake_us, Some(200_000));
         assert!(controller.last_control.fast_loss);
-        assert!(
-            !controller
-                .last_control
-                .brake_loss
-                .as_ref()
-                .unwrap()
-                .actionable
-        );
+        assert!(!controller.brake_loss().actionable);
         assert_eq!(controller.loss_evidence.counts(), (32, 32));
         old_loss.now_us = 900_000;
         controller.observe(&old_loss);
@@ -11342,8 +11183,7 @@ mod tests {
 
         let mut new_loss = short_observation_022(1_200_000, 80.0);
         new_loss.admitted_symbols = Some(128);
-        new_loss.finalized_expected = Some(80);
-        new_loss.finalized_lost = Some(80);
+        new_loss.set_finalized(Some(80), Some(80));
         add_loss_queue(&controller, &mut new_loss);
         controller.observe(&new_loss);
         assert_eq!(controller.rate_bps, 64_000);
@@ -11352,8 +11192,7 @@ mod tests {
         new_loss.now_us = 1_300_000;
         new_loss.generation = 8;
         new_loss.admitted_symbols = Some(64);
-        new_loss.finalized_expected = Some(16);
-        new_loss.finalized_lost = Some(16);
+        new_loss.set_finalized(Some(16), Some(16));
         add_loss_queue(&controller, &mut new_loss);
         controller.observe(&new_loss);
         assert_eq!(controller.rate_bps, 128_000);
@@ -11384,26 +11223,23 @@ mod tests {
             controller.observe(&old_loss);
             assert!(controller.rate_bps < 128_000, "{safety}");
             assert!(matches!(
-                controller.rate_changes.back().unwrap().reason,
+                controller.last_reason(),
                 RateReason::FastLossBrake
             ));
             if matches!(safety, "missing" | "regressed") {
                 assert!(controller.last_control.brake_loss.is_none());
                 assert_eq!(controller.last_brake_admitted_symbols, None);
             } else {
-                assert!(
-                    controller
-                        .last_control
-                        .brake_loss
-                        .as_ref()
-                        .unwrap()
-                        .pressure_override
-                );
+                assert!(controller.brake_loss().pressure_override);
             }
         }
     }
 
-    fn cautious_service_021(qualified_at_us: u64, positive_age_us: u64) -> PathController {
+    fn cautious_service_021(
+        qualified_at_us: u64,
+        positive_age_us: u64,
+        braked: Option<Option<f64>>,
+    ) -> PathController {
         let mut controller = PathController::new(20_000_000, 20);
         let mut sample = observation(0, 80.0);
         sample.delivery_sample_span_us = 100_000;
@@ -11413,6 +11249,9 @@ mod tests {
         controller.rate_bps = 500_000;
         controller.remembered_bps = 500_000.0;
         controller.congestion_seen = true;
+        if let Some(braked) = braked {
+            controller.congestion_delivery_bps = braked;
+        }
         let mut delivered_bytes = 0;
         for now in (100_000..=600_000).step_by(100_000) {
             delivered_bytes += exercise_budget(&mut controller, now - 100_000, 100_000);
@@ -11433,28 +11272,7 @@ mod tests {
     }
 
     fn grown_after_brake(braked: Option<f64>) -> PathController {
-        let mut controller = PathController::new(20_000_000, 20);
-        let mut sample = observation(0, 80.0);
-        sample.delivery_sample_span_us = 100_000;
-        sample.delivery_report_time_us = Some(100_000_000);
-        sample.delivered_bps = Some(500_000.0);
-        controller.observe(&sample);
-        controller.rate_bps = 500_000;
-        controller.remembered_bps = 500_000.0;
-        controller.congestion_seen = true;
-        controller.congestion_delivery_bps = braked;
-        let mut delivered_bytes = 0;
-        for now in (100_000..=600_000).step_by(100_000) {
-            delivered_bytes += exercise_budget(&mut controller, now - 100_000, 100_000);
-            sample.now_us = now;
-            sample.report_number = now / 100_000 + 1;
-            sample.probe_sample_id = sample.report_number;
-            sample.delivered_bytes = delivered_bytes;
-            sample.delivery_report_time_us = Some(100_000_000 + now);
-            sample.positive_delivery_age_us = Some(0);
-            controller.observe(&sample);
-        }
-        controller
+        cautious_service_021(500_000, 0, Some(braked))
     }
 
     #[test]
@@ -11493,7 +11311,7 @@ mod tests {
 
     #[test]
     fn service_discovery_021_keeps_off_tick_evidence_and_requires_young_delivery() {
-        let controller = cautious_service_021(500_000, 0);
+        let controller = cautious_service_021(500_000, 0, None);
         assert!(controller.congestion_seen);
         assert_eq!(controller.rate_bps, 544_444);
         assert_eq!(
@@ -11505,22 +11323,19 @@ mod tests {
             500_000
         );
         assert!(matches!(
-            controller.rate_changes.back().unwrap().reason,
+            controller.last_reason(),
             RateReason::ServiceDiscovery
         ));
         // A recent local consumption time cannot make old positive delivery
         // qualify for discovery. The pre-existing cautious step is still valid.
-        let stale = cautious_service_021(500_000, CONTROL_US + 1);
+        let stale = cautious_service_021(500_000, CONTROL_US + 1, None);
         assert_eq!(stale.rate_bps, 515_000);
-        assert!(matches!(
-            stale.rate_changes.back().unwrap().reason,
-            RateReason::CautiousGrowth
-        ));
+        assert!(matches!(stale.last_reason(), RateReason::CautiousGrowth));
     }
 
     #[test]
     fn service_discovery_021_cannot_reuse_a_qualified_interval_with_a_new_probe() {
-        let mut controller = cautious_service_021(600_000, 0);
+        let mut controller = cautious_service_021(600_000, 0, None);
         assert_eq!(controller.rate_bps, 544_444);
         assert_eq!(
             controller
@@ -11575,10 +11390,7 @@ mod tests {
             controller.observe(&sample);
             if persistent {
                 assert!(controller.rate_bps < START_BPS);
-                assert!(matches!(
-                    controller.rate_changes.back().unwrap().reason,
-                    RateReason::QueueBrake
-                ));
+                assert!(matches!(controller.last_reason(), RateReason::QueueBrake));
             } else {
                 assert_eq!(controller.rate_bps, START_BPS);
                 assert_eq!(controller.queue_delay_ms, 0.0);
@@ -11599,17 +11411,7 @@ mod tests {
     #[test]
     fn fast_growth_020_scales_increment_to_round_trip_queue_budget() {
         for (rtt_ms, expected) in [(20.0, 384_000), (80.0, 307_200)] {
-            let mut controller = PathController::new(20_000_000, 20);
-            let mut sample = observation(0, rtt_ms);
-            sample.delivery_sample_span_us = 100_000;
-            sample.delivery_report_time_us = Some(100_000_000);
-            sample.delivered_bps = Some(START_BPS as f64);
-            controller.observe(&sample);
-            exercise_budget(&mut controller, 0, CONTROL_US);
-            sample.now_us = CONTROL_US;
-            sample.report_number = 2;
-            sample.delivered_bytes = 6400;
-            sample.delivery_report_time_us = Some(100_200_000);
+            let (mut controller, sample) = first_growth_observation(rtt_ms);
             controller.observe(&sample);
             assert_eq!(controller.rate_bps, expected);
         }
@@ -11683,17 +11485,7 @@ mod tests {
 
     #[test]
     fn fast_growth_019_requires_a_young_probe_started_after_previous_growth() {
-        let mut controller = PathController::new(20_000_000, 20);
-        let mut sample = observation(0, 20.0);
-        sample.delivery_sample_span_us = 100_000;
-        sample.delivery_report_time_us = Some(100_000_000);
-        sample.delivered_bps = Some(START_BPS as f64);
-        controller.observe(&sample);
-        exercise_budget(&mut controller, 0, CONTROL_US);
-        sample.now_us = CONTROL_US;
-        sample.report_number = 2;
-        sample.delivered_bytes = 6400;
-        sample.delivery_report_time_us = Some(100_200_000);
+        let (mut controller, mut sample) = first_growth_observation(20.0);
         controller.observe(&sample);
         let first = controller.rate_bps;
         assert!(first > START_BPS);
@@ -11736,17 +11528,7 @@ mod tests {
 
     #[test]
     fn fast_growth_019_brakes_on_new_probe_queue_before_smoothed_quinn_rtt() {
-        let mut controller = PathController::new(20_000_000, 20);
-        let mut sample = observation(0, 20.0);
-        sample.delivery_sample_span_us = 100_000;
-        sample.delivery_report_time_us = Some(100_000_000);
-        sample.delivered_bps = Some(START_BPS as f64);
-        controller.observe(&sample);
-        exercise_budget(&mut controller, 0, CONTROL_US);
-        sample.now_us = CONTROL_US;
-        sample.report_number = 2;
-        sample.delivered_bytes = 6400;
-        sample.delivery_report_time_us = Some(100_200_000);
+        let (mut controller, mut sample) = first_growth_observation(20.0);
         sample.probe_sample_id = 2;
         controller.observe(&sample);
         let grown = controller.rate_bps;
@@ -11758,8 +11540,7 @@ mod tests {
         sample.delivery_report_time_us = Some(100_400_000);
         sample.delivered_bps = Some(grown as f64);
         sample.probe_sample_id = 3;
-        sample.probe_rtt_ms = Some(40.0);
-        sample.probe_latest_rtt_ms = Some(40.0);
+        sample.set_probe_rtt(Some(40.0));
         // Quinn is still20ms; the new real probe has gained20ms of queue.
         // The first observation of that rise must brake the fast search.
         controller.observe(&sample);
@@ -11767,10 +11548,7 @@ mod tests {
         assert_eq!(controller.last_control.selected_rtt_ms, Some(20.0));
         assert_eq!(controller.last_control.startup_probe_excess_ms, Some(20.0));
         assert_eq!(controller.last_control.queue_delay_ms, 20.0);
-        assert!(matches!(
-            controller.rate_changes.back().unwrap().reason,
-            RateReason::QueueBrake
-        ));
+        assert!(matches!(controller.last_reason(), RateReason::QueueBrake));
         assert!(controller.congestion_seen);
         assert!(controller.service_window.latest(sample.now_us).is_none());
         assert_eq!(controller.remembered_bps, 0.0);
@@ -11784,8 +11562,7 @@ mod tests {
         assert!(controller.rate_bps <= braked);
         sample.now_us = 600_000;
         sample.probe_sample_id += 1;
-        sample.probe_rtt_ms = Some(20.0);
-        sample.probe_latest_rtt_ms = Some(20.0);
+        sample.set_probe_rtt(Some(20.0));
         sample.probe_age_us = Some(0);
         controller.observe(&sample);
         assert_eq!(controller.last_control.queue_delay_ms, 0.0);
@@ -11802,18 +11579,7 @@ mod tests {
 
     #[test]
     fn fast_delivery_growth_018_requires_new_bytes_and_cannot_reuse_a_report() {
-        let mut controller = PathController::new(20_000_000, 20);
-        let mut sample = observation(0, 20.0);
-        sample.delivery_sample_span_us = 100_000;
-        sample.delivery_report_time_us = Some(100_000_000);
-        sample.delivered_bps = Some(START_BPS as f64);
-        controller.observe(&sample);
-
-        exercise_budget(&mut controller, 0, CONTROL_US);
-        sample.now_us = CONTROL_US;
-        sample.report_number = 2;
-        sample.delivered_bytes = 6400;
-        sample.delivery_report_time_us = Some(100_200_000);
+        let (mut controller, mut sample) = first_growth_observation(20.0);
         controller.observe(&sample);
         let first = controller.decision(sample.now_us).pacing_bps;
         assert!(first > START_BPS);
@@ -11867,17 +11633,12 @@ mod tests {
         sample.report_number = 3;
         sample.delivered_bytes += 6400;
         sample.delivery_report_time_us = Some(100_400_000);
-        sample.rtt_ms = 120.0;
-        sample.probe_rtt_ms = Some(120.0);
-        sample.probe_latest_rtt_ms = Some(120.0);
+        sample.set_rtt(120.0);
         sample.probe_sample_id += 1;
         controller.observe(&sample);
         let braked = controller.decision(sample.now_us).pacing_bps;
         assert!(braked < START_BPS);
-        assert!(matches!(
-            controller.rate_changes.back().unwrap().reason,
-            RateReason::QueueBrake
-        ));
+        assert!(matches!(controller.last_reason(), RateReason::QueueBrake));
 
         // A new generation starts from the original bound; a previous fast
         // report cannot become initial-growth credit on the replacement path.
@@ -11900,8 +11661,7 @@ mod tests {
     ) -> Observation {
         let mut sample = observation(now, rtt);
         sample.report_number = report;
-        sample.finalized_expected = Some(expected);
-        sample.finalized_lost = Some(lost);
+        sample.set_finalized(Some(expected), Some(lost));
         sample.loss_rate = loss_ewma;
         sample.offered_backlog = false;
         sample
@@ -11992,16 +11752,14 @@ mod tests {
                 "duplicate" => report.report_number = 2,
                 "reordered" => report.report_number = 1,
                 "empty" | "byte_only" => {
-                    report.finalized_expected = Some(16);
-                    report.finalized_lost = Some(4);
+                    report.set_finalized(Some(16), Some(4));
                     report.feedback_sample_symbols = 0;
                     if condition == "byte_only" {
                         report.delivered_bytes = 100_000;
                     }
                 }
                 "probe_only" => {
-                    report.feedback_age_us = None;
-                    report.positive_delivery_age_us = None;
+                    report.set_delivery_age(None);
                 }
                 "stale" => report.feedback_age_us = Some(FRESH_US + 1),
                 "nan" => report.loss_rate = f64::NAN,
@@ -12010,14 +11768,12 @@ mod tests {
                 "regressed" => report.finalized_expected = Some(15),
                 "lost_above_expected" => report.finalized_lost = Some(21),
                 "lost_delta_above_expected" => {
-                    report.finalized_expected = Some(17);
-                    report.finalized_lost = Some(6);
+                    report.set_finalized(Some(17), Some(6));
                 }
                 "missing_expected" => report.finalized_expected = None,
                 "missing_lost" => report.finalized_lost = None,
                 "legacy" => {
-                    report.finalized_expected = None;
-                    report.finalized_lost = None;
+                    report.set_finalized(None, None);
                     report.feedback_sample_symbols = 32;
                     report.loss_sample_rate = Some(0.0);
                 }
@@ -12060,8 +11816,7 @@ mod tests {
             let clean = controller.decision(0).weight;
             let mut report = weight_observation_016(100_000, 2, 15, 4, 0.25, 150.0);
             if legacy {
-                report.finalized_expected = None;
-                report.finalized_lost = None;
+                report.set_finalized(None, None);
                 report.feedback_sample_symbols = 32;
                 report.loss_sample_rate = Some(0.25);
             }
@@ -12367,8 +12122,7 @@ mod tests {
                 sample.feedback_sample_symbols = 64;
                 sample.loss_sample_rate = Some(1.0);
                 sample.loss_rate = 1.0;
-                sample.finalized_expected = Some(64);
-                sample.finalized_lost = Some(64);
+                sample.set_finalized(Some(64), Some(64));
                 sample.delivered_bytes = 0;
                 sample.delivered_bps = Some(0.0);
                 add_loss_queue(&c, &mut sample);
@@ -12523,8 +12277,7 @@ mod tests {
         sample.reprobe_enabled = true;
         sample.report_number = 0;
         sample.delivered_bytes = 0;
-        sample.finalized_expected = Some(0);
-        sample.finalized_lost = Some(0);
+        sample.set_finalized(Some(0), Some(0));
         controller.observe(&sample);
         for now in (100_000..20_000_000u64).step_by(100_000) {
             admitted += exercise_budget(&mut controller, now - 100_000, 100_000);
@@ -12540,13 +12293,11 @@ mod tests {
                 sample.delivery_report_time_us = Some(8_000_000_000 + now);
                 sample.delivery_sample_span_us = PROBE_US;
                 sample.feedback_sample_symbols = 32;
-                sample.finalized_expected = Some(sent);
-                sample.finalized_lost = Some(sent / 5);
+                sample.set_finalized(Some(sent), Some(sent / 5));
                 sample.loss_sample_rate = Some(0.2);
                 previous_received = received;
             }
-            sample.feedback_age_us = Some(now % PROBE_US);
-            sample.positive_delivery_age_us = Some(now % PROBE_US);
+            sample.set_delivery_age(Some(now % PROBE_US));
             add_loss_queue(&controller, &mut sample);
             controller.observe(&sample);
             if let Some(request) = controller.reprobe_candidate(now) {
@@ -12567,8 +12318,7 @@ mod tests {
         sample.delivered_bytes = 0;
         sample.admitted_symbol_bytes = Some(0);
         sample.admitted_symbols = Some(0);
-        sample.finalized_expected = Some(0);
-        sample.finalized_lost = Some(0);
+        sample.set_finalized(Some(0), Some(0));
         controller.observe(&sample);
         let mut admitted = 0;
         let mut received = 0;
@@ -12593,8 +12343,7 @@ mod tests {
             sample.feedback_age_us = Some(now % PROBE_US);
             if now % PROBE_US == 0 {
                 sample.feedback_sample_symbols = sent - sample.finalized_expected.unwrap();
-                sample.finalized_expected = Some(sent);
-                sample.finalized_lost = Some(sent * 2 / 3);
+                sample.set_finalized(Some(sent), Some(sent * 2 / 3));
                 sample.loss_sample_rate = Some(2.0 / 3.0);
             } else {
                 sample.feedback_sample_symbols = 0;
@@ -12664,7 +12413,7 @@ mod tests {
     fn uncertain_under_delivery_still_requests_independent_measurement_without_a_brake() {
         for mode in ["sparse", "pace_change"] {
             let (controller, sample) = paired_controller_023(mode);
-            let paired = controller.last_control.service_admission.as_ref().unwrap();
+            let paired = controller.service_admission();
             assert!(
                 !paired.deficit,
                 "the existing brake qualification stays intact"
@@ -12701,16 +12450,14 @@ mod tests {
         sample.delivered_bps = Some(0.0);
         sample.admitted_symbol_bytes = Some(0);
         sample.admitted_symbols = Some(0);
-        sample.finalized_expected = Some(0);
-        sample.finalized_lost = Some(0);
+        sample.set_finalized(Some(0), Some(0));
         controller.observe(&sample);
         controller.tokens = 0.0;
         for now in (100_000..=500_000).step_by(100_000) {
             controller.probe_admitted(now - 100_000);
             sample = wire_admitted_report_060(&mut controller, &sample, now);
             sample.probe_age_us = Some(20_000);
-            sample.finalized_expected = sample.admitted_symbols;
-            sample.finalized_lost = Some(0);
+            sample.set_finalized(sample.admitted_symbols, Some(0));
             controller.observe(&sample);
             if now < 500_000 {
                 assert_eq!(
@@ -12740,8 +12487,7 @@ mod tests {
             "health requests remain independent"
         );
         let mut loss = wire_admitted_report_060(&mut controller, &sample, 600_000);
-        loss.finalized_expected = loss.admitted_symbols;
-        loss.finalized_lost = Some(1);
+        loss.set_finalized(loss.admitted_symbols, Some(1));
         loss.delivered_bytes -= 1025;
         controller.observe(&loss);
         assert_eq!(
@@ -12763,8 +12509,7 @@ mod tests {
         ] {
             let (mut controller, sample) = busy_business_measurement_070();
             let mut next = wire_admitted_report_060(&mut controller, &sample, 600_000);
-            next.finalized_expected = next.admitted_symbols;
-            next.finalized_lost = Some(0);
+            next.set_finalized(next.admitted_symbols, Some(0));
             match invalid {
                 "idle" => next.offered_backlog = false,
                 "blocked" => next.transport_blocked = true,
@@ -12782,8 +12527,7 @@ mod tests {
                     next = wire_admitted_report_060(&mut controller, &next, 700_000);
                     next.delivered_bytes = sample.delivered_bytes;
                     next.delivered_bps = Some(0.0);
-                    next.finalized_expected = sample.finalized_expected;
-                    next.finalized_lost = Some(0);
+                    next.set_finalized(sample.finalized_expected, Some(0));
                     next.positive_delivery_age_us = Some(200_000);
                 }
                 _ => unreachable!(),
@@ -12832,13 +12576,11 @@ mod tests {
             controller.observe(&short_observation_022(0, 80.0));
             let bytes = exercise_budget(&mut controller, 0, CONTROL_US);
             let mut sample = short_observation_022(CONTROL_US, 80.0);
-            sample.admitted_symbols = Some(bytes / 1000);
-            sample.admitted_symbol_bytes = Some(bytes);
+            sample.set_admitted(Some(bytes / 1000), Some(bytes));
             sample.delivered_bytes = bytes;
             match condition {
                 0 => {
-                    sample.finalized_expected = Some(bytes / 1000);
-                    sample.finalized_lost = Some(1);
+                    sample.set_finalized(Some(bytes / 1000), Some(1));
                     sample.delivered_bytes -= 1000;
                 }
                 1 => sample.offered_backlog = false,
@@ -12878,11 +12620,12 @@ mod tests {
         for now in (epoch + 20_000..=epoch + CONTROL_US).step_by(20_000) {
             let bytes = exercise_budget(&mut controller, sample.now_us, now - sample.now_us);
             total += bytes;
-            sample.admitted_symbols = Some(sample.admitted_symbols.unwrap() + bytes / 1000);
-            sample.admitted_symbol_bytes = Some(sample.admitted_symbol_bytes.unwrap() + bytes);
+            sample.set_admitted(
+                Some(sample.admitted_symbols.unwrap() + bytes / 1000),
+                Some(sample.admitted_symbol_bytes.unwrap() + bytes),
+            );
             sample.now_us = now;
-            sample.feedback_age_us = Some(now - epoch);
-            sample.positive_delivery_age_us = Some(now - epoch);
+            sample.set_delivery_age(Some(now - epoch));
             sample.probe_age_us = Some(20_000 + now - epoch);
             if now >= epoch + 81_000 {
                 sample.probe_sample_id = 301;
@@ -12958,9 +12701,7 @@ mod tests {
             for step in 301..=306 {
                 let now = step * 100_000;
                 sample = admitted_report_026(&mut controller, &sample, now, u64::MAX);
-                sample.feedback_age_us = Some(0);
-                sample.positive_delivery_age_us = Some(0);
-                sample.probe_age_us = Some(0);
+                sample.set_evidence_age(Some(0));
                 sample.probe_sample_id += 1;
                 let mut probe = probe_service::tests::probe(step);
                 match condition {
@@ -13032,8 +12773,7 @@ mod tests {
                 let expected = sample.admitted_symbols.unwrap();
                 let delta = expected - old_expected;
                 assert!(delta >= 8);
-                sample.finalized_expected = Some(expected);
-                sample.finalized_lost = Some(old_lost + delta);
+                sample.set_finalized(Some(expected), Some(old_lost + delta));
                 sample.feedback_sample_symbols = delta;
                 sample.loss_sample_rate = Some(1.0);
                 if zero_service {
@@ -13061,15 +12801,7 @@ mod tests {
                     Some(0.0),
                     "{diagnostic}"
                 );
-                assert!(
-                    controller
-                        .last_control
-                        .service_admission
-                        .as_ref()
-                        .unwrap()
-                        .deficit,
-                    "{diagnostic}"
-                );
+                assert!(controller.service_admission().deficit, "{diagnostic}");
             }
             assert!(controller.rate_bps < old, "{diagnostic}");
         }
@@ -13148,8 +12880,7 @@ mod tests {
         sample.delivered_bytes = 0;
         sample.admitted_symbol_bytes = Some(0);
         sample.admitted_symbols = Some(0);
-        sample.finalized_expected = Some(0);
-        sample.finalized_lost = Some(0);
+        sample.set_finalized(Some(0), Some(0));
         controller.observe(&sample);
         let mut admitted = 0;
         let mut received = 0;
@@ -13178,8 +12909,7 @@ mod tests {
             sample.feedback_age_us = Some(now % PROBE_US);
             if now % PROBE_US == 0 {
                 let previous = sample.finalized_expected.unwrap();
-                sample.finalized_expected = Some(sent);
-                sample.finalized_lost = Some(sent / 5);
+                sample.set_finalized(Some(sent), Some(sent / 5));
                 sample.feedback_sample_symbols = sent - previous;
                 sample.loss_sample_rate = Some(0.2);
             } else {
@@ -13260,10 +12990,8 @@ mod tests {
             sample.delivered_bytes = received + 2000;
             sample.delivered_bps = Some(if step == 1 { 160_000.0 } else { 0.0 });
             sample.delivery_report_time_us = Some(receiver_us + step * 100_000);
-            sample.admitted_symbols = Some(admitted / 1000);
-            sample.admitted_symbol_bytes = Some(admitted);
-            sample.finalized_expected = Some(expected);
-            sample.finalized_lost = Some(lost);
+            sample.set_admitted(Some(admitted / 1000), Some(admitted));
+            sample.set_finalized(Some(expected), Some(lost));
             sample.feedback_sample_symbols = 0;
             sample.loss_sample_rate = None;
             sample.positive_delivery_age_us = Some((step - 1) * 100_000);
@@ -13294,9 +13022,7 @@ mod tests {
             let mut sample = fresh_after_trial(&controller, started + 100_000);
             match condition {
                 "queue" => {
-                    sample.rtt_ms = 120.0;
-                    sample.probe_rtt_ms = Some(120.0);
-                    sample.probe_latest_rtt_ms = Some(120.0);
+                    sample.set_rtt(120.0);
                     sample.probe_sample_id += 1;
                 }
                 "loss" => {
@@ -13400,7 +13126,7 @@ mod tests {
             "expiry cannot consume the real brake's debounce interval"
         );
         assert!(matches!(
-            controller.rate_changes.back().unwrap().reason,
+            controller.last_reason(),
             RateReason::FastLossBrake
         ));
     }
@@ -13545,8 +13271,7 @@ mod tests {
             duplicate.report_number = number;
             duplicate.delivered_bytes = 2000;
             duplicate.delivered_bps = Some(9_000_000.0);
-            duplicate.finalized_expected = Some(200);
-            duplicate.finalized_lost = Some(40);
+            duplicate.set_finalized(Some(200), Some(40));
             controller.observe(&duplicate);
             assert_eq!(controller.latest_delivery_bps, Some(256_000.0));
             assert_eq!(controller.loss_evidence.previous, Some((100, 10)));
@@ -13554,8 +13279,7 @@ mod tests {
         current.now_us = 300_000;
         current.report_number = 11;
         current.delivered_bps = Some(320_000.0);
-        current.finalized_expected = Some(130);
-        current.finalized_lost = Some(13);
+        current.set_finalized(Some(130), Some(13));
         controller.observe(&current);
         assert_eq!(controller.latest_delivery_bps, Some(320_000.0));
         assert_eq!(controller.loss_evidence.counts(), (0, 0));
@@ -13564,8 +13288,7 @@ mod tests {
         current.report_number = 1;
         current.delivered_bytes = 153;
         current.delivered_bps = Some(64_000.0);
-        current.finalized_expected = Some(0);
-        current.finalized_lost = Some(0);
+        current.set_finalized(Some(0), Some(0));
         controller.observe(&current);
         assert_eq!(controller.latest_delivery_bps, Some(64_000.0));
         assert_eq!(controller.last_report.unwrap().0, 1);
@@ -13585,9 +13308,7 @@ mod tests {
             let now = n * 500_000;
             sample.now_us = now;
             sample.report_number = n + 1;
-            sample.feedback_age_us = Some(now);
-            sample.positive_delivery_age_us = Some(now);
-            sample.probe_age_us = Some(now);
+            sample.set_evidence_age(Some(now));
             sample.feedback_sample_symbols = 0;
             sample.delivered_bps = Some(0.0);
             controller.observe(&sample);
@@ -13605,8 +13326,7 @@ mod tests {
         sample.probe_age_us = Some(sample.now_us);
         sample.feedback_sample_symbols = 8;
         sample.loss_sample_rate = Some(1.0);
-        sample.finalized_expected = Some(24);
-        sample.finalized_lost = Some(8);
+        sample.set_finalized(Some(24), Some(8));
         controller.observe(&sample);
         assert!(!controller.decision(sample.now_us).eligible);
         assert!(controller.no_delivery_confirmed_us.is_some());
@@ -13630,9 +13350,7 @@ mod tests {
         let mut controller = PathController::new(3_000_000, 20);
         controller.observe(&finalized(0, 1, 0, 0));
         let mut pressure = finalized(1_000_000, 2, 0, 0);
-        pressure.rtt_ms = 120.0;
-        pressure.probe_rtt_ms = Some(120.0);
-        pressure.probe_latest_rtt_ms = Some(120.0);
+        pressure.set_rtt(120.0);
         pressure.offered_backlog = false;
         controller.observe(&pressure);
         assert_eq!(controller.pressure_episode_exercised, Some(false));
@@ -14124,8 +13842,7 @@ mod tests {
         controller.observe(&observation(0, 20.0));
         controller.rate_bps = 1_200_000;
         let mut idle = observation(10_000_000, 20.0);
-        idle.feedback_age_us = Some(10_000_000);
-        idle.positive_delivery_age_us = Some(10_000_000);
+        idle.set_delivery_age(Some(10_000_000));
         idle.probe_age_us = None;
         idle.offered_backlog = false;
         controller.observe(&idle);
@@ -14327,8 +14044,7 @@ mod tests {
         sample.delivered_bps = Some(90_804_241.58229809);
         sample.delivery_report_time_us = Some(16_629_103);
         sample.delivery_sample_span_us = 100_057;
-        sample.probe_latest_rtt_ms = Some(65.128);
-        sample.probe_rtt_ms = Some(65.128);
+        sample.set_probe_rtt(Some(65.128));
         sample.probe_sample_id = 104;
         sample.probe_age_us = Some(64_268);
         sample.rtt_ms = 70.724777;
@@ -14419,8 +14135,7 @@ mod tests {
                 "clear_queue" => {
                     controller.startup_probe_pressure = None;
                     sample.rtt_ms = 31.0;
-                    sample.probe_latest_rtt_ms = Some(31.0);
-                    sample.probe_rtt_ms = Some(31.0);
+                    sample.set_probe_rtt(Some(31.0));
                 }
                 "aged_brake" => controller.last_brake_us = Some(sample.now_us - FRESH_US),
                 _ => unreachable!(),
@@ -14849,7 +14564,6 @@ mod tests {
         finalized_lost: u64,
         interval_received: u64,
         interval_lost: u64,
-        dropped: u64,
         probe: Option<(u64, f64, u64)>,
         probes: VecDeque<(u64, f64, u64)>,
         rtts: VecDeque<(u64, f64)>,
@@ -14883,7 +14597,6 @@ mod tests {
                 finalized_lost: 0,
                 interval_received: 0,
                 interval_lost: 0,
-                dropped: 0,
                 probe: None,
                 probes: VecDeque::new(),
                 rtts: VecDeque::new(),
@@ -14899,7 +14612,6 @@ mod tests {
             if self.bounded && self.queue_bits + bits > 65536.0 * 8.0 {
                 if business {
                     self.interval_lost += 1;
-                    self.dropped += 1;
                 }
                 return;
             }
@@ -14922,7 +14634,6 @@ mod tests {
                 self.queue_bits = (self.queue_bits - packet.bits).max(0.0);
                 if packet.business {
                     self.interval_lost += 1;
-                    self.dropped += 1;
                 }
             }
         }
@@ -15061,10 +14772,8 @@ mod tests {
     }
 
     fn capacity_step(bounded: bool) -> ([f64; 3], [u64; 2]) {
-        let trace = std::env::var_os("BRAIDPATH_TRACE_ADAPTIVE").is_some();
         let mut lanes = [Lane::new(bounded), Lane::new(bounded)];
         let mut phase_bytes = [0u64; 3];
-        let mut maximum_queue_ms: f64 = 0.0;
         let mut steady_bad_queue = Vec::new();
         for now in (0..40_000_000u64).step_by(1000) {
             for (id, lane) in lanes.iter_mut().enumerate() {
@@ -15074,28 +14783,10 @@ mod tests {
                     3_000_000.0
                 };
                 let before = lane.delivered_app_bytes;
-                let before_rate = lane.controller.rate_bps;
-                let before_use = lane.controller.admitted_bytes;
-                let before_allowance = lane.controller.allowance_bytes;
                 lane.tick(now, capacity);
-                if trace && bounded && id == 0 && now >= 26_000_000 && now.is_multiple_of(100_000) {
-                    eprintln!(
-                        "fifo t={now} rate={before_rate}->{} used={before_use}/{before_allowance:.0} delivery={:?} q={:.2} loss={:?} loss_pressure={} evidence={:?} last_growth={} last_brake={:?} report={:?}",
-                        lane.controller.rate_bps,
-                        lane.controller.latest_delivery_bps,
-                        lane.controller.queue_delay_ms,
-                        lane.report.map(|r| (r.symbols, r.loss)),
-                        lane.controller.loss_pressure,
-                        lane.controller.loss_evidence.counts(),
-                        lane.controller.last_growth_us,
-                        lane.controller.last_brake_us,
-                        lane.report.map(|r| r.number)
-                    );
-                }
                 if now >= 4_000_000 {
                     let phase = ((now - 4_000_000) / 12_000_000) as usize;
                     phase_bytes[phase] += lane.delivered_app_bytes - before;
-                    maximum_queue_ms = maximum_queue_ms.max(lane.queue_bits / capacity * 1000.0);
                 }
                 if id == 0 && (22_000_000..28_000_000).contains(&now) {
                     steady_bad_queue.push(lane.queue_bits / capacity * 1000.0);
@@ -15107,16 +14798,6 @@ mod tests {
         steady_bad_queue.sort_by(f64::total_cmp);
         let queue95 = steady_bad_queue[steady_bad_queue.len() * 95 / 100];
         let stale = lanes.each_ref().map(|lane| lane.ineligible_ticks);
-        eprintln!(
-            "capacity step bounded={bounded}: window_a={:.0} window_b={:.0} window_c={:.0} app bps; ideal={:.0}; maximum virtual one-way queue={:.2}ms; steady impaired queue p95={:.2}ms; stale ticks={stale:?}; dropped={:?}",
-            rates[0],
-            rates[1],
-            rates[2],
-            ideal_clean,
-            maximum_queue_ms,
-            queue95,
-            lanes.each_ref().map(|lane| lane.dropped)
-        );
         assert!(
             lanes
                 .iter()
@@ -15217,7 +14898,6 @@ mod tests {
             let now = 600 * CONTROL_US;
             let retained_rate = controller.rate_bps;
             let retained_queue = controller.queue_delay_ms;
-            let retained_minimum = controller.source_local_min_rtt_ms;
             // Historical light-service qualification may retire a fixed RTT
             // offset. Time alone cannot do so with real local backlog: that
             // case must retain pressure and keep the sender braked.
@@ -15250,19 +14930,6 @@ mod tests {
             assert_eq!(controller.source_local_min_rtt_ms, Some(60.0));
             assert_eq!(controller.source_probe_min_rtt_ms, Some(60.0));
             assert_eq!(controller.queue_delay_ms, 0.0);
-            eprintln!(
-                "long_lived_rtt_evidence: {}",
-                serde_json::json!({
-                    "conditions": {"duration_us":now, "initial_rtt_ms":20, "subsequent_rtt_ms":60,
-                        "local_queue_bytes":queued_bytes, "source_baselines":true,
-                        "cause":"not established; baseline qualification is controller policy"},
-                    "window_a": {"generation":7, "allowance_bps":retained_rate,
-                        "inferred_queue_ms":retained_queue, "minimum_rtt_ms":retained_minimum},
-                    "window_b": {"generation":8, "allowance_bps":controller.rate_bps,
-                        "inferred_queue_ms":controller.queue_delay_ms, "minimum_rtt_ms":60},
-                    "scope":"controller replay; no network throughput comparison"
-                })
-            );
         }
     }
 
@@ -15273,29 +14940,14 @@ mod tests {
         const END: u64 = 148_000_000;
         let mut lane = Lane::new(true);
         let mut phase_bytes = [0_u64; 3];
-        let mut phase_queues = [Vec::new(), Vec::new(), Vec::new()];
-        let mut phase_rates = [0; 3];
-        let mut phase_remembered = [0.0; 3];
-        let mut phase_drops = [0; 3];
-        let mut impaired_growth_events = 0;
-        let mut recovery_seconds = [0_u64; 12];
         for now in (0..END).step_by(1000) {
             let impaired = (DROP_AT..RECOVER_AT).contains(&now);
             let capacity = if impaired { 350_000.0 } else { 3_000_000.0 };
             let before_bytes = lane.delivered_app_bytes;
-            let before_rate = lane.controller.rate_bps;
-            let before_drops = lane.dropped;
             lane.tick(now, capacity);
-            if impaired && lane.controller.rate_bps > before_rate {
-                impaired_growth_events += 1;
-            }
             assert!(lane.controller.rate_bps <= 8_000_000);
             assert!(lane.queue_bits <= 65536.0 * 8.0);
             assert!(lane.packets.front().is_none_or(|p| now - p.at < 250_000));
-            let delivered = lane.delivered_app_bytes - before_bytes;
-            if now >= RECOVER_AT {
-                recovery_seconds[((now - RECOVER_AT) / 1_000_000) as usize] += delivered;
-            }
             let phase = if (10_000_000..DROP_AT).contains(&now) {
                 Some(0)
             } else if (RECOVER_AT - 6_000_000..RECOVER_AT).contains(&now) {
@@ -15306,127 +14958,12 @@ mod tests {
                 None
             };
             if let Some(phase) = phase {
-                phase_bytes[phase] += delivered;
-                phase_queues[phase].push(lane.queue_bits / capacity * 1000.0);
-                phase_rates[phase] = lane.controller.rate_bps;
-                phase_remembered[phase] = lane.controller.remembered_bps;
-                phase_drops[phase] += lane.dropped - before_drops;
+                phase_bytes[phase] += lane.delivered_app_bytes - before_bytes;
             }
         }
         assert!(phase_bytes.iter().all(|bytes| *bytes > 0));
         assert_eq!(lane.ineligible_with_fresh_evidence, 0);
-        let queue_p95 = phase_queues.map(|mut values| {
-            values.sort_by(f64::total_cmp);
-            values[values.len() * 95 / 100]
-        });
-        let ideal_clean = 3_000_000.0 * Lane::APP as f64 / Lane::NETWORK as f64;
-        let first_recovered_second = recovery_seconds
-            .iter()
-            .position(|bytes| *bytes as f64 * 8.0 >= ideal_clean * 0.9)
-            .map(|index| index + 1);
-        let window = |index: usize| {
-            serde_json::json!({"simulated_app_bps":phase_bytes[index] as f64 * 8.0 / 6.0,
-                "queue_p95_ms":queue_p95[index], "allowance_at_end_bps":phase_rates[index],
-                "remembered_at_end_bps":phase_remembered[index], "dropped_packets":phase_drops[index]})
-        };
-        eprintln!(
-            "long_lived_capacity_evidence: {}",
-            serde_json::json!({
-                "conditions":{"duration_us":END, "drop_at_us":DROP_AT, "recover_at_us":RECOVER_AT,
-                    "capacity_bps":[3000000,350000,3000000], "generation":7, "source_baselines":true,
-                    "sample_windows_us":[[10000000,16000000],[130000000,136000000],[142000000,148000000]]},
-                "window_a":window(0), "window_b":window(1), "window_c":window(2),
-                "impaired_growth_events":impaired_growth_events,
-                "first_recovered_one_second_bin_end_after_recovery_seconds":first_recovered_second,
-                "recovery_one_second_app_bytes":recovery_seconds,
-                "total_dropped_packets":lane.dropped, "ineligible_ticks":lane.ineligible_ticks,
-                "scope":"deterministic bounded FIFO; omits Quinn congestion control, flow scheduling and application deadlines"
-            })
-        );
     }
-    #[test]
-    #[ignore = "one registered causal comparison; not a default tuning workload"]
-    fn capacity_memory_retirement_v030_causal_comparison() {
-        let run = |retire: bool| {
-            let mut lane = Lane::new(true);
-            let mut bytes = [0u64; 3];
-            let mut queues = [vec![], vec![], vec![]];
-            let mut recovery = [0u64; 12];
-            let mut trace = Vec::new();
-            let mut retired = false;
-            for now in (0..148_000_000u64).step_by(1000) {
-                if retire
-                    && !retired
-                    && (46_000_000..47_000_000).contains(&now)
-                    && lane.controller.congestion_seen
-                    && let Some(report) = lane.report
-                    && now.saturating_sub(report.due) < 200_000
-                    && report.rate < lane.controller.remembered_bps * 0.4
-                    && (lane.controller.rate_bps as f64) < lane.controller.remembered_bps * 0.4
-                {
-                    // Test-only intervention: proves or falsifies a cause. It is
-                    // deliberately not a new production timer or configuration.
-                    lane.controller.remembered_bps = report.rate * 1.1;
-                    retired = true;
-                }
-                let capacity = if (16_000_000..136_000_000).contains(&now) {
-                    350_000.0
-                } else {
-                    3_000_000.0
-                };
-                let before = lane.delivered_app_bytes;
-                let previous = lane.controller.rate_changes_total;
-                lane.tick(now, capacity);
-                let delivered = lane.delivered_app_bytes - before;
-                if lane.controller.rate_changes_total != previous {
-                    trace.push(serde_json::json!({"change":lane.controller.rate_changes.back(), "remembered_bps":lane.controller.remembered_bps, "model_queue_ms":lane.queue_bits / capacity * 1000.0}));
-                }
-                assert!(lane.queue_bits <= 65536.0 * 8.0 && lane.controller.rate_bps <= 8_000_000);
-                assert!(lane.packets.front().is_none_or(|p| now - p.at < 250_000));
-                if now >= 136_000_000 {
-                    recovery[((now - 136_000_000) / 1_000_000) as usize] += delivered;
-                }
-                let window = if (10_000_000..16_000_000).contains(&now) {
-                    Some(0)
-                } else if (130_000_000..136_000_000).contains(&now) {
-                    Some(1)
-                } else if now >= 142_000_000 {
-                    Some(2)
-                } else {
-                    None
-                };
-                if let Some(w) = window {
-                    bytes[w] += delivered;
-                    queues[w].push(lane.queue_bits / capacity * 1000.0);
-                }
-            }
-            let p95 = queues.map(|mut values| {
-                values.sort_by(f64::total_cmp);
-                values[values.len() * 95 / 100]
-            });
-            let threshold = 3_000_000.0 * Lane::APP as f64 / Lane::NETWORK as f64 * 0.9;
-            serde_json::json!({"intervention_applied":retired, "phase_app_bps":bytes.map(|v| v as f64 * 8.0 / 6.0), "phase_queue_p95_ms":p95,
-                "total_drops":lane.dropped,"ineligible_ticks":lane.ineligible_ticks,"recovery_seconds":recovery.iter().position(|v| *v as f64 * 8.0 >= threshold).map(|i| i + 1),
-                "recovery_one_second_bytes":recovery,"rate_changes":trace})
-        };
-        let a = run(false);
-        let b = run(true);
-        let gate = b["phase_app_bps"][1].as_f64().unwrap()
-            >= a["phase_app_bps"][1].as_f64().unwrap() * 1.1
-            && b["phase_queue_p95_ms"][1].as_f64().unwrap()
-                <= a["phase_queue_p95_ms"][1].as_f64().unwrap()
-            && b["total_drops"].as_u64().unwrap() <= a["total_drops"].as_u64().unwrap()
-            && b["recovery_seconds"]
-                .as_u64()
-                .is_some_and(|v| v <= a["recovery_seconds"].as_u64().unwrap());
-        let report = serde_json::json!({"window_a":a,"window_b":b,"model_gate_passed":gate,"production_default_changed":false,"scope":"deterministic causal model only; omits Quinn, flow scheduling and application deadlines"}).to_string();
-        eprintln!("capacity_memory_v030: {report}");
-        assert!(
-            b["intervention_applied"].as_bool().unwrap(),
-            "candidate was not exercised"
-        );
-    }
-
     #[test]
     fn a_light_window_must_not_hide_a_currently_growing_queue() {
         let mut c = PathController::new(20_000_000, 20);

@@ -1521,45 +1521,6 @@ mod tests {
         missing.path(0, |_| panic!("missing paths do not invoke the callback"));
     }
 
-    #[test]
-    #[ignore = "bounded local comparison of the old and cached statistics lookup"]
-    fn cached_path_key_cost_comparison() {
-        const CALLS: u64 = 1_000_000;
-        let metrics = Metrics::new("client");
-        let scope = metrics.scope("00112233445566778899aabbccddeeff", FORWARD);
-        metrics.state(|state| {
-            state
-                .paths
-                .insert(format!("{}/0", scope.session), Path::default());
-        });
-        let before = Instant::now();
-        for _ in 0..CALLS {
-            scope.metrics.state(|state| {
-                if let Some(path) = state.paths.get_mut(&format!("{}/0", scope.session)) {
-                    path.quinn_admitted_originals += 1;
-                }
-            });
-        }
-        let window_a = before.elapsed();
-        let before = Instant::now();
-        for _ in 0..CALLS {
-            scope.path(0, |path| path.quinn_admitted_originals += 1);
-        }
-        let window_b = before.elapsed();
-        metrics.state(|state| {
-            assert_eq!(
-                state.paths[&format!("{}/0", scope.session)].quinn_admitted_originals,
-                CALLS * 2
-            );
-        });
-        eprintln!(
-            "stats_key_cost {}",
-            serde_json::json!({"calls":CALLS,
-            "window_a_ns":window_a.as_nanos(),"window_b_ns":window_b.as_nanos(),
-            "scope":"single-threaded statistics lookup only"})
-        );
-    }
-
     fn diagnostic_options(dir: &std::path::Path) -> Options {
         Options {
             stats_file: Some(dir.join("final.json")),

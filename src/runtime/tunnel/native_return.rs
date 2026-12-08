@@ -349,6 +349,7 @@ struct DownloadPace {
     last_udp_delivery: Option<(u64, u64)>,
     delivery_limited_recovery: bool,
     upstream_udp_standing: bool,
+    udp_exclusive_limit: bool,
 }
 
 impl DownloadPace {
@@ -380,6 +381,7 @@ impl DownloadPace {
             return None;
         }
         let limit = limit.max(1);
+        self.udp_exclusive_limit |= self.limit.is_none();
         self.limit = Some(limit);
         self.start = None;
         self.recovery_start = None;
@@ -399,6 +401,22 @@ impl DownloadPace {
         retained: u64,
         written: u64,
     ) -> Option<Option<u64>> {
+        if !sample.udp_only
+            && self.udp_exclusive_limit
+            && sample.udp_retained == 0
+            && retained >= 2 * PAYLOAD as u64
+            && let Some(limit) = self.limit.take()
+        {
+            // Only TCP has substantial retained data once the UDP body drains.
+            // A prior connection-wide loss cap must still apply to that TCP.
+            self.udp_exclusive_limit = false;
+            self.delivery_limited_recovery = false;
+            self.start = None;
+            self.recovery_start = None;
+            tracing::debug!(target: "braidpath::udp_recovery", previous_bps = limit * 8,
+                tcp_retained = retained, "released ordinary UDP cap after download handoff");
+            return Some(None);
+        }
         if self.delivery_limited_recovery {
             if sample.udp_retained != 0 && self.limit.is_some() {
                 return self.observe_braked_udp(sample).map(Some);
@@ -422,6 +440,7 @@ impl DownloadPace {
             if sample.at.saturating_sub(idle) >= ack_ceiling_idle_reset_us(rtt_us)
                 && self.limit.take().is_some()
             {
+                self.udp_exclusive_limit = false;
                 return Some(None);
             }
             return None;
@@ -455,6 +474,7 @@ impl DownloadPace {
             // connection-wide UDP cap must not follow a switch to TCP bulk.
             if delivered >= 2 * PAYLOAD as u64 {
                 self.upstream_udp_standing = false;
+                self.udp_exclusive_limit = false;
                 self.start = Some(sample);
                 return self.limit.take().map(|_| None);
             }
@@ -475,8 +495,20 @@ impl DownloadPace {
             // Healthy ACK progress can coexist with a deep queue. Use the
             // demonstrated service until the accumulated flight drains.
             self.upstream_udp_standing = sample.udp_only;
+            self.udp_exclusive_limit |= self.limit.is_none();
             let ceiling = (service.saturating_mul(7) / 8).max(1);
-            let limit = self.limit.map_or(ceiling, |limit| limit.min(ceiling));
+            let capped_delays = sample.capped_delays.saturating_sub(start.capped_delays);
+            let queue_grew =
+                sample.queued_us > start.queued_us.saturating_add(sample.min_rtt_us / 8);
+            let limit = self.limit.map_or(ceiling, |limit| {
+                // Once the cap is pacing traffic, its reduced delivery rate is
+                // unsuitable for another cut while the standing queue drains.
+                if capped_delays >= 4 && !queue_grew {
+                    limit
+                } else {
+                    limit.min(ceiling)
+                }
+            });
             if self.limit != Some(limit) {
                 tracing::debug!(target: "braidpath::udp_recovery", cap_bps=limit * 8,
                     queued_us=sample.queued_us, "braked standing ordinary UDP queue");
@@ -486,6 +518,7 @@ impl DownloadPace {
             && sent >= 128
             && lost.saturating_mul(100) >= sent.saturating_mul(12)
         {
+            self.udp_exclusive_limit = false;
             let ceiling = service.saturating_mul(5) / 4;
             Some(self.limit.map_or(ceiling, |limit| limit.min(ceiling)))
         } else if let Some(limit) = self.limit
@@ -493,7 +526,24 @@ impl DownloadPace {
                 && service.saturating_mul(2) >= limit)
                 || service.saturating_mul(5) >= limit.saturating_mul(4))
         {
-            let step = if lost.saturating_mul(100) <= sent.saturating_mul(3) {
+            // This cap was learned while the ordinary UDP queue was deep.
+            // Once the queue has drained, a loss-free, cap-limited UDP sample
+            // shows that recovery can probe faster than the generic STREAM ramp.
+            let udp_service = udp_delivered.saturating_mul(1_000_000) / elapsed;
+            let drained_udp = !sample.udp_only
+                && self.udp_exclusive_limit
+                && qualified_udp
+                && lost == 0
+                && start.queued_us.max(sample.queued_us) <= sample.min_rtt_us / 8
+                && sample.capped_delays.saturating_sub(start.capped_delays) >= 4
+                && udp_delivered.saturating_mul(5) >= delivered.saturating_mul(4)
+                && udp_service.saturating_mul(5) >= limit.saturating_mul(4);
+            let step = if drained_udp {
+                tracing::debug!(target: "braidpath::udp_recovery",
+                    cap_bps = limit * 8, queued_us = sample.queued_us,
+                    "accelerated ordinary UDP pacing after the queue drained");
+                limit / 2
+            } else if lost.saturating_mul(100) <= sent.saturating_mul(3) {
                 limit / 4
             } else {
                 limit / 10
@@ -2305,53 +2355,44 @@ impl MixedWrites {
 
 pub(super) async fn write(
     conn: quinn::Connection,
-    mut stream: h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
-    mut input: Reader,
+    stream: h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
+    input: Reader,
 ) {
     if let Some(ready) = &input.ready {
         conn.set_stream_unsent_notify(ready.clone());
     }
-    let mut flight = None;
-    loop {
-        let Some(mut part) = (tokio::select! {
-            value = input.rx.recv() => value,
-            _ = conn.closed() => break,
-        }) else {
-            break;
-        };
-        if let Some(ready) = &input.ready {
-            ready.notify_one();
-        }
-        if let Some(start) = part.start.take() {
-            debug_assert!(flight.is_none());
-            flight = Some(start);
-        }
-        let result = tokio::select! {
-            biased;
-            _ = conn.closed() => break,
-            result = async {
-                if let Some(reservation) = part.reservation.as_mut() {
-                    // Once write starts, a failing H3 operation may have
-                    // submitted a prefix. Charge the grant conservatively.
-                    reservation.cost = 0;
-                }
-                stream.send_data(part.data).await
-            } => result,
-        };
-        if result.is_err() {
-            conn.close(0u32.into(), b"return stream failed");
-            break;
-        }
-        if part.last {
-            flight.take().expect("native record started").written = true;
-        }
-    }
+    write_parts(conn, stream, input, b"return stream failed").await;
 }
 
 pub(super) async fn write_client(
     conn: quinn::Connection,
-    mut stream: h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
+    stream: h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
+    input: Reader,
+) {
+    write_parts(conn, stream, input, b"upload stream failed").await;
+}
+
+// Both H3 stream types have the same send contract. Keep their writer
+// accounting and cancellation order shared without boxing an async future.
+trait NativeWrite {
+    fn send_part(&mut self, data: Bytes) -> impl std::future::Future<Output = bool> + Send;
+}
+impl NativeWrite for h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes> {
+    async fn send_part(&mut self, data: Bytes) -> bool {
+        self.send_data(data).await.is_ok()
+    }
+}
+impl NativeWrite for h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes> {
+    async fn send_part(&mut self, data: Bytes) -> bool {
+        self.send_data(data).await.is_ok()
+    }
+}
+
+async fn write_parts(
+    conn: quinn::Connection,
+    mut stream: impl NativeWrite,
     mut input: Reader,
+    failure: &[u8],
 ) {
     let mut flight = None;
     loop {
@@ -2377,11 +2418,11 @@ pub(super) async fn write_client(
                     // submitted a prefix. Charge the grant conservatively.
                     reservation.cost = 0;
                 }
-                stream.send_data(part.data).await
+                stream.send_part(part.data).await
             } => result,
         };
-        if result.is_err() {
-            conn.close(0u32.into(), b"upload stream failed");
+        if !result {
+            conn.close(0u32.into(), failure);
             break;
         }
         if part.last {
@@ -2582,7 +2623,110 @@ mod tests {
             sample.queued_us = 200_000;
             assert_eq!(pace.observe(sample, 300_000, busy, 0), expected);
         }
+        for (queued_us, expected) in [(190_000, None), (230_000, Some(Some(126_000)))] {
+            sample.at += 250_000;
+            sample.acked += 36_000;
+            sample.udp_acked += 36_000;
+            sample.sent += 35;
+            sample.capped_delays += 4;
+            sample.queued_us = queued_us;
+            assert_eq!(pace.observe(sample, 100_000 + queued_us, busy, 0), expected);
+        }
         assert!(!pace.delivery_limited_recovery);
+    }
+
+    #[test]
+    fn drained_downlink_udp_reprobes_only_with_fresh_cap_limited_delivery() {
+        let busy = 4 * PAYLOAD as u64;
+        let measure = |queued, lost, delays, udp_acked, exclusive, upload| {
+            let mut pace = DownloadPace {
+                limit: Some(1_000_000),
+                udp_exclusive_limit: exclusive,
+                ..Default::default()
+            };
+            let first = PaceSample {
+                udp_only: upload,
+                acked: 512 * 1024,
+                udp_acked: 512 * 1024,
+                udp_retained: busy,
+                min_rtt_us: 80_000,
+                ..Default::default()
+            };
+            assert_eq!(pace.observe(first, 80_000, busy, INITIAL_SEND_WINDOW), None);
+            let sample = PaceSample {
+                at: 250_000,
+                acked: first.acked + 240_000,
+                udp_acked: first.udp_acked + udp_acked,
+                sent: 180,
+                lost,
+                capped_delays: delays,
+                queued_us: queued,
+                ..first
+            };
+            pace.observe(sample, 80_000 + queued, busy, INITIAL_SEND_WINDOW)
+        };
+        assert_eq!(
+            measure(8_000, 0, 4, 235_000, true, false),
+            Some(Some(1_500_000))
+        );
+        for sample in [
+            (12_000, 0, 4, 235_000, true, false),
+            (8_000, 1, 4, 235_000, true, false),
+            (8_000, 0, 3, 235_000, true, false),
+            (8_000, 0, 4, 195_000, true, false),
+            (8_000, 0, 4, 150_000, true, false),
+            (8_000, 0, 4, 235_000, false, false),
+            (8_000, 0, 4, 235_000, true, true),
+        ] {
+            let (queued, lost, delays, acked, exclusive, upload) = sample;
+            assert_eq!(
+                measure(queued, lost, delays, acked, exclusive, upload),
+                Some(Some(1_250_000))
+            );
+        }
+    }
+
+    #[test]
+    fn downlink_releases_a_udp_only_cap_after_its_carrier_drains() {
+        let busy = 4 * PAYLOAD as u64;
+        for prior_limit in [None, Some(300_000)] {
+            let mut pace = DownloadPace {
+                limit: prior_limit,
+                ..Default::default()
+            };
+            let mut sample = PaceSample {
+                acked: 512 * 1024,
+                udp_acked: 512 * 1024,
+                udp_retained: busy,
+                min_rtt_us: 80_000,
+                queued_us: 100_000,
+                ..Default::default()
+            };
+            assert_eq!(
+                pace.observe(sample, 180_000, busy, INITIAL_SEND_WINDOW),
+                None
+            );
+            sample.at = 250_000;
+            sample.acked += 100_000;
+            sample.udp_acked += 100_000;
+            assert_eq!(
+                pace.observe(sample, 180_000, busy, INITIAL_SEND_WINDOW),
+                prior_limit.is_none().then_some(Some(350_000))
+            );
+            sample.at += 100_000;
+            sample.udp_retained = 1;
+            assert_eq!(
+                pace.observe(sample, 180_000, busy, INITIAL_SEND_WINDOW),
+                None
+            );
+            sample.at += 100_000;
+            sample.udp_retained = 0;
+            assert_eq!(
+                pace.observe(sample, 180_000, busy, INITIAL_SEND_WINDOW),
+                prior_limit.is_none().then_some(None)
+            );
+            assert_eq!(pace.limit, prior_limit);
+        }
     }
 
     #[test]
