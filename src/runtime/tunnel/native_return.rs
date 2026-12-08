@@ -538,10 +538,30 @@ impl DownloadPace {
                 && sample.capped_delays.saturating_sub(start.capped_delays) >= 4
                 && udp_delivered.saturating_mul(5) >= delivered.saturating_mul(4)
                 && udp_service.saturating_mul(5) >= limit.saturating_mul(4);
+            // An ordinary TCP path can also be constrained by an obsolete
+            // loss cap after its capacity returns. Require a full qualified
+            // delivery window, actual cap waits, little loss and a drained
+            // queue at both ends of the observation. Do not accelerate UDP,
+            // mixed carrier recovery or the initial loss brake.
+            let drained_tcp = !sample.udp_only
+                && !self.udp_exclusive_limit
+                && start.udp_retained == 0
+                && sample.udp_retained == 0
+                && udp_delivered == 0
+                && sample.min_rtt_us > 0
+                && start.queued_us.max(sample.queued_us) <= sample.min_rtt_us / 8
+                && lost.saturating_mul(100) <= sent
+                && sample.capped_delays.saturating_sub(start.capped_delays) >= 4
+                && service.saturating_mul(5) >= limit.saturating_mul(4);
             let step = if drained_udp {
                 tracing::debug!(target: "braidpath::udp_recovery",
                     cap_bps = limit * 8, queued_us = sample.queued_us,
                     "accelerated ordinary UDP pacing after the queue drained");
+                limit / 2
+            } else if drained_tcp {
+                tracing::debug!(target: "braidpath::native_credit",
+                    cap_bps = limit * 8, queued_us = sample.queued_us,
+                    "accelerated ordinary TCP pacing after the queue drained");
                 limit / 2
             } else if lost.saturating_mul(100) <= sent.saturating_mul(3) {
                 limit / 4
@@ -2602,6 +2622,47 @@ mod tests {
         assert_eq!(sample(2_800_000, 3_750_000, 3_000, 450, 0), None);
         assert_eq!(sample(3_599_999, 3_750_000, 3_000, 450, 0), None);
         assert_eq!(sample(3_600_000, 3_750_000, 3_000, 450, 0), Some(None));
+    }
+
+    #[test]
+    fn tcp_cap_accelerates_only_after_qualified_drained_delivery() {
+        let busy = 4 * PAYLOAD as u64;
+        // All cases keep the original cap/loss behavior except a proven
+        // cap-limited, nearly loss-free TCP sample after the queue drains.
+        for (queued, delivered, lost, delays, udp_retained, udp_delivered, expected) in [
+            (0, 4_000_000, 0, 4, 0, 0, Some(12_000_000)),
+            (70_000, 4_000_000, 0, 4, 0, 0, Some(10_000_000)),
+            (0, 500_000, 0, 4, 0, 0, None),
+            (0, 4_000_000, 80, 4, 0, 0, Some(10_000_000)),
+            (0, 4_000_000, 0, 0, 0, 0, Some(10_000_000)),
+            (0, 4_000_000, 0, 4, PAYLOAD as u64, 0, Some(10_000_000)),
+            (0, 4_000_000, 0, 4, 0, 16_000, Some(10_000_000)),
+        ] {
+            let first = PaceSample {
+                min_rtt_us: 160_000,
+                queued_us: queued,
+                ..Default::default()
+            };
+            let mut pace = DownloadPace {
+                limit: Some(8_000_000),
+                start: Some(first),
+                ..Default::default()
+            };
+            let sample = PaceSample {
+                at: 500_000,
+                acked: delivered,
+                sent: 4_000,
+                lost,
+                capped_delays: delays,
+                udp_retained,
+                udp_acked: udp_delivered,
+                ..first
+            };
+            assert_eq!(
+                pace.observe(sample, 160_000 + queued, busy, INITIAL_SEND_WINDOW),
+                expected.map(Some)
+            );
+        }
     }
     #[test]
     fn dedicated_udp_delivery_brakes_a_standing_queue_without_tcp_writes() {
