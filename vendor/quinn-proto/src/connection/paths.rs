@@ -473,7 +473,7 @@ mod tests {
         for _ in 0..1000 {
             if path
                 .pacing
-                .delay(path.rtt.get(), mtu.into(), mtu, window, now)
+                .delay(false, path.rtt.get(), mtu.into(), mtu, window, now)
                 .is_some()
             {
                 break;
@@ -482,7 +482,7 @@ mod tests {
         }
         assert!(
             path.pacing
-                .delay(path.rtt.get(), mtu.into(), mtu, window, now)
+                .delay(false, path.rtt.get(), mtu.into(), mtu, window, now)
                 .is_some()
         );
 
@@ -490,6 +490,7 @@ mod tests {
 
         assert_eq!(
             path.pacing.delay(
+                false,
                 path.rtt.get(),
                 path.current_mtu().into(),
                 path.current_mtu(),

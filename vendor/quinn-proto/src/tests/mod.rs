@@ -4239,6 +4239,125 @@ fn path_changes_unblock_oversized_datagrams() {
     }
 }
 
+#[test]
+fn game_datagram_replaces_a_late_stream_pacing_timer() {
+    let _guard = subscribe();
+    for enabled in [false, true] {
+        let mut pair = Pair::default();
+        pair.latency = Duration::from_millis(80);
+        let mut transport = TransportConfig::default();
+        transport.congestion_controller_factory(Arc::new(congestion::BbrConfig::default()));
+        let mut config = client_config();
+        config.transport_config(Arc::new(transport));
+        let (client_ch, server_ch) = pair.connect_with(config);
+        let epoch = pair.client_conn_mut(client_ch).stats().path.pacing_epoch;
+        pair.client_conn_mut(client_ch)
+            .set_max_pacing_rate(epoch, Some(720_000));
+        let stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+        let data = vec![7; 64 * 1024];
+        assert_eq!(
+            pair.client_send(client_ch, stream).write(&data).unwrap(),
+            data.len()
+        );
+        pair.drive_client();
+        let now = pair.time;
+        let late = pair.client_conn_mut(client_ch).poll_timeout().unwrap();
+        assert!(
+            late > now + Duration::from_millis(10),
+            "a real STREAM burst scheduled a late pacing timer"
+        );
+        let selected = pair.client_conn_mut(client_ch).stats().frame_tx.datagram;
+        // Enabling Game mode alone must not change STREAM-only pacing.
+        pair.client_conn_mut(client_ch)
+            .set_low_latency_datagram_pacing(enabled);
+        pair.drive_client();
+        assert_eq!(pair.client_conn_mut(client_ch).poll_timeout(), Some(late));
+        let message = Bytes::from_static(b"game pacing");
+        pair.client_datagrams(client_ch)
+            .send_observed(message.clone(), false, Some(now))
+            .unwrap();
+        // Model the application wake: do not wait for the old timer and do not
+        // inject a timeout or change the pacer's private token state.
+        pair.drive_client();
+        assert_eq!(
+            pair.client_conn_mut(client_ch).stats().frame_tx.datagram,
+            selected
+        );
+        assert_eq!(pair.client_conn_mut(client_ch).stats().datagrams_pending, 1);
+        let due = pair.client_conn_mut(client_ch).poll_timeout().unwrap();
+        if enabled {
+            assert!(due > now && due < late);
+            assert!(due <= now + Duration::from_millis(5));
+        } else {
+            assert_eq!(due, late, "ordinary DATAGRAMs retain the existing target");
+        }
+        pair.time = due + Duration::from_micros(2);
+        pair.drive_client();
+        let stats = pair.client_conn_mut(client_ch).stats();
+        assert_eq!(stats.frame_tx.datagram, selected + 1);
+        assert_eq!(stats.datagrams_pending, 0);
+        assert_eq!(stats.path.max_pacing_rate, Some(720_000));
+        assert_eq!(stats.datagrams_selection_delay.iter().sum::<u64>(), 1);
+        if enabled {
+            assert_eq!(stats.datagrams_selection_delay[3..].iter().sum::<u64>(), 0);
+        } else {
+            assert_eq!(stats.datagrams_selection_delay[..4].iter().sum::<u64>(), 0);
+        }
+        pair.time += pair.latency;
+        pair.drive_server();
+        assert_eq!(pair.server_datagrams(server_ch).recv(), Some(message));
+    }
+}
+
+#[test]
+fn game_datagram_pacing_still_waits_for_real_cwnd_and_ack_progress() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(80);
+    let (client_ch, server_ch) = pair.connect();
+    pair.client_conn_mut(client_ch)
+        .set_low_latency_datagram_pacing(true);
+    let stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let data = vec![7; 64 * 1024];
+    assert_eq!(
+        pair.client_send(client_ch, stream).write(&data).unwrap(),
+        data.len()
+    );
+    // Keep actual peer packets undriven while real STREAM packets fill flight.
+    // The bounded virtual interval is shorter than one RTT, not a PTO shortcut.
+    for _ in 0..20 {
+        pair.drive_client();
+        let conn = pair.client_conn_mut(client_ch);
+        if conn.bytes_in_flight() + u64::from(conn.current_mtu()) >= conn.congestion_window() {
+            break;
+        }
+        pair.time += Duration::from_millis(2);
+    }
+    let conn = pair.client_conn_mut(client_ch);
+    assert!(conn.bytes_in_flight() + u64::from(conn.current_mtu()) >= conn.congestion_window());
+    let acks = conn.stats().frame_rx.acks;
+    let selected = conn.stats().frame_tx.datagram;
+    let message = Bytes::from_static(b"cwnd still applies");
+    pair.client_datagrams(client_ch)
+        .send(message.clone(), false)
+        .unwrap();
+    pair.time += Duration::from_millis(40);
+    pair.drive_client();
+    let stats = pair.client_conn_mut(client_ch).stats();
+    assert_eq!(stats.frame_tx.datagram, selected);
+    assert_eq!(stats.datagrams_pending, 1);
+    assert_eq!(stats.frame_rx.acks, acks);
+    assert!(
+        !pair.drive_bounded(),
+        "actual peer ACKs release the blocked flight"
+    );
+    let stats = pair.client_conn_mut(client_ch).stats();
+    assert!(stats.frame_rx.acks > acks);
+    assert_eq!(stats.frame_tx.datagram, selected + 1);
+    assert_eq!(stats.datagrams_pending, 0);
+    assert_eq!(pair.server_datagrams(server_ch).recv(), Some(message));
+}
+
 /// Verify that dropping oversized datagrams will trigger a DatagramsUnblocked event.
 #[test]
 fn oversized_datagrams_trigger_unblock() {

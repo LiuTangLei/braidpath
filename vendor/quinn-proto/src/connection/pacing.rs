@@ -75,6 +75,7 @@ impl Pacer {
     /// QUIC.
     pub(super) fn delay(
         &mut self,
+        next_packet: bool,
         smoothed_rtt: Duration,
         bytes_to_send: u64,
         mtu: u16,
@@ -120,11 +121,17 @@ impl Pacer {
             // refill still cannot exceed the ordinary burst capacity.
             let lead_bytes =
                 (rate as u128 * u128::from(self.timer_late_ewma_us.min(1_000)) / 1_000_000) as u64;
-            let target = self
-                .capacity
-                .saturating_sub(lead_bytes)
-                .max(self.capacity / 2)
-                .max(bytes_to_send);
+            // A latency-sensitive DATAGRAM needs credit for this packet, not
+            // for a full GSO burst. Keep capacity and real elapsed-time refill
+            // unchanged; even this target may exceed one MTU during assembly.
+            let target = if next_packet {
+                bytes_to_send
+            } else {
+                self.capacity
+                    .saturating_sub(lead_bytes)
+                    .max(self.capacity / 2)
+                    .max(bytes_to_send)
+            };
             let missing = target - self.tokens;
             let nanos = (missing as u128 * 1_000_000_000).div_ceil(rate as u128);
             let until = now + Duration::from_nanos(nanos.min(u64::MAX as u128) as u64);
@@ -162,8 +169,13 @@ impl Pacer {
             return None;
         }
 
+        let target = if next_packet {
+            bytes_to_send
+        } else {
+            bytes_to_send.max(self.capacity)
+        };
         let unscaled_delay = smoothed_rtt
-            .checked_mul((bytes_to_send.max(self.capacity) - self.tokens) as _)
+            .checked_mul((target - self.tokens) as _)
             .unwrap_or(Duration::MAX)
             / window;
 
@@ -252,6 +264,113 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pending_datagram_waits_for_two_mtu_credit_without_inventing_tokens() {
+        let now = Instant::now();
+        let rtt = Duration::from_millis(100);
+        let window = 1_000_000;
+        let mut pacer = Pacer::new(rtt, window, 1000, now);
+        pacer.set_rate(Some(500_000));
+        for _ in 0..10 {
+            assert_eq!(pacer.delay(false, rtt, 1000, 1000, window, now), None);
+            pacer.on_transmit(1000);
+        }
+        assert_eq!(pacer.capacity, 10_000);
+        assert_eq!(pacer.tokens, 0);
+        assert_eq!(
+            pacer.delay(false, rtt, 2000, 1000, window, now),
+            Some(now + Duration::from_millis(20))
+        );
+        assert_eq!(
+            pacer.delay(true, rtt, 2000, 1000, window, now),
+            Some(now + Duration::from_millis(4))
+        );
+        assert_eq!(pacer.tokens, 0);
+        assert_eq!(
+            pacer.delay(
+                true,
+                rtt,
+                2000,
+                1000,
+                window,
+                now + Duration::from_millis(2)
+            ),
+            Some(now + Duration::from_millis(4))
+        );
+        assert_eq!(
+            pacer.tokens, 1000,
+            "early wake only earns elapsed-time credit"
+        );
+        let sent = now + Duration::from_millis(4);
+        assert_eq!(pacer.delay(true, rtt, 2000, 1000, window, sent), None);
+        assert_eq!(pacer.tokens, 2000);
+        pacer.on_transmit(1000);
+        pacer.on_transmit(1000);
+        // Removing DATAGRAM demand immediately restores the ordinary target.
+        assert_eq!(
+            pacer.delay(false, rtt, 1000, 1000, window, sent),
+            Some(sent + Duration::from_millis(20))
+        );
+        // A lower rate still requires more real time, with no added burst credit.
+        pacer.set_rate(Some(250_000));
+        assert_eq!(
+            pacer.delay(true, rtt, 2000, 1000, window, sent),
+            Some(sent + Duration::from_millis(8))
+        );
+        assert_eq!(pacer.tokens, 0);
+        assert_eq!(
+            pacer.delay(true, rtt, 2000, 1000, window, sent + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(pacer.tokens, 10_000);
+        assert_eq!(pacer.capacity, 10_000);
+    }
+
+    #[test]
+    fn pending_datagram_without_model_rate_still_waits_for_window_credit() {
+        let now = Instant::now();
+        let rtt = Duration::from_millis(100);
+        let window = 10_000;
+        let mut pacer = Pacer::new(rtt, window, 1000, now);
+        for _ in 0..10 {
+            pacer.on_transmit(1000);
+        }
+        assert_eq!(
+            pacer.delay(false, rtt, 2000, 1000, window, now),
+            Some(now + Duration::from_millis(80))
+        );
+        assert_eq!(
+            pacer.delay(true, rtt, 2000, 1000, window, now),
+            Some(now + Duration::from_millis(16))
+        );
+        assert!(
+            pacer
+                .delay(
+                    true,
+                    rtt,
+                    2000,
+                    1000,
+                    window,
+                    now + Duration::from_millis(8)
+                )
+                .is_some()
+        );
+        assert_eq!(pacer.tokens, 1000);
+        assert_eq!(
+            pacer.delay(
+                true,
+                rtt,
+                2000,
+                1000,
+                window,
+                now + Duration::from_millis(16)
+            ),
+            None
+        );
+        assert_eq!(pacer.tokens, 2000);
+        assert_eq!(pacer.capacity, 10_000);
+    }
+
+    #[test]
     fn modeled_rate_does_not_send_an_inflated_window_per_rtt() {
         let now = Instant::now();
         let rtt = Duration::from_millis(100);
@@ -259,24 +378,24 @@ mod tests {
         let mut pacer = Pacer::new(rtt, window, 1000, now);
         pacer.set_rate(Some(10_000_000));
         for _ in 0..20 {
-            assert_eq!(pacer.delay(rtt, 1000, 1000, window, now), None);
+            assert_eq!(pacer.delay(false, rtt, 1000, 1000, window, now), None);
             pacer.on_transmit(1000);
         }
         assert_eq!(pacer.capacity, 20_000);
         assert_eq!(
-            pacer.delay(rtt, 1000, 1000, window, now),
+            pacer.delay(false, rtt, 1000, 1000, window, now),
             Some(now + Duration::from_millis(2))
         );
         let next = now + Duration::from_millis(1);
-        assert_eq!(pacer.delay(rtt, 1000, 1000, window, next), None);
+        assert_eq!(pacer.delay(false, rtt, 1000, 1000, window, next), None);
         assert_eq!(pacer.tokens, 10_000);
         // A lower model rate immediately clamps saved tokens and burst credit.
         pacer.set_rate(Some(1_000_000));
-        assert_eq!(pacer.delay(rtt, 1000, 1000, window, next), None);
+        assert_eq!(pacer.delay(false, rtt, 1000, 1000, window, next), None);
         assert_eq!(pacer.capacity, 10_000);
         assert_eq!(pacer.tokens, 10_000);
         pacer.set_rate(None);
-        pacer.delay(rtt, 1000, 1000, window, next);
+        pacer.delay(false, rtt, 1000, 1000, window, next);
         assert_eq!(pacer.capacity, optimal_capacity(rtt, window, 1000));
     }
 
@@ -292,10 +411,10 @@ mod tests {
 
         for lap in 0..16 {
             for _ in 0..20 {
-                assert_eq!(pacer.delay(rtt, 1_000, mtu, window, now), None);
+                assert_eq!(pacer.delay(false, rtt, 1_000, mtu, window, now), None);
                 pacer.on_transmit(mtu);
             }
-            let due = pacer.delay(rtt, 1_000, mtu, window, now).unwrap();
+            let due = pacer.delay(false, rtt, 1_000, mtu, window, now).unwrap();
             assert!(due >= now + Duration::from_millis(1));
             if lap == 0 {
                 assert_eq!(due, now + Duration::from_millis(2));
@@ -306,7 +425,7 @@ mod tests {
         }
         assert!(now - start < Duration::from_millis(47));
         assert_eq!(pacer.capacity, 20_000);
-        assert_eq!(pacer.delay(rtt, 1_000, mtu, window, now), None);
+        assert_eq!(pacer.delay(false, rtt, 1_000, mtu, window, now), None);
         assert_eq!(pacer.tokens, 20_000);
     }
 
@@ -332,15 +451,28 @@ mod tests {
         let new_instant = old_instant + Duration::from_micros(15);
         let rtt = Duration::from_micros(400);
 
-        assert!(Pacer::new(rtt, 30000, 1500, new_instant)
-            .delay(Duration::from_micros(0), 0, 1500, 1, old_instant)
-            .is_none());
-        assert!(Pacer::new(rtt, 30000, 1500, new_instant)
-            .delay(Duration::from_micros(0), 1600, 1500, 1, old_instant)
-            .is_none());
-        assert!(Pacer::new(rtt, 30000, 1500, new_instant)
-            .delay(Duration::from_micros(0), 1500, 1500, 3000, old_instant)
-            .is_none());
+        assert!(
+            Pacer::new(rtt, 30000, 1500, new_instant)
+                .delay(false, Duration::from_micros(0), 0, 1500, 1, old_instant)
+                .is_none()
+        );
+        assert!(
+            Pacer::new(rtt, 30000, 1500, new_instant)
+                .delay(false, Duration::from_micros(0), 1600, 1500, 1, old_instant)
+                .is_none()
+        );
+        assert!(
+            Pacer::new(rtt, 30000, 1500, new_instant)
+                .delay(
+                    false,
+                    Duration::from_micros(0),
+                    1500,
+                    1500,
+                    3000,
+                    old_instant
+                )
+                .is_none()
+        );
     }
 
     #[test]
@@ -381,27 +513,27 @@ mod tests {
         assert_eq!(pacer.tokens, pacer.capacity);
         let initial_tokens = pacer.tokens;
 
-        pacer.delay(rtt, mtu as u64, mtu, window * 2, now);
+        pacer.delay(false, rtt, mtu as u64, mtu, window * 2, now);
         assert_eq!(
             pacer.capacity,
             (2 * window as u128 * BURST_INTERVAL_NANOS / rtt.as_nanos()) as u64
         );
         assert_eq!(pacer.tokens, initial_tokens);
 
-        pacer.delay(rtt, mtu as u64, mtu, window / 2, now);
+        pacer.delay(false, rtt, mtu as u64, mtu, window / 2, now);
         assert_eq!(
             pacer.capacity,
             (window as u128 / 2 * BURST_INTERVAL_NANOS / rtt.as_nanos()) as u64
         );
         assert_eq!(pacer.tokens, initial_tokens / 2);
 
-        pacer.delay(rtt, mtu as u64, mtu * 2, window, now);
+        pacer.delay(false, rtt, mtu as u64, mtu * 2, window, now);
         assert_eq!(
             pacer.capacity,
             (window as u128 * BURST_INTERVAL_NANOS / rtt.as_nanos()) as u64
         );
 
-        pacer.delay(rtt, mtu as u64, 20_000, window, now);
+        pacer.delay(false, rtt, mtu as u64, 20_000, window, now);
         assert_eq!(pacer.capacity, 20_000_u64 * MIN_BURST_SIZE);
     }
 
@@ -417,7 +549,7 @@ mod tests {
 
         for _ in 0..packet_capacity {
             assert_eq!(
-                pacer.delay(rtt, mtu as u64, mtu, window, old_instant),
+                pacer.delay(false, rtt, mtu as u64, mtu, window, old_instant),
                 None,
                 "When capacity is available packets should be sent immediately"
             );
@@ -429,7 +561,7 @@ mod tests {
 
         assert_eq!(
             pacer
-                .delay(rtt, mtu as u64, mtu, window, old_instant)
+                .delay(false, rtt, mtu as u64, mtu, window, old_instant)
                 .expect("Send must be delayed")
                 .duration_since(old_instant),
             pace_duration
@@ -438,6 +570,7 @@ mod tests {
         // Refill half of the tokens
         assert_eq!(
             pacer.delay(
+                false,
                 rtt,
                 mtu as u64,
                 mtu,
@@ -450,7 +583,7 @@ mod tests {
 
         for _ in 0..packet_capacity / 2 {
             assert_eq!(
-                pacer.delay(rtt, mtu as u64, mtu, window, old_instant),
+                pacer.delay(false, rtt, mtu as u64, mtu, window, old_instant),
                 None,
                 "When capacity is available packets should be sent immediately"
             );
@@ -461,6 +594,7 @@ mod tests {
         // Refill all capacity by waiting more than the expected duration
         assert_eq!(
             pacer.delay(
+                false,
                 rtt,
                 mtu as u64,
                 mtu,

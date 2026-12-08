@@ -241,6 +241,8 @@ pub struct Connection {
     local_cid_state: CidState,
     /// State of the unreliable datagram extension
     datagrams: DatagramState,
+    /// Pending DATAGRAMs wait only for the next packet's pacing credit.
+    low_latency_datagram_pacing: bool,
     /// Connection level statistics
     stats: ConnectionStats,
     /// QUIC version used for the connection.
@@ -358,6 +360,7 @@ impl Connection {
                 config.stream_receive_window,
             ),
             datagrams: DatagramState::default(),
+            low_latency_datagram_pacing: false,
             config,
             rem_cids: CidQueue::new(rem_cid),
             rng,
@@ -631,6 +634,7 @@ impl Connection {
                         None => rate,
                     });
                     if let Some(delay) = self.path.pacing.delay(
+                        self.low_latency_datagram_pacing && !self.datagrams.outgoing.is_empty(),
                         smoothed_rtt,
                         bytes_to_send,
                         self.path.current_mtu(),
@@ -1519,6 +1523,12 @@ impl Connection {
         if path_epoch == self.stats.path.pacing_epoch {
             self.stats.path.max_pacing_rate = bytes_per_second.filter(|&rate| rate != 0);
         }
+    }
+
+    /// Let pending DATAGRAMs wait for one packet's pacing credit rather than a burst.
+    /// Rate, burst capacity and congestion control remain unchanged. Disabled by default.
+    pub fn set_low_latency_datagram_pacing(&mut self, enabled: bool) {
+        self.low_latency_datagram_pacing = enabled;
     }
 
     /// External pacing limit on the current path, in bytes per second.

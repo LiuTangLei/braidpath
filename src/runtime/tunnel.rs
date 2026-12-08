@@ -5230,6 +5230,7 @@ async fn server_connection(
                                             let mut generations=session.generations.lock().expect("generation lock");
                                             scheduler::admit_generation(&mut generations[usize::from(pid)],generation)?;
                                             if let Some(i)=existing {paths.remove(i).conn.close(0u32.into(),b"path rejoined");}
+                                            conn.set_low_latency_datagram_pacing(game_mode);
                                             let quality = Arc::new(Mutex::new(quality::State::new(generation)));
                                             paths.push(OutPath{id:pid,group,conn:conn.clone(),writer:writer::Writer::spawn(&conn, Some(writer::Observations {
                                                 scope: session.returning.clone(),
@@ -6325,6 +6326,7 @@ async fn client_session(
                             p.reconnect_successes+=1;
                             if elective_inflight[id] {p.rotation_successes+=1;}
                         });
+                        value.conn.set_low_latency_datagram_pacing(options.policy.game_mode);
                         let (upload_writer, upload_reader) = if options.policy.native_return {
                             let (tx, rx) = if options.policy.game_mode {
                                 native_return::mixed_channel()

@@ -838,6 +838,14 @@ impl Connection {
         conn.wake();
     }
 
+    /// Let pending DATAGRAMs wait for one packet's pacing credit rather than a burst.
+    /// Rate, burst capacity and congestion control remain unchanged. Disabled by default.
+    pub fn set_low_latency_datagram_pacing(&self, enabled: bool) {
+        let mut conn = self.0.state.lock("set_low_latency_datagram_pacing");
+        conn.inner.set_low_latency_datagram_pacing(enabled);
+        conn.wake();
+    }
+
     /// See [`proto::TransportConfig::receive_window()`]
     pub fn set_receive_window(&self, receive_window: VarInt) {
         let mut conn = self.0.state.lock("set_receive_window");
