@@ -233,25 +233,48 @@ async fn ten_gigabit_budget_retains_credit_between_millisecond_timer_ticks() {
         assert!(rate.delay(1).is_some());
     }
 }
-async fn empty(identity: &mesh::ClientIdentity, at: SocketAddr) {
-    timeout(Duration::from_secs(4), async {
-        loop {
-            let s = identity.status(at).await.unwrap().proxy.unwrap();
-            if s.streams == 0
-                && s.tcp_flows == 0
-                && s.udp_flows == 0
-                && s.buffered_bytes == 0
-                && s.control_streams == 0
-                && s.udp_associations == 0
-                && s.udp_destinations == 0
-            {
-                break;
+#[track_caller]
+fn empty(
+    identity: &mesh::ClientIdentity,
+    at: SocketAddr,
+) -> impl std::future::Future<Output = ()> + '_ {
+    let caller = std::panic::Location::caller();
+    async move {
+        let mut completed_status_polls = 0usize;
+        let mut last_counters = None;
+        timeout(Duration::from_secs(4), async {
+            loop {
+                let s = identity.status(at).await.unwrap().proxy.unwrap();
+                completed_status_polls += 1;
+                last_counters = Some([
+                    s.streams,
+                    s.tcp_flows,
+                    s.udp_flows,
+                    s.buffered_bytes,
+                    s.control_streams,
+                    s.udp_associations,
+                    s.udp_destinations,
+                ]);
+                if s.streams == 0
+                    && s.tcp_flows == 0
+                    && s.udp_flows == 0
+                    && s.buffered_bytes == 0
+                    && s.control_streams == 0
+                    && s.udp_associations == 0
+                    && s.udp_destinations == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "proxy resources did not empty; caller={caller}; completed_status_polls={completed_status_polls}; last_counters(streams,tcp_flows,udp_flows,buffered_bytes,control_streams,udp_associations,udp_destinations)={last_counters:?}"
+            );
+        });
+    }
 }
 
 #[test]
