@@ -1076,13 +1076,31 @@ impl Metrics {
         outcome: &str,
         error: Option<&str>,
     ) -> Result<serde_json::Value> {
+        self.snapshot_with_connection_sample(final_snapshot, outcome, error, |conn| {
+            (conn.remote_address().to_string(), Quinn::sample(conn))
+        })
+    }
+    fn snapshot_with_connection_sample(
+        &self,
+        final_snapshot: bool,
+        outcome: &str,
+        error: Option<&str>,
+        mut sample: impl FnMut(&quinn::Connection) -> (String, Quinn),
+    ) -> Result<serde_json::Value> {
         let (state, elapsed_ms, sample_unix_ms) = {
             let connections = self.0.connections.lock().expect("stats connections lock");
+            // Quinn sampling can wait for a transport lock. Keep packet-path
+            // statistics writable while retaining the connection map guard:
+            // replacement, retirement and other snapshots stay serialized.
+            let samples: Vec<_> = connections
+                .iter()
+                .map(|(key, conn)| (key, sample(conn)))
+                .collect();
             let mut state = self.0.state.lock().expect("stats lock");
-            for (key, conn) in connections.iter() {
+            for (key, (peer_socket, quinn)) in samples {
                 if let Some(path) = state.paths.get_mut(key) {
-                    path.peer_socket = conn.remote_address().to_string();
-                    path.quinn = Quinn::sample(conn);
+                    path.peer_socket = peer_socket;
+                    path.quinn = quinn;
                 }
             }
             let elapsed_ms = self.0.started.elapsed().as_secs_f64() * 1000.;
@@ -1942,6 +1960,39 @@ mod tests {
                 conn.datagram_send_buffer_space() as u64
             );
         }
+        let metrics = Metrics::new("test");
+        let scope = metrics.scope("sampling-progress", FORWARD);
+        metrics.register("sampling-progress", 0, 0, FORWARD, &outgoing);
+        let mut samples = 0;
+        let mut state_available = false;
+        let mut identity_guarded = true;
+        let snapshot = metrics
+            .snapshot_with_connection_sample(false, "sample", None, |conn| {
+                samples += 1;
+                identity_guarded &= metrics.0.connections.try_lock().is_err();
+                state_available = metrics.0.state.try_lock().is_ok();
+                if state_available {
+                    scope.update(|direction| direction.records.application_received += 1);
+                }
+                (conn.remote_address().to_string(), Quinn::sample(conn))
+            })
+            .unwrap();
+        // Check outside the callback so a failing lock-order regression cannot
+        // poison the statistics or connection map mutexes.
+        assert_eq!(samples, 1);
+        assert!(identity_guarded, "sampling must retain connection identity");
+        assert!(
+            state_available,
+            "connection sampling must allow hot Scope::update progress"
+        );
+        assert_eq!(
+            snapshot["stats"]["sessions"]["sampling-progress"][FORWARD]["records"]["application_received"],
+            1
+        );
+        assert_eq!(
+            snapshot["stats"]["directions"][FORWARD]["records"]["application_received"],
+            1
+        );
         client.close(0u32.into(), b"test complete");
         server.close(0u32.into(), b"test complete");
         timeout(Duration::from_secs(3), async {

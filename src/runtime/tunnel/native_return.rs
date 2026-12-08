@@ -1980,6 +1980,74 @@ fn mixed_part_bytes(
     }
 }
 
+#[derive(Clone, Copy)]
+struct PathPaceSample {
+    elapsed_us: u64,
+    packets: u64,
+    lost: u64,
+    tx_bytes: u64,
+    rtt_excess: std::time::Duration,
+}
+
+const PACE_RECOVERY_MAX_US: u64 = 500_000;
+
+#[derive(Default)]
+struct PaceRecovery {
+    after_us: u64,
+    elapsed_us: u64,
+    packets: u64,
+    tx_bytes: u64,
+}
+
+impl PaceRecovery {
+    fn reset(&mut self, now_us: u64) {
+        *self = Self {
+            after_us: now_us,
+            ..Self::default()
+        };
+    }
+
+    fn observe(
+        &mut self,
+        now_us: u64,
+        sample: PathPaceSample,
+        probing_rtt: impl Fn() -> bool,
+    ) -> Option<u64> {
+        if sample.packets == 0
+            || sample.packets >= 48
+            || sample.lost != 0
+            || sample.tx_bytes == 0
+            || sample.elapsed_us == 0
+            || sample.elapsed_us > PACE_RECOVERY_MAX_US
+            || sample.rtt_excess > std::time::Duration::from_millis(10)
+            || probing_rtt()
+        {
+            self.reset(now_us);
+            return None;
+        }
+        let sample_start = now_us.saturating_sub(sample.elapsed_us);
+        if sample_start < self.after_us {
+            // A window spanning idle or ProbeRTT must not reintroduce evidence
+            // collected before that interruption.
+            self.reset(now_us);
+            return None;
+        }
+        if self.elapsed_us.saturating_add(sample.elapsed_us) > PACE_RECOVERY_MAX_US {
+            self.reset(sample_start);
+        }
+        self.elapsed_us += sample.elapsed_us;
+        self.packets = self.packets.saturating_add(sample.packets);
+        self.tx_bytes = self.tx_bytes.saturating_add(sample.tx_bytes);
+        if self.packets < 48 {
+            return None;
+        }
+        let rate = (u128::from(self.tx_bytes) * 8_000_000 / u128::from(self.elapsed_us))
+            .min(u128::from(u64::MAX)) as u64;
+        self.reset(now_us);
+        Some(rate)
+    }
+}
+
 struct PathPace {
     connection: usize,
     queued: Arc<AtomicUsize>,
@@ -1992,6 +2060,7 @@ struct PathPace {
     loss_permille: u64,
     queue_braked: bool,
     last_pressure_us: Option<u64>,
+    recovery: PaceRecovery,
 }
 impl PathPace {
     #[cfg(test)]
@@ -2010,6 +2079,10 @@ impl PathPace {
             loss_permille: 0,
             queue_braked: false,
             last_pressure_us: None,
+            recovery: PaceRecovery {
+                after_us: now_us,
+                ..PaceRecovery::default()
+            },
         }
     }
 
@@ -2059,6 +2132,16 @@ impl PathPace {
             loss_permille,
             queue_braked: false,
             last_pressure_us: None,
+            recovery: PaceRecovery {
+                after_us: now_us,
+                ..PaceRecovery::default()
+            },
+        }
+    }
+
+    fn observe_work(&mut self, now_us: u64, active: bool, probing_rtt: bool) {
+        if !active || probing_rtt {
+            self.recovery.reset(now_us);
         }
     }
 
@@ -2078,6 +2161,47 @@ impl PathPace {
         self.tx_bytes = stats.udp_tx.bytes;
         self.sampled_us = now_us;
 
+        let applied = self.observe_rate(
+            now_us,
+            ceiling,
+            PathPaceSample {
+                elapsed_us,
+                packets,
+                lost,
+                tx_bytes,
+                rtt_excess: path.rtt.saturating_sub(path.min_rtt),
+            },
+            || conn.probing_rtt_hint(),
+        );
+        let queued = self.queue_braked;
+        let rtt_us = path.rtt.as_micros().min(u128::from(u64::MAX)) as u64;
+        if rtt_us > 0 && (self.loss_permille >= 10 || self.last_pressure_us.is_some()) {
+            let (retained, _) = conn.stream_send_buffer_bytes();
+            let bdp = (u128::from(applied) * u128::from(rtt_us) / 8_000_000) as u64;
+            let target_win = (bdp.saturating_mul(2) + 128 * 1024)
+                .max(retained.saturating_add(2 * PART_BYTES as u64))
+                .clamp(256 * 1024, MIXED_SEND_WINDOW);
+            self.set_window(conn, target_win);
+        } else if self.send_window < MIXED_SEND_WINDOW && !queued && lost == 0 && packets >= 48 {
+            // Clean traffic can outgrow the reduced window selected from handshake loss.
+            self.set_window(conn, (self.send_window + 128 * 1024).min(MIXED_SEND_WINDOW));
+        }
+    }
+
+    fn observe_rate(
+        &mut self,
+        now_us: u64,
+        ceiling: u64,
+        sample: PathPaceSample,
+        probing_rtt: impl Fn() -> bool,
+    ) -> u64 {
+        let PathPaceSample {
+            elapsed_us,
+            packets,
+            lost,
+            tx_bytes,
+            rtt_excess,
+        } = sample;
         if packets >= 16 {
             let sample_permille = (lost.saturating_mul(1_000) / packets).min(1_000);
             self.loss_permille = if sample_permille < 10 {
@@ -2095,11 +2219,17 @@ impl PathPace {
         } else {
             rate
         };
-        let rtt_excess = path.rtt.saturating_sub(path.min_rtt);
         let queued = rtt_excess > std::time::Duration::from_millis(10);
         let deeply_queued = packets >= 64 && rtt_excess > std::time::Duration::from_millis(15);
         let heavy_loss = packets >= 32 && lost.saturating_mul(20) >= packets;
         let lossy = packets >= 48 && lost.saturating_mul(200) > packets;
+        // Keep the original single-window confidence and loss decisions.
+        // Only sparse, continuously clean progress can borrow confidence from
+        // adjacent windows, with the same measured-rate growth envelope.
+        let recovery_bps = self
+            .recovery
+            .observe(now_us, sample, &probing_rtt)
+            .map(|rate| rate.min(ceiling));
         // RTT includes both directions. Apply one gentle delay brake per
         // moderate episode without exiting initial ramp on a single upload RTT
         // bump; deep queueing or local loss records real bottleneck pressure so
@@ -2116,15 +2246,15 @@ impl PathPace {
         } else if lossy {
             self.last_pressure_us = Some(now_us);
             (loss_base * 9 / 10).max(4_000_000)
-        } else if deeply_queued && !conn.probing_rtt_hint() {
+        } else if deeply_queued && !probing_rtt() {
             self.last_pressure_us = Some(now_us);
             (rate * 19 / 20).max(4_000_000)
-        } else if queued && !self.queue_braked && !conn.probing_rtt_hint() {
+        } else if queued && !self.queue_braked && !probing_rtt() {
             if self.last_pressure_us.is_some() {
                 self.last_pressure_us = Some(now_us);
             }
             (rate * 19 / 20).max(4_000_000)
-        } else if !queued && packets >= 48 && !conn.probing_rtt_hint() {
+        } else if !queued && (packets >= 48 || recovery_bps.is_some()) && !probing_rtt() {
             let (grown, headroom) = match self.last_pressure_us {
                 None => (rate + rate / 10, 115),
                 Some(at) if now_us.saturating_sub(at) >= 500_000 && self.loss_permille < 10 => {
@@ -2140,7 +2270,8 @@ impl PathPace {
             } else {
                 4_000_000
             };
-            let envelope = (actual_bps.saturating_mul(headroom) / 100).max(min_envelope);
+            let growth_bps = recovery_bps.unwrap_or(actual_bps);
+            let envelope = (growth_bps.saturating_mul(headroom) / 100).max(min_envelope);
             grown.min(envelope.max(rate))
         } else {
             rate
@@ -2148,18 +2279,7 @@ impl PathPace {
         self.queue_braked = queued;
         let applied = next.min(ceiling);
         self.credit.set_rate(now_us, applied);
-        let rtt_us = path.rtt.as_micros().min(u128::from(u64::MAX)) as u64;
-        if rtt_us > 0 && (self.loss_permille >= 10 || self.last_pressure_us.is_some()) {
-            let (retained, _) = conn.stream_send_buffer_bytes();
-            let bdp = (u128::from(applied) * u128::from(rtt_us) / 8_000_000) as u64;
-            let target_win = (bdp.saturating_mul(2) + 128 * 1024)
-                .max(retained.saturating_add(2 * PART_BYTES as u64))
-                .clamp(256 * 1024, MIXED_SEND_WINDOW);
-            self.set_window(conn, target_win);
-        } else if self.send_window < MIXED_SEND_WINDOW && !queued && lost == 0 && packets >= 48 {
-            // Clean traffic can outgrow the reduced window selected from handshake loss.
-            self.set_window(conn, (self.send_window + 128 * 1024).min(MIXED_SEND_WINDOW));
-        }
+        applied
     }
 
     fn set_window(&mut self, conn: &quinn::Connection, target: u64) {
@@ -2251,6 +2371,7 @@ impl MixedWrites {
             })
             .count();
         let mut path_ranks: [(bool, u64); super::MAX_PATHS] = [(true, u64::MAX); super::MAX_PATHS];
+        let mut path_pending = [None; super::MAX_PATHS];
         let mut straggler_limit_us = u64::MAX;
         if active_native >= 2 {
             let best_service = paths
@@ -2282,6 +2403,7 @@ impl MixedWrites {
                 let staged = self.queued_bytes(path);
                 let (retained, unsent) = path.conn.stream_send_buffer_bytes();
                 let queued = retained.saturating_add(staged);
+                path_pending[id] = Some(queued != 0);
                 let cold = writer.written_bytes() < COLD_BULK_MIN_BYTES
                     && unsent <= SLOW_PATH_BACKLOG_THRESHOLD;
                 let rank = path_completion_rank(
@@ -2328,6 +2450,27 @@ impl MixedWrites {
                 .is_some_and(|(owner, _)| *owner != connection || !path.open())
             {
                 self.partial[id] = None;
+            }
+            let active = self.path_pace[id].as_ref().is_some_and(|pace| {
+                pace.connection == connection
+                    && path.open()
+                    && silent & (1 << id) == 0
+                    && path
+                        .native_return
+                        .as_ref()
+                        .is_some_and(|writer| writer.reachable.load(Ordering::Acquire))
+                    && (self.partial[id].is_some()
+                        || queue.front(false).is_some()
+                        || path_pending[id].unwrap_or_else(|| {
+                            // With one path there was no ranking snapshot.
+                            // Read held bytes first so a concurrent writer
+                            // handoff cannot disappear from both observations.
+                            pace.queued.load(Ordering::Acquire) != 0
+                                || path.conn.stream_send_buffer_bytes().0 != 0
+                        }))
+            });
+            if let Some(pace) = self.path_pace[id].as_mut() {
+                pace.observe_work(now_us, active, path.conn.probing_rtt_hint());
             }
             if !path.open() || silent & (1 << id) != 0 {
                 continue;
@@ -4131,6 +4274,135 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn mixed_path_pace_keeps_evidence_until_native_transport_drains() {
+        use std::time::Duration;
+
+        for with_sibling in [false, true] {
+            let pair = super::super::sender_ready_tests::Pair::connect().await;
+            let sibling = if with_sibling {
+                Some(super::super::sender_ready_tests::Pair::connect().await)
+            } else {
+                None
+            };
+            let mut paths = vec![pair.path()];
+            if let Some(sibling) = &sibling {
+                let mut path = sibling.path();
+                path.id = 1;
+                paths.push(path);
+            }
+            let mut readers = Vec::new();
+            for path in &mut paths {
+                let (writer, reader) = mixed_channel();
+                path.native_return = Some(writer);
+                readers.push(reader);
+            }
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let mut tick = tokio::time::interval(Duration::from_millis(1));
+                while paths[0].conn.stream_send_buffer_bytes().0 != 0
+                    || paths[0].conn.probing_rtt_hint()
+                {
+                    tick.tick().await;
+                }
+            })
+            .await
+            .expect("fixture begins with an idle non-probing transport");
+            let mut queue = outbound::Queue::default();
+            queue
+                .push(outbound::Pending {
+                    game_datagram: false,
+                    data: Bytes::from(vec![7; MIN_PART_BYTES]),
+                    created: Instant::now(),
+                    flow: Some(stream::data_flow(17)),
+                    record_id: Some(42),
+                    block: None,
+                    small: false,
+                    hold: None,
+                })
+                .ok()
+                .unwrap();
+            let mut writes = MixedWrites::default();
+            let mut cursor = 0;
+            let mut pacer = outbound::Pacer::new(100_000_000, 64 * 1024);
+            let mut groups = std::array::from_fn(|_| outbound::Pacer::new(100_000_000, 64 * 1024));
+            pacer.refill(1_000_000);
+            for group in &mut groups {
+                group.refill(1_000_000);
+            }
+            writes.drain(
+                &mut queue,
+                &paths[..1],
+                0,
+                &mut cursor,
+                &mut pacer,
+                &mut groups,
+                1_000_000,
+                0,
+                None,
+            );
+            let part = readers[0].rx.try_recv().expect("real mixed writer part");
+            assert!(part.last && queue.is_empty() && writes.partial[0].is_none());
+            assert_eq!(writes.queued_bytes(&paths[0]), 80);
+            let pace = writes.path_pace[0].as_mut().unwrap();
+            assert_eq!(
+                pace.recovery.observe(
+                    1_100_000,
+                    PathPaceSample {
+                        elapsed_us: 100_000,
+                        packets: 40,
+                        lost: 0,
+                        tx_bytes: 48_000,
+                        rtt_excess: Duration::ZERO,
+                    },
+                    || false,
+                ),
+                None
+            );
+            let mut drain_empty = |writes: &mut MixedWrites, now_us| {
+                writes.drain(
+                    &mut queue,
+                    &paths,
+                    0,
+                    &mut cursor,
+                    &mut pacer,
+                    &mut groups,
+                    now_us,
+                    0,
+                    None,
+                );
+            };
+            drain_empty(&mut writes, 1_101_000);
+            assert_eq!(
+                writes.path_pace[0].as_ref().unwrap().recovery.packets,
+                40,
+                "an empty application queue is not idle while its writer holds a part"
+            );
+
+            let _streams = fill_real_stream_unsent(&paths[0].conn).await;
+            drop(part);
+            assert_eq!(writes.queued_bytes(&paths[0]), 0);
+            assert!(paths[0].conn.stream_send_buffer_bytes().0 > 0);
+            drain_empty(&mut writes, 1_102_000);
+            assert_eq!(
+                writes.path_pace[0].as_ref().unwrap().recovery.packets,
+                40,
+                "real retained STREAM bytes keep native work active"
+            );
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let mut tick = tokio::time::interval(Duration::from_millis(1));
+                while paths[0].conn.stream_send_buffer_bytes().0 != 0 {
+                    tick.tick().await;
+                }
+            })
+            .await
+            .expect("real STREAM acknowledgement drains retained bytes");
+            drain_empty(&mut writes, 1_103_000);
+            let recovery = &writes.path_pace[0].as_ref().unwrap().recovery;
+            assert_eq!(recovery.packets, 0);
+            assert_eq!(recovery.after_us, 1_103_000);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn mixed_unsent_runway_preserves_partial_credit_and_resumes_on_transport_progress() {
         use std::{
             future::Future,
@@ -4540,6 +4812,233 @@ mod tests {
         assert!(cold_idle < primary_queued);
         // Once the cold path already holds a queued record, real measured service governs.
         assert!(primary_queued < cold_already_queued);
+    }
+
+    #[test]
+    fn mixed_path_pace_recovers_from_loss_below_single_sample_packet_threshold() {
+        const CEILING: u64 = 20_000_000;
+        let mut pace = PathPace::new(77, 0, CEILING);
+        let initial_rate = pace.observe_rate(
+            100_000,
+            CEILING,
+            PathPaceSample {
+                elapsed_us: 100_000,
+                packets: 64,
+                lost: 4,
+                tx_bytes: 62_500,
+                rtt_excess: std::time::Duration::ZERO,
+            },
+            || false,
+        );
+        assert_eq!(initial_rate, 4_000_000);
+
+        // Continuous clean progress can fill the reduced rate while each
+        // 100 ms observation stays below the old 48-packet growth threshold.
+        let clean = PathPaceSample {
+            elapsed_us: 100_000,
+            packets: 40,
+            lost: 0,
+            tx_bytes: 48_000,
+            rtt_excess: std::time::Duration::ZERO,
+        };
+        let rates: Vec<_> = (1..=6)
+            .map(|sample| pace.observe_rate((sample + 1) * 100_000, CEILING, clean, || false))
+            .collect();
+        let recovered = pace.credit.rate();
+        eprintln!("initial_rate_bps={initial_rate} recovery_rate_bps={rates:?}");
+        assert!(
+            recovered > initial_rate,
+            "clean progress after the existing pressure cooldown must recover below 48 packets per sample"
+        );
+        assert!(
+            recovered <= 4_224_000,
+            "recovery must remain within the measured 3.84 Mbps plus original 10% headroom"
+        );
+    }
+
+    #[test]
+    fn mixed_path_pace_low_sample_recovery_discards_interrupted_evidence() {
+        const CEILING: u64 = 20_000_000;
+        let clean = PathPaceSample {
+            elapsed_us: 100_000,
+            packets: 40,
+            lost: 0,
+            tx_bytes: 48_000,
+            rtt_excess: std::time::Duration::ZERO,
+        };
+        for interruption in [
+            "idle",
+            "probe_between_samples",
+            "probe_at_sample",
+            "loss",
+            "pressure",
+            "no_progress",
+            "long_gap",
+            "generation",
+        ] {
+            let mut pace = PathPace::new(77, 0, CEILING);
+            pace.observe_rate(
+                100_000,
+                CEILING,
+                PathPaceSample {
+                    packets: 64,
+                    lost: 4,
+                    tx_bytes: 62_500,
+                    ..clean
+                },
+                || false,
+            );
+            pace.observe_rate(200_000, CEILING, clean, || false);
+            assert_eq!(pace.recovery.packets, 40, "{interruption}");
+            let mut now_us = 300_000;
+            match interruption {
+                "idle" | "probe_between_samples" => {
+                    pace.observe_work(
+                        250_000,
+                        interruption != "idle",
+                        interruption == "probe_between_samples",
+                    );
+                    // This window crosses the interruption. Its earlier
+                    // packets must not be reintroduced after clearing evidence.
+                    pace.observe_rate(now_us, CEILING, clean, || false);
+                }
+                "probe_at_sample" => {
+                    pace.observe_rate(now_us, CEILING, clean, || true);
+                }
+                "loss" => {
+                    pace.observe_rate(now_us, CEILING, PathPaceSample { lost: 1, ..clean }, || {
+                        false
+                    });
+                }
+                "pressure" => {
+                    pace.observe_rate(
+                        now_us,
+                        CEILING,
+                        PathPaceSample {
+                            rtt_excess: std::time::Duration::from_millis(11),
+                            ..clean
+                        },
+                        || false,
+                    );
+                }
+                "no_progress" => {
+                    pace.observe_rate(
+                        now_us,
+                        CEILING,
+                        PathPaceSample {
+                            packets: 0,
+                            tx_bytes: 0,
+                            ..clean
+                        },
+                        || false,
+                    );
+                }
+                "long_gap" => {
+                    now_us = 800_001;
+                    pace.observe_rate(
+                        now_us,
+                        CEILING,
+                        PathPaceSample {
+                            elapsed_us: 600_001,
+                            ..clean
+                        },
+                        || false,
+                    );
+                }
+                "generation" => pace = PathPace::new(88, now_us, CEILING),
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                (
+                    pace.recovery.packets,
+                    pace.recovery.tx_bytes,
+                    pace.recovery.elapsed_us
+                ),
+                (0, 0, 0),
+                "{interruption}"
+            );
+            let previous_rate = pace.credit.rate();
+            pace.observe_rate(now_us + 100_000, CEILING, clean, || false);
+            assert_eq!(pace.credit.rate(), previous_rate, "{interruption}");
+            assert_eq!(pace.recovery.packets, 40, "{interruption}");
+        }
+    }
+
+    #[test]
+    fn mixed_path_pace_recovery_uses_real_elapsed_and_bounded_clean_population() {
+        let sample = |elapsed_us, packets, tx_bytes| PathPaceSample {
+            elapsed_us,
+            packets,
+            lost: 0,
+            tx_bytes,
+            rtt_excess: std::time::Duration::ZERO,
+        };
+        let mut recovery = PaceRecovery::default();
+        assert_eq!(
+            recovery.observe(100_000, sample(100_000, 24, 12_000), || false),
+            None
+        );
+        assert_eq!(
+            recovery.observe(300_000, sample(200_000, 24, 36_000), || false),
+            Some(1_280_000),
+            "48,000 bytes over the actual 300 ms"
+        );
+        assert_eq!(
+            recovery.observe(400_000, sample(100_000, 24, 12_000), || false),
+            None,
+            "consumed evidence must not authorize a second recovery"
+        );
+
+        let mut recovery = PaceRecovery::default();
+        for window in 1..=5 {
+            assert_eq!(
+                recovery.observe(window * 100_000, sample(100_000, 9, 10_800), || false),
+                None
+            );
+        }
+        assert_eq!(
+            recovery.observe(600_000, sample(100_000, 3, 3_600), || false),
+            None,
+            "48 packets spanning 600 ms exceed the evidence bound"
+        );
+        assert_eq!(recovery.packets, 3);
+        assert_eq!(
+            recovery.observe(1_000_000, sample(400_000, 45, 54_000), || false),
+            Some(921_600),
+            "the new 48-packet population spans exactly 500 ms"
+        );
+        assert_eq!(
+            recovery.observe(1_500_001, sample(500_001, 24, 28_800), || false),
+            None,
+            "a single observation beyond the time bound is not recovery evidence"
+        );
+    }
+
+    #[test]
+    fn mixed_path_pace_retains_single_window_growth_with_low_loss() {
+        for (initial_rate, packets, lost, tx_bytes, expected) in [
+            (4_000_000, 48, 0, 60_000, 4_400_000),
+            (20_000_000, 201, 1, 260_000, 22_000_000),
+        ] {
+            let mut pace = PathPace::new(77, 0, initial_rate);
+            assert_eq!(
+                pace.observe_rate(
+                    100_000,
+                    100_000_000,
+                    PathPaceSample {
+                        elapsed_us: 100_000,
+                        packets,
+                        lost,
+                        tx_bytes,
+                        rtt_excess: std::time::Duration::ZERO,
+                    },
+                    || false,
+                ),
+                expected,
+                "the original >=48-packet decision includes loss below its brake threshold"
+            );
+            assert_eq!(pace.recovery.packets, 0);
+        }
     }
 
     #[test]

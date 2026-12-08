@@ -1571,9 +1571,7 @@ impl Connection {
                     // haven't sent. At worst, that will result in us spuriously reducing the
                     // congestion window.
                     space.largest_acked_packet_sent = info.time_sent;
-                    rtt_sample_packet = info
-                        .ack_eliciting
-                        .then_some((info.time_sent, info.path_generation));
+                    rtt_sample_packet = Some((info.time_sent, info.path_generation));
                 }
                 true
             } else {
@@ -1595,6 +1593,7 @@ impl Connection {
         }
 
         let mut ack_eliciting_acked = false;
+        let mut current_path_ack_eliciting_acked = false;
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
                 if let Some(acked) = info.largest_acked {
@@ -1606,6 +1605,8 @@ impl Connection {
                     self.spaces[space].pending_acks.subtract_below(acked);
                 }
                 ack_eliciting_acked |= info.ack_eliciting;
+                current_path_ack_eliciting_acked |=
+                    info.ack_eliciting && info.path_generation == self.path.generation();
 
                 // Notify MTU discovery that a packet was acked, because it might be an MTU probe
                 let mtu_updated = self.path.mtud.on_acked(space, packet, info.size);
@@ -1625,7 +1626,10 @@ impl Connection {
         let rtt_sample = (new_largest && ack_eliciting_acked)
             .then(|| now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent));
         if let (Some(sample), Some((sent, generation))) = (rtt_sample, rtt_sample_packet) {
-            if generation == self.path.generation() && self.path.challenge.is_none() {
+            if generation == self.path.generation()
+                && current_path_ack_eliciting_acked
+                && self.path.challenge.is_none()
+            {
                 self.path.congestion.on_rtt_sample(now, sent, sample);
             }
         }
@@ -4237,7 +4241,7 @@ mod tests {
     #[cfg(feature = "rustls-ring")]
     mod fresh_rtt {
         use super::*;
-        use crate::congestion::Controller;
+        use crate::congestion::{BbrConfig, Controller, ControllerFactory};
         use std::{any::Any, sync::Mutex};
 
         #[derive(Debug, PartialEq)]
@@ -4290,7 +4294,7 @@ mod tests {
             }
         }
 
-        fn connection() -> (Connection, Arc<Mutex<Vec<Event>>>, Instant, u64) {
+        fn untransmitted_connection() -> (Connection, Instant) {
             let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
             let mut roots = rustls::RootCertStore::empty();
             roots.add(cert.cert.der().clone()).unwrap();
@@ -4298,9 +4302,14 @@ mod tests {
             let mut endpoint =
                 crate::Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
             let now = Instant::now();
-            let (_, mut conn) = endpoint
+            let (_, conn) = endpoint
                 .connect(now, config, "127.0.0.1:4433".parse().unwrap(), "localhost")
                 .unwrap();
+            (conn, now)
+        }
+
+        fn connection() -> (Connection, Arc<Mutex<Vec<Event>>>, Instant, u64) {
+            let (mut conn, now) = untransmitted_connection();
             let events = Arc::new(Mutex::new(Vec::new()));
             conn.path.congestion = Box::new(Observer(events.clone()));
             let packet = transmit(&mut conn, now);
@@ -4369,6 +4378,97 @@ mod tests {
             assert_eq!(
                 *events.lock().unwrap(),
                 [Event::Delivery, Event::Ack(now - sent), Event::End]
+            );
+        }
+
+        #[test]
+        fn ack_only_largest_with_current_path_data_supplies_fresh_rtt() {
+            let (mut conn, events, start, first) = connection();
+            let sent = start + Duration::from_millis(1);
+            let acks = &mut conn.spaces[SpaceId::Initial].pending_acks;
+            acks.insert_one(7, sent);
+            acks.set_immediate_ack_required();
+            let second = transmit(&mut conn, sent);
+            let space = &conn.spaces[SpaceId::Initial];
+            assert!(second > first);
+            assert!(space.sent_packets[&first].ack_eliciting);
+            assert!(!space.sent_packets[&second].ack_eliciting);
+            assert!(space.largest_acked_packet.is_none());
+            for packet in [first, second] {
+                assert_eq!(
+                    space.sent_packets[&packet].path_generation,
+                    conn.path.generation()
+                );
+            }
+            assert!(conn.path.challenge.is_none());
+
+            let previous_rtt = conn.path.rtt.get();
+            let now = sent + Duration::from_millis(10);
+            conn.on_ack_received(now, SpaceId::Initial, ack(&[first, second]))
+                .unwrap();
+            // The original estimator already accepts this real same-path sample.
+            assert_eq!(conn.path.rtt.min(), now - sent);
+            assert_eq!(
+                *events.lock().unwrap(),
+                [
+                    Event::Delivery,
+                    Event::Ack(previous_rtt),
+                    Event::Sample(sent, now - sent),
+                    Event::End
+                ]
+            );
+        }
+
+        #[test]
+        fn bbr_ack_only_largest_resumes_without_a_probe_for_two_ack_batches() {
+            let (mut conn, start) = untransmitted_connection();
+            conn.path.congestion = Arc::new(BbrConfig::default()).build(start, conn.current_mtu());
+            let warm = transmit(&mut conn, start);
+            let delivered = start + Duration::from_millis(100);
+            conn.on_ack_received(delivered, SpaceId::Initial, ack(&[warm]))
+                .unwrap();
+            assert_eq!(conn.bytes_in_flight(), 0);
+            assert!(conn.poll_transmit(delivered, 1, &mut Vec::new()).is_none());
+            assert!(conn.app_limited);
+            assert!(!conn.path.congestion.is_probing_rtt());
+
+            let resumed = delivered + Duration::from_secs(11);
+            conn.ping();
+            let data = transmit(&mut conn, resumed);
+            assert!(
+                conn.spaces[SpaceId::Initial].sent_packets[&data]
+                    .congestion_state
+                    .unwrap()
+                    .app_limited
+            );
+            let sent = resumed + Duration::from_millis(1);
+            let acks = &mut conn.spaces[SpaceId::Initial].pending_acks;
+            acks.insert_one(7, sent);
+            acks.set_immediate_ack_required();
+            let ack_only = transmit(&mut conn, sent);
+            assert!(!conn.spaces[SpaceId::Initial].sent_packets[&ack_only].ack_eliciting);
+
+            // Actual work remains beyond the first ACK batch; no controller
+            // clock, app-limited flag, or probe phase is assigned by the test.
+            conn.ping();
+            let later = transmit(&mut conn, sent + Duration::from_millis(1));
+            conn.ping();
+            assert!(!conn.app_limited);
+            let now = sent + Duration::from_millis(100);
+            conn.on_ack_received(now, SpaceId::Initial, ack(&[data, ack_only]))
+                .unwrap();
+            assert!(conn.bytes_in_flight() > 0);
+            let first_probe = conn.path.congestion.is_probing_rtt();
+            conn.on_ack_received(
+                now + Duration::from_millis(1),
+                SpaceId::Initial,
+                ack(&[later]),
+            )
+            .unwrap();
+            assert_eq!(
+                [first_probe, conn.path.congestion.is_probing_rtt()],
+                [false, false],
+                "real same-path ACK batches after an idle restart"
             );
         }
 

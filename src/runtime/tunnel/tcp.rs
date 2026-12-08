@@ -909,9 +909,20 @@ impl Mux {
             .saturating_duration_since(queued.created)
             .as_micros()
             .min(u128::from(u64::MAX)) as u64;
+        let reserve = queued
+            .enqueued
+            .saturating_duration_since(queued.created)
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
+        let dispatch = now
+            .saturating_duration_since(queued.enqueued)
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
         self.stats.udp_io_events_prioritized += 1;
         self.stats.udp_io_wait_us_sum += wait;
         self.stats.udp_io_wait_us_max = self.stats.udp_io_wait_us_max.max(wait);
+        self.stats.udp_io_reserve_us_max = self.stats.udp_io_reserve_us_max.max(reserve);
+        self.stats.udp_io_dispatch_us_max = self.stats.udp_io_dispatch_us_max.max(dispatch);
         match queued.event {
             Io::Datagram(flow, payload) => {
                 if wait >= 30_000 && now >= self.next_game_delay_log {
@@ -1382,11 +1393,13 @@ impl Mux {
         } else {
             DATAGRAM_QUEUE
         };
-        if payload.len() > self.max_message_bytes
-            || self.datagrams.len() >= limit
-            || created.is_some_and(|at| at.elapsed() >= self.datagram_lifetime)
-        {
+        if payload.len() > self.max_message_bytes || self.datagrams.len() >= limit {
             self.stats.udp_datagrams_dropped += 1;
+            return;
+        }
+        if created.is_some_and(|at| at.elapsed() >= self.datagram_lifetime) {
+            self.stats.udp_datagrams_dropped += 1;
+            self.stats.udp_datagrams_io_expired += 1;
             return;
         }
         self.datagrams.push_back((flow, payload, created));
@@ -2034,6 +2047,7 @@ impl Mux {
         while let Some((flow, payload, created)) = self.datagrams.pop_front() {
             if created.is_some_and(|at| at.elapsed() >= self.datagram_lifetime) {
                 self.stats.udp_datagrams_dropped += 1;
+                self.stats.udp_datagrams_staging_expired += 1;
                 continue;
             }
             let admitted = match created {
@@ -2582,10 +2596,33 @@ mod tests {
         game.game_io(associate::QueuedIo {
             event: Io::Datagram(associate::FLAG | 1, vec![7; 128]),
             created: old,
-            enqueued: old,
+            enqueued: old + Duration::from_millis(3),
         });
         assert!(game.datagrams.is_empty());
         assert_eq!(game.stats.udp_datagrams_dropped, 1);
+        assert_eq!(game.stats.udp_datagrams_io_expired, 1);
+        assert_eq!(game.stats.udp_datagrams_staging_expired, 0);
+        assert_eq!(game.stats.udp_io_reserve_us_max, 3000);
+        assert_eq!(
+            game.stats.udp_io_dispatch_us_max,
+            game.stats.udp_io_wait_us_max - 3000
+        );
+        game.game_io(associate::QueuedIo {
+            event: Io::Datagram(associate::FLAG | 1, vec![7; 128]),
+            created: old,
+            enqueued: old + Duration::from_millis(2),
+        });
+        assert!(game.datagrams.is_empty());
+        assert_eq!(game.stats.udp_datagrams_dropped, 2);
+        assert_eq!(game.stats.udp_datagrams_io_expired, 2);
+        assert_eq!(
+            game.stats.udp_io_reserve_us_max, 3000,
+            "retain the larger capacity wait"
+        );
+        assert_eq!(
+            game.stats.udp_io_dispatch_us_max,
+            game.stats.udp_io_wait_us_max - 2000
+        );
         game.datagrams
             .push_back((associate::FLAG | 1, vec![7; 128], Some(old)));
         let super::super::ingress::Channels {
@@ -2603,9 +2640,28 @@ mod tests {
             small_threshold: 0,
         });
         assert!(game.datagrams.is_empty());
-        assert_eq!(game.stats.udp_datagrams_dropped, 2);
+        assert_eq!(game.stats.udp_datagrams_dropped, 3);
+        assert_eq!(game.stats.udp_datagrams_io_expired, 2);
+        assert_eq!(game.stats.udp_datagrams_staging_expired, 1);
         assert!(game_rx.as_mut().unwrap().try_recv().is_err());
         assert_eq!(next_id, 0, "expired datagrams never obtain record IDs");
+
+        // Size and capacity retain priority over expiry and count one drop each.
+        game.queue_datagram_at(
+            associate::FLAG | 1,
+            vec![0; game.max_message_bytes + 1],
+            Some(old),
+        );
+        assert_eq!(game.stats.udp_datagrams_dropped, 4);
+        assert_eq!(game.stats.udp_datagrams_io_expired, 2);
+        game.datagrams.resize_with(DATAGRAM_QUEUE / 2, || {
+            (associate::FLAG | 1, Vec::new(), None)
+        });
+        game.queue_datagram_at(associate::FLAG | 1, vec![7; 128], Some(old));
+        assert_eq!(game.stats.udp_datagrams_dropped, 5);
+        assert_eq!(game.stats.udp_datagrams_io_expired, 2);
+        assert_eq!(game.stats.udp_datagrams_staging_expired, 1);
+        assert_eq!(game.datagrams.len(), DATAGRAM_QUEUE / 2);
     }
 
     #[test]

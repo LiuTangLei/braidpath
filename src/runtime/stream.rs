@@ -234,10 +234,16 @@ pub struct Snapshot {
     pub udp_datagrams_to_tunnel: u64,
     pub udp_datagrams_from_tunnel: u64,
     pub udp_datagrams_dropped: u64,
+    /// Expired before staging, after the existing size and capacity checks.
+    pub udp_datagrams_io_expired: u64,
+    /// Expired while already staged for the tunnel sender.
+    pub udp_datagrams_staging_expired: u64,
     /// Game-only association events handled outside the TCP completion FIFO.
     pub udp_io_events_prioritized: u64,
     pub udp_io_wait_us_sum: u64,
     pub udp_io_wait_us_max: u64,
+    pub udp_io_reserve_us_max: u64,
+    pub udp_io_dispatch_us_max: u64,
 }
 
 #[derive(Clone, Copy)]

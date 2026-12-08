@@ -41,8 +41,9 @@ pub trait Controller: Send + Sync {
     #[allow(unused_variables)]
     fn on_app_limited(&mut self, in_flight: u64) {}
 
-    /// A real ACK supplied a fresh raw RTT sample for an ACK-eliciting packet on
-    /// the current path, with no path validation challenge pending.
+    /// A real ACK supplied a fresh raw RTT sample from its actual largest packet.
+    /// That packet and newly acknowledged ACK-eliciting data belong to the current
+    /// path, with no path validation challenge pending.
     /// Called before `on_end_acks`; inferred ACKs and cached RTTs are excluded.
     #[allow(unused_variables)]
     fn on_rtt_sample(&mut self, now: Instant, sent: Instant, sample: Duration) {}
