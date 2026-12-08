@@ -4,21 +4,19 @@ use std::{
     fs,
     net::UdpSocket,
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
+    process::{Command, Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
+#[path = "support/process.rs"]
+mod process;
+use process::{Process, port, ready, socket_fixture};
+
 const BIN: &str = env!("CARGO_BIN_EXE_braidpath");
 // Real-time UDP admission ages are part of the runtime contract. Concurrent
 // multi-process fixtures on a two-core runner can exhaust those ages before
 // the sender runs; isolate these socket fixtures without changing production
 // queue limits, source rates, or assertions.
-static SOCKET_FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-fn socket_fixture() -> std::sync::MutexGuard<'static, ()> {
-    SOCKET_FIXTURE
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-}
 // Negotiation/integrity fixture: retain 2000 pps, but provision the encoded cost.
 const DUAL_FEC_TEST_RATE_BPS: u64 = 20_000_000;
 // This fixture proves parity negotiation/integrity and the 13% repair budget,
@@ -76,66 +74,19 @@ struct FailureEvidence(PathBuf);
 impl Drop for FailureEvidence {
     fn drop(&mut self) {
         if thread::panicking() {
-            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("local/test-failures");
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let destination = root.join(format!("runtime-{}-{stamp}", std::process::id()));
-            let _ = fs::create_dir_all(&root);
-            match fs::rename(&self.0, &destination) {
-                Ok(()) => eprintln!("fixture evidence retained at {}", destination.display()),
-                Err(error) => eprintln!("could not retain fixture evidence: {error}"),
-            }
+            process::retain_failure(&self.0, "runtime");
         }
     }
 }
 
-struct Process {
-    child: Child,
-    log: PathBuf,
-}
-impl Drop for Process {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 fn launch(args: &[String], dir: &Path, name: &str) -> Process {
-    let log = dir.join(format!("{name}.log"));
-    let file = fs::File::create(&log).unwrap();
-    let child = Command::new(BIN)
+    let mut command = Command::new(BIN);
+    // Bound worker counts to keep independent fixture runtimes from oversubscribing the host.
+    command
         .env("RUST_LOG", "braidpath=info")
-        // Each fixture has several independent async runtimes. Giving every
-        // subprocess all runner cores oversubscribes the host and can fill the
-        // bounded UDP queue before QUIC gets CPU time. Keep the same packets,
-        // pacing, queue limits and assertions. Two workers also let QUIC's
-        // driver progress while the sender handles a ready ingress burst.
         .env("TOKIO_WORKER_THREADS", "2")
-        .args(args)
-        .stdout(Stdio::null())
-        .stderr(file)
-        .spawn()
-        .unwrap();
-    Process { child, log }
-}
-fn ready(p: &mut Process, text: &str) {
-    let start = Instant::now();
-    loop {
-        let log = fs::read_to_string(&p.log).unwrap();
-        if log.contains(text) {
-            return;
-        }
-        assert!(
-            p.child.try_wait().unwrap().is_none(),
-            "process exited: {log}"
-        );
-        assert!(
-            start.elapsed() < Duration::from_secs(12),
-            "not ready: {log}"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+        .args(args);
+    process::launch(command, dir, name)
 }
 fn run(args: &[String]) -> Output {
     run_bounded(args, Duration::from_secs(15))
@@ -163,13 +114,6 @@ fn run_bounded(args: &[String], maximum: Duration) -> Output {
         }
         thread::sleep(Duration::from_millis(20));
     }
-}
-fn port() -> String {
-    UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .to_string()
 }
 
 fn reserved_port() -> (String, UdpSocket) {

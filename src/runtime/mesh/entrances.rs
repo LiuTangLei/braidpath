@@ -434,8 +434,9 @@ impl Directory {
         self.spawn_missing_allocations(allocations, in_flight);
     }
 
-    fn rebind_if_interface_changed(
+    fn rebind_control(
         &mut self,
+        after_discovery_failure: bool,
         discovery: &mut JoinSet<DiscoveryOutcome>,
         allocations: &mut JoinSet<(Allocation, Result<RelayReply>)>,
         in_flight: &mut std::collections::BTreeSet<String>,
@@ -443,39 +444,16 @@ impl Directory {
         renewing: &mut std::collections::BTreeSet<String>,
     ) -> bool {
         let new_control = self.recovery.as_mut().and_then(|recovery| {
-            recovery
-                .interface_changed()
-                .then(|| recovery.try_rebind("interface_changed", true))
-                .flatten()
-        });
-        if let Some(new_control) = new_control {
-            self.replace_control(
-                new_control,
-                discovery,
-                allocations,
-                in_flight,
-                renewals,
-                renewing,
-            );
-            true
-        } else {
-            false
-        }
-    }
-
-    fn rebind_after_discovery_failure(
-        &mut self,
-        discovery: &mut JoinSet<DiscoveryOutcome>,
-        allocations: &mut JoinSet<(Allocation, Result<RelayReply>)>,
-        in_flight: &mut std::collections::BTreeSet<String>,
-        renewals: &mut JoinSet<Renewal>,
-        renewing: &mut std::collections::BTreeSet<String>,
-    ) -> bool {
-        let new_control = self.recovery.as_mut().and_then(|recovery| {
-            recovery
-                .should_rebind_after_discovery_failure()
-                .then(|| recovery.try_rebind("discovery_failed", false))
-                .flatten()
+            if recovery.interface_changed()
+                && let Some(control) = recovery.try_rebind("interface_changed", true)
+            {
+                return Some(control);
+            }
+            if after_discovery_failure && recovery.should_rebind_after_discovery_failure() {
+                recovery.try_rebind("discovery_failed", false)
+            } else {
+                None
+            }
         });
         if let Some(new_control) = new_control {
             self.replace_control(
@@ -648,7 +626,8 @@ impl Directory {
                     if result.is_err() { health_open = false; continue; }
                     let health = self.health.borrow_and_update().clone();
                     let now = Instant::now();
-                    self.rebind_if_interface_changed(
+                    self.rebind_control(
+                        false,
                         &mut discovery,
                         &mut allocations,
                         &mut in_flight,
@@ -674,7 +653,8 @@ impl Directory {
                 }
                 _ = renew.tick() => {
                     self.expire_leases();
-                    if self.rebind_if_interface_changed(
+                    if self.rebind_control(
+                        false,
                         &mut discovery,
                         &mut allocations,
                         &mut in_flight,
@@ -689,7 +669,8 @@ impl Directory {
                 }
                 _ = discover.tick(), if discovery.is_empty() => {
                     next_discover_retry = None;
-                    if !self.rebind_if_interface_changed(
+                    if !self.rebind_control(
+                        false,
                         &mut discovery,
                         &mut allocations,
                         &mut in_flight,
@@ -703,7 +684,8 @@ impl Directory {
                     if discovery.is_empty() && next_discover_retry.is_some() => {
                     next_discover_retry = None;
                     if self.needs_more_peers() {
-                        if !self.rebind_if_interface_changed(
+                        if !self.rebind_control(
+                            false,
                             &mut discovery,
                             &mut allocations,
                             &mut in_flight,
@@ -765,7 +747,8 @@ impl Directory {
                             if let Some(recovery) = &mut self.recovery {
                                 recovery.note_control_success();
                             }
-                            if self.rebind_if_interface_changed(
+                            if self.rebind_control(
+                                false,
                                 &mut discovery,
                                 &mut allocations,
                                 &mut in_flight,
@@ -777,13 +760,8 @@ impl Directory {
                         }
                         Ok(DiscoveryOutcome::TransportUnavailable) => {
                             tracing::debug!("mesh directory refresh unavailable; retaining known peers");
-                            if self.rebind_if_interface_changed(
-                                &mut discovery,
-                                &mut allocations,
-                                &mut in_flight,
-                                &mut renewals,
-                                &mut renewing,
-                            ) || self.rebind_after_discovery_failure(
+                            if self.rebind_control(
+                                true,
                                 &mut discovery,
                                 &mut allocations,
                                 &mut in_flight,
@@ -866,7 +844,8 @@ impl Directory {
                                 self.start_release(&mut releases, renewal.allocation);
                             }
                             if failed {
-                                self.rebind_if_interface_changed(
+                                self.rebind_control(
+                                    false,
                                     &mut discovery,
                                     &mut allocations,
                                     &mut in_flight,

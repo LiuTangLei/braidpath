@@ -558,59 +558,30 @@ mod tests {
     }
 
     #[test]
-    fn varying_safe_targets_cannot_pin_the_strongest_grade() {
-        let mut c = Controller::default();
-        c.switch(4);
-        c.snapshot.loss_rate = Some(0.02);
-        let mut lost = 0;
-        for i in 0..=6 {
-            lost += if i % 2 == 0 { 5 } else { 60 };
-            let now = i * PERIOD_US;
-            c.observe(now, [(0, true, &sample(1, (i + 1) * 1000, lost, now))]);
-            if i < 6 {
-                assert_eq!(c.snapshot.data_shards, 4, "the full hold still applies");
+    fn downgrade_uses_qualified_loss_and_requires_a_clean_hold() {
+        for (high_loss, dirty, last) in [(60, false, 6), (40, false, 6), (60, true, 10)] {
+            let mut c = Controller::default();
+            c.switch(4);
+            c.snapshot.loss_rate = Some(0.02);
+            let mut lost = 0;
+            for i in 0..=last {
+                lost += if dirty && i == 3 {
+                    80
+                } else if i % 2 == 0 {
+                    5
+                } else {
+                    high_loss
+                };
+                let now = i * PERIOD_US;
+                c.observe(now, [(0, true, &sample(1, (i + 1) * 1000, lost, now))]);
+                // The original 40-loss scenario checked only the final grade.
+                if high_loss == 60 && i < last {
+                    assert_eq!(c.snapshot.data_shards, 4, "hold, dirty={dirty}, i={i}");
+                }
             }
+            // Raw 4% intervals still require 8+1 even if the smoothed target is 16.
+            assert_eq!(c.snapshot.data_shards, 8, "loss={high_loss}, dirty={dirty}");
         }
-        assert_eq!(c.snapshot.data_shards, 8);
-    }
-
-    #[test]
-    fn downgrade_uses_the_strongest_qualified_loss_not_only_smoothed_target() {
-        let mut c = Controller::default();
-        c.switch(4);
-        c.snapshot.loss_rate = Some(0.02);
-        let mut lost = 0;
-        for i in 0..=6 {
-            lost += if i % 2 == 0 { 5 } else { 40 };
-            let now = i * PERIOD_US;
-            c.observe(now, [(0, true, &sample(1, (i + 1) * 1000, lost, now))]);
-        }
-        // Every smoothed sample selected16, but the 4% raw intervals still
-        // need8+1. They must not count toward a weaker stage's clean hold.
-        assert_eq!(c.snapshot.data_shards, 8);
-    }
-
-    #[test]
-    fn strong_loss_breaks_a_pending_downgrade() {
-        let mut c = Controller::default();
-        c.switch(4);
-        c.snapshot.loss_rate = Some(0.02);
-        let mut lost = 0;
-        for i in 0..=10 {
-            lost += if i == 3 {
-                80
-            } else if i % 2 == 0 {
-                5
-            } else {
-                60
-            };
-            let now = i * PERIOD_US;
-            c.observe(now, [(0, true, &sample(1, (i + 1) * 1000, lost, now))]);
-            if i < 10 {
-                assert_eq!(c.snapshot.data_shards, 4, "dirty evidence resets the hold");
-            }
-        }
-        assert_eq!(c.snapshot.data_shards, 8);
     }
 
     #[test]

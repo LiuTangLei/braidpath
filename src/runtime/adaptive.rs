@@ -4729,36 +4729,51 @@ mod tests {
     }
 
     #[test]
-    fn idle_restart_is_not_consumed_by_ack_or_status_backlog() {
-        let (mut controller, mut sample) = idle_native_fixture();
-        sample.bulk_backlog = false;
-        controller.observe_native_service(&sample, 2_000_000, 50_000);
-        assert_eq!(controller.rate_bps, MIN_BPS);
-        sample.now_us += 100_000;
-        sample.bulk_backlog = true;
-        controller.observe_native_service(&sample, 2_000_000, 50_000);
-        assert_eq!(controller.rate_bps, 1_920_000);
-        assert!(matches!(
-            controller.last_reason(),
-            RateReason::NativeIdleRestart
-        ));
+    fn idle_restart_distinguishes_control_backlog_and_first_business_flight() {
+        for interactive in [false, true] {
+            let (mut controller, mut sample) = idle_native_fixture();
+            sample.bulk_backlog = false;
+            if interactive {
+                sample.startup_backlog = true;
+            }
+            controller.observe_native_service(&sample, 2_000_000, 50_000);
+            if !interactive {
+                assert_eq!(controller.rate_bps, MIN_BPS);
+                sample.now_us += 100_000;
+                sample.bulk_backlog = true;
+                controller.observe_native_service(&sample, 2_000_000, 50_000);
+            }
+            assert_eq!(controller.rate_bps, 1_920_000);
+            assert!(matches!(
+                controller.last_reason(),
+                RateReason::NativeIdleRestart
+            ));
+        }
     }
 
     #[test]
-    fn idle_native_path_restarts_without_waiting_for_slow_new_delivery() {
-        let (mut controller, sample) = idle_native_fixture();
-        let (mut ordinary, _) = idle_native_fixture();
-        ordinary.observe_native(&sample, None, 2_000_000, 50_000);
-        controller.observe_native_service(&sample, 2_000_000, 50_000);
-        assert_eq!(controller.rate_bps, 1_920_000);
-        assert_eq!(controller.tokens, ordinary.tokens);
-        assert!(matches!(
-            controller.last_reason(),
-            RateReason::NativeIdleRestart
-        ));
-        let count = controller.native_service_recoveries;
-        controller.observe_native_service(&sample, 2_000_000, 50_000);
-        assert_eq!(controller.native_service_recoveries, count);
+    fn idle_native_path_restarts_promptly_without_minting_tokens_or_exceeding_measured_service() {
+        for measured in [None, Some(MIN_BPS * 2)] {
+            let (mut controller, sample) = idle_native_fixture();
+            let (mut ordinary, _) = idle_native_fixture();
+            if let Some(measured) = measured {
+                controller.congestion_delivery_bps = Some(measured as f64);
+                ordinary.congestion_delivery_bps = Some(measured as f64);
+            }
+            ordinary.observe_native(&sample, None, 2_000_000, 50_000);
+            controller.observe_native_service(&sample, 2_000_000, 50_000);
+            assert_eq!(controller.rate_bps, measured.unwrap_or(1_920_000));
+            assert_eq!(controller.tokens, ordinary.tokens);
+            assert!(matches!(
+                controller.last_reason(),
+                RateReason::NativeIdleRestart
+            ));
+            if measured.is_none() {
+                let count = controller.native_service_recoveries;
+                controller.observe_native_service(&sample, 2_000_000, 50_000);
+                assert_eq!(controller.native_service_recoveries, count);
+            }
+        }
     }
 
     #[test]
@@ -4796,23 +4811,6 @@ mod tests {
     }
 
     #[test]
-    fn idle_restart_restores_only_measured_congestion_delivery() {
-        let (mut controller, sample) = idle_native_fixture();
-        let (mut ordinary, _) = idle_native_fixture();
-        let measured = MIN_BPS * 2;
-        controller.congestion_delivery_bps = Some(measured as f64);
-        ordinary.congestion_delivery_bps = Some(measured as f64);
-        ordinary.observe_native(&sample, None, 2_000_000, 50_000);
-        controller.observe_native_service(&sample, 2_000_000, 50_000);
-        assert_eq!(controller.rate_bps, measured);
-        assert_eq!(controller.tokens, ordinary.tokens);
-        assert!(matches!(
-            controller.last_reason(),
-            RateReason::NativeIdleRestart
-        ));
-    }
-
-    #[test]
     fn idle_restart_deferred_credit_is_cancelled_by_loss() {
         let (mut controller, mut sample) = idle_native_fixture();
         sample.transport_blocked = true;
@@ -4826,19 +4824,6 @@ mod tests {
         sample.set_admitted(Some(1000), Some(1_025_000));
         controller.observe_native_service(&sample, 2_000_000, 50_000);
         assert_eq!(controller.native_restart_until_us, None);
-    }
-
-    #[test]
-    fn idle_restart_accepts_interactive_first_flight_without_bulk() {
-        let (mut controller, mut sample) = idle_native_fixture();
-        sample.bulk_backlog = false;
-        sample.startup_backlog = true;
-        controller.observe_native_service(&sample, 2_000_000, 50_000);
-        assert_eq!(controller.rate_bps, 1_920_000);
-        assert!(matches!(
-            controller.last_reason(),
-            RateReason::NativeIdleRestart
-        ));
     }
 
     #[test]
@@ -5155,8 +5140,14 @@ mod tests {
     }
 
     #[test]
-    fn ack_only_queue_brake_does_not_measure_bulk_capacity() {
-        for measured in [None, Some(8_000_000.0)] {
+    fn ack_status_delivery_cannot_measure_bulk_capacity_even_when_tls_first_queues() {
+        for (startup, measured) in [
+            (false, None),
+            (false, Some(8_000_000.0)),
+            (true, None),
+            (true, Some(1_000_000.0)),
+            (true, Some(8_000_000.0)),
+        ] {
             let (mut controller, mut sample) = native_service_fixture();
             controller.congestion_delivery_bps = measured;
             sample.bulk_backlog = false;
@@ -5165,31 +5156,14 @@ mod tests {
             let before = controller.rate_bps;
             for now in [200_000, 300_000, 400_000] {
                 advance_native_delivery(&mut controller, &mut sample, now, 150.0);
+                // ACK/status service may predate the first queued TLS record.
+                sample.startup_backlog = startup && now == 300_000;
                 controller.observe_native_service(&sample, 2_000_000, 150_000);
             }
-            assert!(controller.rate_bps < before);
-            assert!(controller.last_brake_us.is_some());
-            assert_eq!(controller.congestion_delivery_bps, measured);
-        }
-    }
-
-    #[test]
-    fn ack_status_delivery_cannot_measure_capacity_when_tls_first_queues() {
-        for measured in [None, Some(1_000_000.0), Some(8_000_000.0)] {
-            let (mut controller, mut sample) = native_service_fixture();
-            controller.congestion_delivery_bps = measured;
-            sample.bulk_backlog = false;
-            sample.startup_backlog = false;
-            controller.observe_native_service(&sample, 200_000, 50_000);
-            let before = controller.rate_bps;
-            for now in [200_000, 300_000, 400_000] {
-                advance_native_delivery(&mut controller, &mut sample, now, 150.0);
-                // This report still describes ACK/status service. The first
-                // TLS record has only just entered the sender queue.
-                sample.startup_backlog = now == 300_000;
-                controller.observe_native_service(&sample, 2_000_000, 150_000);
-            }
-            assert!(controller.rate_bps < before);
+            assert!(
+                controller.rate_bps < before,
+                "startup={startup}, measured={measured:?}"
+            );
             assert!(controller.last_brake_us.is_some());
             assert_eq!(controller.congestion_delivery_bps, measured);
         }
@@ -5598,26 +5572,12 @@ mod tests {
         ));
     }
 
-    #[derive(serde::Serialize)]
     struct DeficitDelayReplay {
-        forward_us: u64,
-        report_return_us: u64,
-        drop_every: u64,
-        rate_step_bps: Option<u64>,
-        measured_rtt_ms: Option<f64>,
-        cautious_at_cap: bool,
         capped_growth_clock_us: Vec<u64>,
-        sent_symbols: u64,
         sent_bytes: u64,
         received_bytes: u64,
-        finalized_expected: u64,
         finalized_lost: u64,
         first_deficit: Option<RateChange>,
-        cautious_at_first_deficit: bool,
-        remembered_bps_at_first_deficit: f64,
-        final_pacing_bps: u64,
-        final_remembered_bps: f64,
-        final_cautious: bool,
     }
 
     fn deficit_delay_replay(
@@ -5705,8 +5665,6 @@ mod tests {
         let mut last_positive_report = None;
         let mut last_finalized_report = None;
         let mut first_deficit = None;
-        let mut cautious_at_first_deficit = false;
-        let mut remembered_at_first_deficit = 0.0;
         let mut capped_growth_clock_us = Vec::new();
         for now in (started_at..=end_at).step_by(1_000) {
             if now % 100_000 == 0 {
@@ -5826,8 +5784,6 @@ mod tests {
                     && matches!(change.reason, RateReason::DeliveryShortfallBrake)
                 {
                     first_deficit = Some(change.clone());
-                    cautious_at_first_deficit = controller.congestion_seen;
-                    remembered_at_first_deficit = controller.remembered_bps;
                 }
                 previous_received = received;
                 previous_expected = expected;
@@ -5851,44 +5807,39 @@ mod tests {
             "all sent packets finalized"
         );
         DeficitDelayReplay {
-            forward_us,
-            report_return_us,
-            drop_every,
-            rate_step_bps,
-            measured_rtt_ms: rtt_ms.is_finite().then_some(rtt_ms),
-            cautious_at_cap,
             capped_growth_clock_us,
-            sent_symbols: packets.len() as u64,
             sent_bytes,
             received_bytes,
-            finalized_expected: previous_expected,
             finalized_lost: previous_lost,
             first_deficit,
-            cautious_at_first_deficit,
-            remembered_bps_at_first_deficit: remembered_at_first_deficit,
-            final_pacing_bps: controller.rate_bps,
-            final_remembered_bps: controller.remembered_bps,
-            final_cautious: controller.congestion_seen,
         }
     }
 
     #[test]
-    fn loss_free_report_phase_cannot_establish_capacity_deficit() {
+    fn loss_free_report_phase_cannot_establish_capacity_deficit_before_or_after_rate_step() {
+        let times = [0, 50_000, 80_000, 120_000];
+        let steady = times
+            .into_iter()
+            .flat_map(|forward| times.map(|back| (forward, back, None)));
+        let stepped = [
+            (0, 0),
+            (50_000, 50_000),
+            (80_000, 120_000),
+            (120_000, 120_000),
+        ]
+        .map(|(forward, back)| (forward, back, Some(START_BPS * 2)));
         let mut false_deficits = Vec::new();
-        for forward in [0, 50_000, 80_000, 120_000] {
-            for report_return in [0, 50_000, 80_000, 120_000] {
-                let result = deficit_delay_replay(forward, report_return, 0);
-                assert_eq!(result.sent_bytes, result.received_bytes);
-                assert_eq!(result.finalized_lost, 0);
-                eprintln!("delay_fixture {}", serde_json::to_string(&result).unwrap());
-                if result.first_deficit.is_some() {
-                    false_deficits.push((forward, report_return));
-                }
+        for (forward, back, rate_step) in steady.chain(stepped) {
+            let result = deficit_delay_replay_case(forward, back, 0, rate_step, None, false);
+            assert_eq!(result.sent_bytes, result.received_bytes);
+            assert_eq!(result.finalized_lost, 0);
+            if result.first_deficit.is_some() {
+                false_deficits.push((forward, back, rate_step));
             }
         }
         assert!(
             false_deficits.is_empty(),
-            "all business datagrams were delivered; false deficits at {false_deficits:?}"
+            "all business datagrams delivered; false deficits at {false_deficits:?}"
         );
     }
 
@@ -5903,44 +5854,7 @@ mod tests {
                 "sustained one-third loss must retain the deficit brake"
             );
             assert!(result.first_deficit.as_ref().unwrap().at_us <= 2_250_000);
-            eprintln!(
-                "actual_missing_fixture {}",
-                serde_json::to_string(&result).unwrap()
-            );
         }
-    }
-
-    #[test]
-    fn loss_free_report_phase_after_rate_step_cannot_establish_capacity_deficit() {
-        let mut false_deficits = Vec::new();
-        for (forward, report_return) in [
-            (0, 0),
-            (50_000, 50_000),
-            (80_000, 120_000),
-            (120_000, 120_000),
-        ] {
-            let result = deficit_delay_replay_case(
-                forward,
-                report_return,
-                0,
-                Some(START_BPS * 2),
-                None,
-                false,
-            );
-            assert_eq!(result.sent_bytes, result.received_bytes);
-            assert_eq!(result.finalized_lost, 0);
-            eprintln!(
-                "rate_step_fixture {}",
-                serde_json::to_string(&result).unwrap()
-            );
-            if result.first_deficit.is_some() {
-                false_deficits.push((forward, report_return));
-            }
-        }
-        assert!(
-            false_deficits.is_empty(),
-            "a real rate step with all datagrams delivered caused deficits at {false_deficits:?}"
-        );
     }
 
     #[test]
@@ -5954,10 +5868,6 @@ mod tests {
             (f64::MAX, 4_250_000),
         ] {
             let result = deficit_delay_replay_case(50_000, 50_000, 3, None, Some(rtt), false);
-            eprintln!(
-                "bounded_rtt_fixture rtt={rtt:?} {}",
-                serde_json::to_string(&result).unwrap()
-            );
             assert!(result.finalized_lost > 0);
             assert!(result.received_bytes < result.sent_bytes);
             let first = result
@@ -5974,10 +5884,6 @@ mod tests {
     #[test]
     fn zero_service_does_not_wait_for_positive_deficit_settlement() {
         let result = deficit_delay_replay_case(50_000, 50_000, 1, None, Some(f64::MAX), false);
-        eprintln!(
-            "zero_service_fixture {}",
-            serde_json::to_string(&result).unwrap()
-        );
         assert!(result.finalized_lost > 0);
         let first = result
             .first_deficit
@@ -5997,10 +5903,6 @@ mod tests {
         // 500 ms onward. Finalization lags three seconds; the paired service
         // check must work while loss counts are still immature.
         let result = deficit_delay_replay_case(50_000, 50_000, 3, None, Some(100.0), true);
-        eprintln!(
-            "capped_caution_fixture {}",
-            serde_json::to_string(&result).unwrap()
-        );
         assert!(result.finalized_lost > 0);
         assert!(
             result
@@ -9795,62 +9697,42 @@ mod tests {
     }
 
     #[test]
-    fn sampled_empty_queue_brake_retains_measured_drain_return() {
-        // Actual admission exercised the pre-brake allowance. A single empty
-        // queue sample must not discard the service that built the network queue.
-        let (mut controller, sample) = draining_service_fixture(
-            100_000,
-            1_000_000,
-            10,
-            7,
-            3,
-            (100_000, 0),
-            (500, 500),
-            DrainVariant::SampledEmpty,
-        );
-        let target = controller
-            .drain_return
-            .expect("retain measured queue-brake service");
-        let before = controller.rate_bps;
-        assert_eq!(target.braked_us, 700_000);
-        assert!(
-            target.target_bps > before && target.target_bps <= 900_000,
-            "before={before}, target={} changes={}",
-            target.target_bps,
-            serde_json::to_string(&controller.rate_changes).unwrap()
-        );
-        controller.observe(&sample);
-        assert!(matches!(controller.last_reason(), RateReason::DrainReturn));
-        assert!(controller.rate_bps > before && controller.rate_bps <= target.target_bps);
-    }
-
-    #[test]
-    fn standing_queue_shortfall_brake_also_returns_to_its_measured_service() {
-        // A collapse under an already braked queue brakes as a shortfall; its
-        // backlogged delivery measures the bottleneck exactly like a new queue.
-        let (mut controller, sample) = draining_service_fixture(
-            100_000,
-            1_000_000,
-            16,
-            11,
-            6,
-            (100_000, 0),
-            (500, 500),
-            DrainVariant::StandingQueue,
-        );
-        let target = controller.drain_return.unwrap();
-        assert_eq!(target.braked_us, 1_000_000);
-        let before = controller.rate_bps;
-        assert!(
-            target.target_bps > before && target.target_bps <= 900_000,
-            "before={before}, target={} changes={}",
-            target.target_bps,
-            serde_json::to_string(&controller.rate_changes).unwrap()
-        );
-        controller.observe(&sample);
-        let returned = controller.rate_changes.back().unwrap();
-        assert!(matches!(returned.reason, RateReason::DrainReturn));
-        assert!(returned.pacing_bps > before && returned.pacing_bps <= target.target_bps);
+    fn sampled_empty_and_standing_queue_brakes_return_to_measured_service() {
+        for (variant, (steps, clear, slices), braked_us) in [
+            (DrainVariant::SampledEmpty, (10, 7, 3), 700_000),
+            (DrainVariant::StandingQueue, (16, 11, 6), 1_000_000),
+        ] {
+            let (mut controller, sample) = draining_service_fixture(
+                100_000,
+                1_000_000,
+                steps,
+                clear,
+                slices,
+                (100_000, 0),
+                (500, 500),
+                variant,
+            );
+            let target = controller
+                .drain_return
+                .expect("retain measured queue-brake service");
+            let before = controller.rate_bps;
+            assert_eq!(target.braked_us, braked_us);
+            assert!(
+                target.target_bps > before && target.target_bps <= 900_000,
+                "before={before}, target={} changes={}",
+                target.target_bps,
+                serde_json::to_string(&controller.rate_changes).unwrap()
+            );
+            controller.observe(&sample);
+            let returned = controller.rate_changes.back().unwrap();
+            assert!(matches!(returned.reason, RateReason::DrainReturn));
+            let pace = if variant == DrainVariant::SampledEmpty {
+                controller.rate_bps
+            } else {
+                returned.pacing_bps
+            };
+            assert!(pace > before && pace <= target.target_bps);
+        }
     }
 
     #[test]
@@ -12038,9 +11920,6 @@ mod tests {
         assert_eq!(restored_weights, initial_weights);
         let restored = choose(&mut scheduler, &restored_weights);
         assert!(restored[1].abs_diff(initial[1]) <= 1);
-        eprintln!(
-            "016 sparse fixed-quality selection populations: initial={initial:?}, impaired={impaired:?}, restored={restored:?}; 700 requests each"
-        );
     }
 
     fn rtt_evidence_observation(
@@ -13200,10 +13079,6 @@ mod tests {
         assert_eq!(current.feedback_age_us, Some(6_000_000));
         assert_eq!(current.positive_delivery_age_us, Some(0));
         controller.observe(&current);
-        println!(
-            "008 idle-to-backlog: admitted={admitted}; current_delivery={:?}; consumed_delivery={:?}; pace={}",
-            current.delivered_bps, controller.latest_delivery_bps, controller.rate_bps
-        );
         assert_eq!(controller.latest_delivery_bps, current.delivered_bps);
         assert!(
             controller.rate_bps > START_BPS,
@@ -13654,10 +13529,6 @@ mod tests {
                 }
             }
             let tail_bps = tail_bytes as f64 * 0.8;
-            eprintln!(
-                "flat erasure={erasure}/1000 rtt_us={rtt_us} compressed={compressed}: discovery={discovered:?}; final={} cautious={} tail_bps={tail_bps}",
-                lane.controller.rate_bps, lane.controller.congestion_seen
-            );
             assert!(discovered.is_some_and(|at| at <= 12_000_000));
             assert!(!lane.controller.congestion_seen);
             assert!(tail_bps >= 3_000_000.0 * (1.0 - erasure as f64 / 1000.0) * 0.90);
@@ -13685,10 +13556,6 @@ mod tests {
                 }
             }
             let (sent, received) = (tail_sent as f64 * 0.8, tail_received as f64 * 0.8);
-            eprintln!(
-                "flat policer retained={retained}: sent={sent} received={received} tail_max={tail_max} final={} cautious={}",
-                lane.controller.rate_bps, lane.controller.congestion_seen
-            );
             // A flat-RTT policer and load-independent erasure supply the same
             // loss-only observations. Keep useful delivery and the configured
             // pace bound without inventing a congestion measurement.
@@ -14443,10 +14310,6 @@ mod tests {
                 }
             }
         }
-        eprintln!(
-            "cold pause: before={before_pause} after={after_pause} final={} discovered_at_us={discovered_at:?}",
-            controller.rate_bps
-        );
         assert!(before_pause > START_BPS, "cold search must have started");
         // A low application-limited sample no longer selects the brake's
         // capacity target. Require the existing bounded safety backoff instead
@@ -14965,41 +14828,32 @@ mod tests {
         assert_eq!(lane.ineligible_with_fresh_evidence, 0);
     }
     #[test]
-    fn a_light_window_must_not_hide_a_currently_growing_queue() {
-        let mut c = PathController::new(20_000_000, 20);
-        c.rate_bps = MIN_BPS;
-        for now in [
-            100_000, 200_000, 300_000, 400_000, 600_000, 700_000, 800_000, 900_000,
-        ] {
-            let o = observation(now, 107.5);
-            assert_eq!(c.light_baseline(now, 107.5, 7.5, true, &o), None);
+    fn a_light_window_rejects_a_growing_queue_or_long_pause() {
+        for paused in [false, true] {
+            let mut c = PathController::new(20_000_000, 20);
+            c.rate_bps = MIN_BPS;
+            for now in [
+                100_000, 200_000, 300_000, 400_000, 600_000, 700_000, 800_000, 900_000,
+            ] {
+                let o = observation(now, 107.5);
+                assert_eq!(c.light_baseline(now, 107.5, 7.5, true, &o), None);
+            }
+            let (now, rtt, excess) = if paused {
+                (10_000_000, 107.5, 7.5)
+            } else {
+                (1_100_000, 120.0, 20.0)
+            };
+            let mut o = observation(now, rtt);
+            if paused {
+                o.positive_delivery_age_us = None;
+                o.delivered_bytes = 45_000; // unchanged cumulative count since 900 ms
+            }
+            assert_eq!(
+                c.light_baseline(now, rtt, excess, true, &o),
+                None,
+                "a growing queue or a discontinuous window cannot refresh the baseline: paused={paused}"
+            );
         }
-        let o = observation(1_100_000, 120.0);
-        let shift = c.light_baseline(1_100_000, 120.0, 20.0, true, &o);
-        assert_eq!(
-            shift, None,
-            "current excess rose to 20 ms; old half minima must not refresh: {shift:?}"
-        );
-    }
-
-    #[test]
-    fn a_light_window_must_not_be_completed_after_a_long_pause() {
-        let mut c = PathController::new(20_000_000, 20);
-        c.rate_bps = MIN_BPS;
-        for now in [
-            100_000, 200_000, 300_000, 400_000, 600_000, 700_000, 800_000, 900_000,
-        ] {
-            let o = observation(now, 107.5);
-            assert_eq!(c.light_baseline(now, 107.5, 7.5, true, &o), None);
-        }
-        let mut o = observation(10_000_000, 107.5);
-        o.positive_delivery_age_us = None;
-        o.delivered_bytes = 45_000; // Same cumulative delivered count as the last 900 ms sample.
-        let shift = c.light_baseline(10_000_000, 107.5, 7.5, true, &o);
-        assert_eq!(
-            shift, None,
-            "nine-second gap cannot certify a continuous 1 s window: {shift:?}"
-        );
     }
 
     #[test]

@@ -5,69 +5,28 @@ use std::{
     fs,
     io::{ErrorKind, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    path::Path,
+    process::Command,
     thread,
     time::{Duration, Instant},
 };
+#[path = "support/process.rs"]
+mod process;
+use process::{Process, port, ready, socket_fixture};
+
 const BIN: &str = env!("CARGO_BIN_EXE_braidpath");
 // Isolate independent multi-process topologies on small CI runners. Each
 // topology still exercises its original concurrent streams and lossy paths.
-static SOCKET_FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-fn socket_fixture() -> std::sync::MutexGuard<'static, ()> {
-    SOCKET_FIXTURE
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-}
 
-struct Process {
-    child: Child,
-    log: PathBuf,
-}
-impl Drop for Process {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 fn launch(args: &[&str], dir: &Path, name: &str) -> Process {
-    let log = dir.join(format!("{name}.log"));
-    let child = Command::new(BIN)
+    let mut command = Command::new(BIN);
+    command
         .env(
             "RUST_LOG",
             "braidpath=info,braidpath::runtime::tunnel::tcp=debug",
         )
-        .args(args)
-        .stdout(Stdio::null())
-        .stderr(fs::File::create(&log).unwrap())
-        .spawn()
-        .unwrap();
-    Process { child, log }
-}
-fn ready(p: &mut Process, text: &str) {
-    let start = Instant::now();
-    loop {
-        let log = fs::read_to_string(&p.log).unwrap();
-        if log.contains(text) {
-            return;
-        }
-        assert!(
-            p.child.try_wait().unwrap().is_none(),
-            "process exited: {log}"
-        );
-        assert!(
-            start.elapsed() < Duration::from_secs(12),
-            "not ready: {log}"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-fn port() -> String {
-    UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .to_string()
+        .args(args);
+    process::launch(command, dir, name)
 }
 fn tcp_port() -> String {
     TcpListener::bind("127.0.0.1:0")
@@ -115,17 +74,7 @@ impl Drop for Topology {
         // Close children before moving their open logs, including on Windows.
         self._processes.clear();
         if thread::panicking() || std::env::var_os("CI").is_some() {
-            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("local/test-failures");
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let destination = root.join(format!("tcp-{}-{stamp}", std::process::id()));
-            let _ = fs::create_dir_all(&root);
-            match fs::rename(self.dir.path(), &destination) {
-                Ok(()) => eprintln!("fixture evidence retained at {}", destination.display()),
-                Err(error) => eprintln!("could not retain fixture evidence: {error}"),
-            }
+            process::retain_failure(self.dir.path(), "tcp");
         }
     }
 }
