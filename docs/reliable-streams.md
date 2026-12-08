@@ -128,8 +128,8 @@ target sees.
 | Acknowledgment | Cumulative point, receive limit, total duplicate bytes, and up to 64 selective ranges. Sent after 16 segments or 2 ms, with ordinary ACKs spaced at least 4 ms. With at least 32 active streams in a session, this spacing rises to 16 ms for streams that have received at least 64 KiB in order. The first duplicate report is immediate; further duplicate reports use the current spacing while preserving the full duplicate count. FIN, zero-length probes, and a window opening by a quarter remain immediate. When the window holds more ranges, as under sustained loss, the frame describes the ranges holding the most recently stored data first (a repair that filled an old hole, then the newest data), as TCP SACK does; describing only the lowest ranges let data above them reach its loss deadline although it had arrived. |
 | Loss | A segment is lost when older than the reorder threshold and a later transmission was delivered, or older than 1.5 thresholds without that evidence. The threshold uses the larger of the actual admitting path's QUIC RTT and the largest of that path's recent stream RTT samples (including acknowledgment return delay), times a reorder factor of 1.25–2. QUIC's estimate already carries the path's variance; the stream's own first-sample variance bound (three RTTs) is not applied per path, so a new stream does not wait three RTTs to repair its first loss. Only acknowledgments of a newer original on each path can update that path's RTT; a later SACK of older, previously omitted data releases bytes without replacing a newer sample. Timing starts at admission, excluding the local queue. Before admission is known, the conservative aggregate RTT estimate remains in use. |
 | Backoff | Only a retransmission with no acknowledgment progress since its previous attempt backs off (1.5× per stall, bounded). Random loss with live acknowledgments is repaired at the threshold pace. |
-| Head-of-line repair | The repair of the segment at the cumulative point is followed by one extra copy once the repair is admitted (see below), so one further loss does not hold every later byte for another loss threshold. |
-| Spurious repair | A rise in the peer's duplicate count raises the reorder factor by 25%, up to 2; progress decays it toward 1.25. Duplicates explained by the sender's own extra copies (tail probes and head-of-line copies, at most two segments' worth outstanding) do not count. |
+| Head-of-line repair | A DATAGRAM repair of the segment at the cumulative point is followed by one extra copy once the repair is admitted (see below). Native streams use the separate bounded cross-path rescue policy described below. |
+| Spurious repair | A rise in the peer's duplicate count raises the reorder factor by 25%, up to 2; progress decays it toward 1.25. Duplicates explained by admitted tail probes and head copies do not count. The unused duplicate-byte allowance is capped at three native segments (96 KiB); it is credited on admission and consumed by duplicate reports. |
 | Local drop | Each stream original carries a hold through the sender queue. If it leaves without Quinn admission (expiry, queue rejection, API error) the stream retransmits it at once instead of waiting for loss detection. |
 | Local backlog | Stream bytes waiting for admission are capped at half the admission lifetime of the measured admission rate, between 8 and 56 records, so stream data does not age out of the adaptive 20 ms sender lifetime. |
 | Windows | 256 KiB initial, then the receiver advertises its share of a 32 MiB host receive budget among streams retaining bytes, between 256 KiB and 32 MiB per stream. Idle streams do not dilute that window. Out-of-order data that continues a held range extends it, so an acknowledgment walks the holes rather than every segment. The sender reads from its local socket only up to the peer limit plus 256 KiB. |
@@ -182,11 +182,30 @@ brakes therefore do not require a tiny sending allowance to build a new bulk
 delivery sample before the path can participate again.
 ACKs and small status records do not consume that bulk reactivation opportunity.
 
-A bulk stream with later SACKed data can send one extra copy of its persistent
-head hole after a quarter of its path RTT (10–50 ms). A newer cumulative ACK
-cancels the copy, and each stream allows at most one such probe per RTT. This
-does not declare loss or move the original loss timer; a dropped probe leaves
-ordinary recovery live. Existing admission and memory budgets also cover it.
+A bulk stream carried by DATAGRAMs with later SACKed data can send one extra
+copy of its persistent head hole after a quarter of its path RTT (10–50 ms).
+A newer cumulative ACK cancels the copy, and each stream allows at most one
+such probe per RTT. This does not declare loss or move the original loss
+timer; a dropped probe leaves ordinary recovery live. Existing admission and
+memory budgets also cover it.
+
+A native stream keeps recovery with its original QUIC carrier while that path
+remains reachable. A head segment overtaken by newer acknowledged data, or a
+stalled final flight of at most two segments with a sibling path, can request
+a bounded rescue copy on another path. Its deadline includes the native RTT
+and the expected acknowledgment delay recorded at writer handoff, followed by
+settling and per-stream spacing. Normal cross-path reordering alone is not a
+loss declaration.
+
+While the original native carrier owns recovery, the same unacknowledged head
+gets at most three rescue attempts. A locally discarded attempt still consumes
+that budget; a retry must pass the existing timing and admission gates. An
+admitted copy can be retried after its acknowledgment wait expires. The native
+writer suppresses speculative rescue when no sibling passes its loss check,
+and a blocked rescue leaves other flows eligible. A cumulative acknowledgment
+cancels pending work. Native carrier recovery continues after the rescue budget
+is exhausted; path failure still uses the existing aggregate recovery path.
+Ambiguous acknowledgments after a rescue do not become fresh stream RTT samples.
 
 Ordinary ordered UDP also uses this probe when at most 64 KiB remains
 outstanding and a single selective ACK newly covers three later DATAGRAM
@@ -347,12 +366,12 @@ receiver-window and native congestion constraints. `tcp_streams.tail_probes_queu
 counts successful local queue entries, also included in retransmission totals;
 it does not claim native admission or prove which copy caused acknowledgment.
 
-### Head-of-line repair copy
+### DATAGRAM head-of-line repair copy
 
 Every byte the receiver holds above a hole waits for that hole's repair. Under
 random loss the repair itself can be lost, and the hole then lasts a further loss
 threshold (with stall backoff), during which the receiver releases nothing. When
-the sender retransmits the segment at the cumulative acknowledgment point, it
+the DATAGRAM sender retransmits the segment at the cumulative acknowledgment point, it
 therefore queues one additional copy of it, after the repair's own admission has
 timed it. Like the tail probe, the copy is not a loss declaration: it keeps the
 repair's loss clock, route and backoff evidence, its local drop does not mark the

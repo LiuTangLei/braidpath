@@ -10,7 +10,7 @@ BraidPath is a Rust multipath transport project combining **forward error correc
 
 “Braid” means weaving several imperfect paths into a more resilient connection.
 
-> **BraidPath 0.7.5** improves ordinary SOCKS5 UDP burst handling and uses observed client latency to select and retain relay paths. See the [release notes](docs/releases/v0.7.5.md).
+> **BraidPath 0.7.6 release candidate** reduces native path-scheduling allocations, adds bounded recovery for stalled native stream heads, and improves qualified TCP pacing recovery. Final combined-build acceptance is in progress; see the [candidate release notes](docs/releases/v0.7.6.md).
 
 Each selected exit provides a local SOCKS5 listener, with four cooperating paths by default. Configure [proxy and distributed-server mode](docs/mesh.md), then select the [traffic policy](docs/runtime.md#traffic-modes) for the workload.
 

@@ -1,6 +1,8 @@
-// Run the vendored assembler's own unit/security regressions under the main
-// project's normal `cargo test --all-targets`, including our backlog regression.
+// Run the vendored assembler and pacer's own regressions under the main
+// project's normal `cargo test --all-targets`, including on release CI targets.
 #![allow(dead_code)]
+
+use std::time::{Duration, Instant};
 
 // Preserve upstream's Rust 2021 formatting and nested-if style verbatim.
 #[rustfmt::skip]
@@ -14,3 +16,8 @@ mod range_set {
 #[rustfmt::skip]
 #[path = "../vendor/quinn-proto/src/connection/assembler.rs"]
 mod assembler;
+
+#[rustfmt::skip]
+#[allow(clippy::collapsible_if)]
+#[path = "../vendor/quinn-proto/src/connection/pacing.rs"]
+mod pacing;
