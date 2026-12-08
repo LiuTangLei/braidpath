@@ -683,6 +683,19 @@ impl Connection {
             .stream_send_buffer_bytes()
     }
 
+    /// Unpacketized STREAM bytes, packet bytes in flight, cwnd and MTU under one lock.
+    /// Omits the selective-ACK scan needed by the full delivery-backlog snapshot.
+    pub fn stream_send_admission(&self) -> (u64, u64, u64, u16) {
+        let state = self.0.state.lock("stream_send_admission");
+        let (_, unsent) = state.inner.stream_send_buffer_bytes();
+        (
+            unsent,
+            state.inner.bytes_in_flight(),
+            state.inner.congestion_state().window(),
+            state.inner.current_mtu(),
+        )
+    }
+
     /// Retained and unsent STREAM bytes, then retained and retransmit bytes on the reserved stream.
     pub fn stream_send_buffer_snapshot(&self) -> (u64, u64, u64, u64) {
         let state = self.0.state.lock("stream_send_buffer_snapshot");

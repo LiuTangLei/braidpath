@@ -1441,14 +1441,35 @@ pub(super) struct WritePart {
 
 type Refunds = [AtomicUsize; super::MAX_PATHS];
 
+/// One mixed part stays counted both in its channel and while its writer owns it.
+/// The token is never cloned; dropping its sole owner returns exactly its charge.
+struct QueuedPart {
+    counter: Arc<AtomicUsize>,
+    bytes: usize,
+}
+impl QueuedPart {
+    fn new(counter: Arc<AtomicUsize>, bytes: usize) -> Self {
+        counter.fetch_add(bytes, Ordering::AcqRel);
+        Self { counter, bytes }
+    }
+}
+impl Drop for QueuedPart {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
 struct Reservation {
     refunds: Arc<Refunds>,
     ready: Arc<Notify>,
     group: usize,
     cost: usize,
+    queued: Option<QueuedPart>,
 }
 impl Drop for Reservation {
     fn drop(&mut self) {
+        // Release held bytes before waking a sender that may immediately retry.
+        drop(self.queued.take());
         if self.cost != 0 {
             self.refunds[self.group].fetch_add(self.cost, Ordering::Relaxed);
         }
@@ -1910,18 +1931,58 @@ pub(super) fn drain(
 // One H3 DATA fragment fits even the minimum sender bucket. H3 boundaries
 // are independent of the application record decoded from the response body.
 const PART_BYTES: usize = 2048;
+const MIN_PART_BYTES: usize = 64;
 const H3_PART_ALLOWANCE: usize = 16;
 pub(super) const MIXED_SEND_WINDOW: u64 = 1024 * 1024;
 const PART_WIRE_BYTES: usize = wire_cost(PART_BYTES + H3_PART_ALLOWANCE);
 
 fn mixed_unsent_runway(service_bytes_per_ms: u64) -> u64 {
-    service_bytes_per_ms
-        .saturating_mul(10)
-        .clamp(2 * PART_BYTES as u64, 32 * PART_BYTES as u64)
+    // Leave most of the Game deadline outside native STREAM storage. The tiny
+    // floor preserves low-rate progress; it is not a hard 2 ms latency promise.
+    service_bytes_per_ms.saturating_mul(2).clamp(
+        (MIN_PART_BYTES + H3_PART_ALLOWANCE) as u64,
+        32 * PART_BYTES as u64,
+    )
+}
+
+fn mixed_part_bytes(
+    remaining: usize,
+    service_bytes_per_ms: u64,
+    queued: u64,
+    unsent: u64,
+    in_flight: u64,
+    cwnd: u64,
+    mtu: u16,
+) -> usize {
+    let pending = unsent.saturating_add(queued);
+    let queue_room = mixed_unsent_runway(service_bytes_per_ms).saturating_sub(pending);
+    // Reserve at most one quarter of current cwnd at native admission. This
+    // soft headroom can reduce throughput and does not guarantee Game latency.
+    // Convert packet-byte room using the shared wire-cost estimate. Actual
+    // packet boundaries, retransmissions and concurrent Game traffic still
+    // share Quinn's real congestion window.
+    let reserve = (2 * u64::from(mtu) + 1).min(cwnd / 4);
+    let wire_room = cwnd.saturating_sub(reserve).saturating_sub(in_flight);
+    let packet = (PACKET_PAYLOAD + PACKET_ALLOWANCE) as u64;
+    let payload_room = (wire_room / packet) * PACKET_PAYLOAD as u64
+        + (wire_room % packet).saturating_sub(PACKET_ALLOWANCE as u64);
+    let flight_room = payload_room.saturating_sub(pending);
+    let count = remaining.min(
+        queue_room
+            .min(flight_room)
+            .saturating_sub(H3_PART_ALLOWANCE as u64)
+            .min(PART_BYTES as u64) as usize,
+    );
+    if count < remaining.min(MIN_PART_BYTES) {
+        0
+    } else {
+        count
+    }
 }
 
 struct PathPace {
     connection: usize,
+    queued: Arc<AtomicUsize>,
     credit: outbound::Pacer,
     sampled_us: u64,
     packets: u64,
@@ -1939,6 +2000,7 @@ impl PathPace {
         credit.set_rate(now_us, credit.rate());
         Self {
             connection,
+            queued: Arc::new(AtomicUsize::new(0)),
             credit,
             sampled_us: now_us,
             packets: 0,
@@ -1987,6 +2049,7 @@ impl PathPace {
         };
         Self {
             connection,
+            queued: Arc::new(AtomicUsize::new(0)),
             credit,
             sampled_us: now_us,
             packets: stats.path.sent_packets,
@@ -2116,6 +2179,13 @@ pub(super) struct MixedWrites {
 }
 
 impl MixedWrites {
+    fn queued_bytes(&self, path: &OutPath) -> u64 {
+        self.path_pace[usize::from(path.id)]
+            .as_ref()
+            .filter(|pace| pace.connection == path.conn.stable_id())
+            .map_or(0, |pace| pace.queued.load(Ordering::Acquire) as u64)
+    }
+
     pub fn path_pace_bps(&self, id: u8, connection: usize) -> Option<u64> {
         self.path_pace[usize::from(id)]
             .as_ref()
@@ -2209,9 +2279,9 @@ impl MixedWrites {
                 {
                     continue;
                 }
+                let staged = self.queued_bytes(path);
                 let (retained, unsent) = path.conn.stream_send_buffer_bytes();
-                let queued = retained
-                    + ((writer.tx.max_capacity() - writer.tx.capacity()) * PART_BYTES) as u64;
+                let queued = retained.saturating_add(staged);
                 let cold = writer.written_bytes() < COLD_BULK_MIN_BYTES
                     && unsent <= SLOW_PATH_BACKLOG_THRESHOLD;
                 let rank = path_completion_rank(
@@ -2268,8 +2338,6 @@ impl MixedWrites {
             if !writer.reachable.load(Ordering::Acquire) {
                 continue;
             }
-            // Sample existing queued parts before reserving this turn's slot.
-            let staged = ((writer.tx.max_capacity() - writer.tx.capacity()) * PART_BYTES) as u64;
             let Ok(permit) = writer.tx.try_reserve() else {
                 continue;
             };
@@ -2311,20 +2379,7 @@ impl MixedWrites {
             else {
                 continue;
             };
-            let count = bytes.len().min(PART_BYTES);
-            let cost = wire_cost(count + H3_PART_ALLOWANCE);
-            let reserve = super::GAME_PACKET_RESERVE;
             let group = usize::from(path.group);
-            let group_reserve = if Some(path.group) == reserved_group {
-                feedback_reserve.max(reserve)
-            } else {
-                reserve
-            };
-            if !pacer.available(cost + reserve.max(feedback_reserve))
-                || !groups[group].available(cost + group_reserve)
-            {
-                continue;
-            }
             let ceiling = pacer.rate().min(groups[group].rate());
             let slot = &mut self.path_pace[id];
             if slot
@@ -2345,18 +2400,30 @@ impl MixedWrites {
             let path_pace = slot.as_mut().expect("path pacer");
             path_pace.observe(&path.conn, now_us, ceiling);
             writer.set_loss_permille(path_pace.loss_permille);
-            let runway = mixed_unsent_runway(self.mixed_path_service(path));
-            let (_, unsent) = path.conn.stream_send_buffer_bytes();
-            if unsent.saturating_add(staged).saturating_add(count as u64) > runway {
-                // Retained bytes already in flight keep their existing window.
-                // Keep partial records on their owner and try the next path;
-                // queue ownership is unchanged and no pacing credit is spent.
-                // One part already taken by the writer can still join Quinn;
-                // the channel bounds that race to one part plus H3 framing.
+            let service = self.mixed_path_service(path);
+            // Read our token first: a concurrent H3 handoff can then only count
+            // bytes twice, never miss them in both this count and Quinn's snapshot.
+            let staged = self.queued_bytes(path);
+            let (unsent, in_flight, cwnd, mtu) = path.conn.stream_send_admission();
+            let count =
+                mixed_part_bytes(bytes.len(), service, staged, unsent, in_flight, cwnd, mtu);
+            if count == 0 {
+                continue;
+            }
+            let cost = wire_cost(count + H3_PART_ALLOWANCE);
+            let reserve = super::GAME_PACKET_RESERVE;
+            let group_reserve = if Some(path.group) == reserved_group {
+                feedback_reserve.max(reserve)
+            } else {
+                reserve
+            };
+            if !pacer.available(cost + reserve.max(feedback_reserve))
+                || !groups[group].available(cost + group_reserve)
+            {
                 continue;
             }
             let path_pace = self.path_pace[id].as_mut().expect("path pacer");
-            // Charge actual QUIC STREAM packet overhead on the per-path mixed
+            // Estimate QUIC STREAM packet overhead on the per-path mixed
             // pacer while keeping the conservative wire allowance on shared caps.
             let pace_cost = count + H3_PART_ALLOWANCE + count.div_ceil(1200) * 48;
             if !path_pace.credit.available(pace_cost) {
@@ -2370,9 +2437,8 @@ impl MixedWrites {
                 let pending = queue.pop(false).expect("native queue front");
                 let rtt = path.conn.rtt_hint();
                 let expected_rtt = if active_native >= 2 {
+                    let staged = self.queued_bytes(path);
                     let (retained, _) = path.conn.stream_send_buffer_bytes();
-                    let staged =
-                        ((writer.tx.max_capacity() - writer.tx.capacity()) * PART_BYTES) as u64;
                     let full_queued = retained
                         .saturating_add(staged)
                         .saturating_add(pending.data.len() as u64);
@@ -2407,6 +2473,14 @@ impl MixedWrites {
                     ready: self.ready.clone(),
                     group,
                     cost,
+                    queued: Some(QueuedPart::new(
+                        self.path_pace[id]
+                            .as_ref()
+                            .expect("path pacer")
+                            .queued
+                            .clone(),
+                        count + H3_PART_ALLOWANCE,
+                    )),
                 }),
             });
             *cursor = (i + 1) % paths.len();
@@ -3462,7 +3536,7 @@ mod tests {
         let mut queue = outbound::Queue::default();
         let mut writes = MixedWrites::default();
         let mut cursor = 0;
-        let cost = wire_cost(PART_BYTES + H3_PART_ALLOWANCE);
+        let cost = wire_cost(MIN_PART_BYTES + H3_PART_ALLOWANCE);
         let reserve = super::super::GAME_PACKET_RESERVE;
         let mut pacer = outbound::Pacer::new(64_000, cost + reserve);
         let mut groups = std::array::from_fn(|_| outbound::Pacer::new(64_000, cost + reserve));
@@ -3513,14 +3587,52 @@ mod tests {
         assert_eq!(queue.len(), 1);
         assert!(pacer.available(reserve) && groups[group].available(reserve));
         assert!(!pacer.available(reserve + 1) && !groups[group].available(reserve + 1));
-        drop(reader.rx.try_recv().unwrap());
+        assert_eq!(writes.queued_bytes(&paths[0]), 80);
+        let part = reader.rx.try_recv().unwrap();
+        assert_eq!(part.data.len(), MIN_PART_BYTES);
+        assert!(reader.rx.is_empty());
+        assert_eq!(
+            writes.queued_bytes(&paths[0]),
+            80,
+            "writer-held part stays charged"
+        );
+        let partial = writes.partial[0].clone();
+        let written = paths[0].native_return.as_ref().unwrap().written_bytes();
+        pacer.refill(3_000_000);
+        groups[group].refill(3_000_000);
+        writes.drain(
+            &mut queue,
+            &paths,
+            0,
+            &mut cursor,
+            &mut pacer,
+            &mut groups,
+            3_000_000,
+            0,
+            None,
+        );
+        assert!(
+            reader.rx.is_empty(),
+            "held bytes block even with an empty channel and credit"
+        );
+        assert_eq!(writes.partial[0], partial);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(
+            paths[0].native_return.as_ref().unwrap().written_bytes(),
+            written
+        );
+        assert!(pacer.available(cost + reserve) && groups[group].available(cost + reserve));
+        drop(part);
+        assert_eq!(writes.queued_bytes(&paths[0]), 0);
+        assert_eq!(writes.refunds[group].load(Ordering::Relaxed), cost);
         writes.refund(&mut pacer, &mut groups);
         writes.refund(&mut pacer, &mut groups);
+        assert_eq!(writes.refunds[group].load(Ordering::Relaxed), 0);
         assert!(pacer.available(cost + reserve) && groups[group].available(cost + reserve));
         // Simulate a new path generation, which owns no partially assigned record.
         writes.partial[0] = None;
         let mut received = Vec::new();
-        let mut written_at = 2_000_000;
+        let mut written_at = 3_000_000;
         loop {
             written_at += 1_000_000;
             pacer.refill(written_at);
@@ -3539,8 +3651,20 @@ mod tests {
             let mut part = reader.rx.try_recv().unwrap();
             assert_eq!(part.start.is_some(), received.is_empty());
             part.reservation.as_mut().unwrap().cost = 0;
+            assert_eq!(
+                writes.queued_bytes(&paths[0]),
+                (part.data.len() + H3_PART_ALLOWANCE) as u64
+            );
             received.extend_from_slice(&part.data);
-            if part.last {
+            let last = part.last;
+            drop(part);
+            assert_eq!(writes.queued_bytes(&paths[0]), 0);
+            assert_eq!(
+                writes.refunds[group].load(Ordering::Relaxed),
+                0,
+                "started part is never refunded"
+            );
+            if last {
                 break;
             }
         }
@@ -3552,6 +3676,428 @@ mod tests {
         assert_eq!(received.len(), record.len());
         writes.refund(&mut pacer, &mut groups);
         assert!(!pacer.available(cost + reserve));
+    }
+
+    #[test]
+    fn mixed_admission_respects_small_parts_short_tails_and_packet_units() {
+        assert_eq!(mixed_part_bytes(PART_BYTES, 1, 0, 0, 0, 4800, 1200), 64);
+        assert_eq!(mixed_part_bytes(17, 1, 0, 0, 0, 4800, 1200), 17);
+        assert_eq!(mixed_part_bytes(PART_BYTES, 1, 1, 0, 0, 4800, 1200), 0);
+        // At a four-MTU cwnd the reserve is capped at one quarter. The last
+        // 160 packet bytes cover 64 payload + 16 H3 + 80 wire allowance exactly.
+        assert_eq!(
+            mixed_part_bytes(PART_BYTES, 10_000, 0, 0, 3440, 4800, 1200),
+            64
+        );
+        assert_eq!(
+            mixed_part_bytes(PART_BYTES, 10_000, 0, 0, 3441, 4800, 1200),
+            0
+        );
+        assert_eq!(
+            mixed_part_bytes(PART_BYTES, 10_000, 0, 0, 4800, 4800, 1200),
+            0
+        );
+        for wire_room in 0..=3600 {
+            let count = mixed_part_bytes(PART_BYTES, 10_000, 17, 31, 3600 - wire_room, 4800, 1200);
+            if count != 0 {
+                assert!(count >= MIN_PART_BYTES);
+                assert!(wire_cost(17 + 31 + count + H3_PART_ALLOWANCE) as u64 <= wire_room);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn mixed_active_writer_completion_failure_and_cancellation_release_only_their_generation()
+    {
+        use std::time::Duration;
+
+        struct HeldWrite {
+            started: mpsc::UnboundedSender<()>,
+            results: mpsc::UnboundedReceiver<bool>,
+        }
+        impl NativeWrite for HeldWrite {
+            async fn send_part(&mut self, _: Bytes) -> bool {
+                self.started.send(()).unwrap();
+                self.results.recv().await.unwrap_or(false)
+            }
+        }
+        // Control the NativeWrite await boundary, while running the production
+        // write_parts loop. This does not substitute fabricated Quinn backlog.
+        for outcome in [Some(true), Some(false), None] {
+            let pair = super::super::sender_ready_tests::Pair::connect().await;
+            let path = pair.path();
+            let (writer, reader) = mixed_channel();
+            let mut pace = PathPace::new(path.conn.stable_id(), 0, 64_000);
+            let held = pace.queued.clone();
+            let refunds = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+            let ready = Arc::new(Notify::new());
+            let cost = wire_cost(MIN_PART_BYTES + H3_PART_ALLOWANCE);
+            let part = |first: bool| WritePart {
+                data: Bytes::from(vec![7; MIN_PART_BYTES]),
+                start: first.then_some(Flight {
+                    hold: None,
+                    written: false,
+                }),
+                last: !first,
+                reservation: Some(Reservation {
+                    refunds: refunds.clone(),
+                    ready: ready.clone(),
+                    group: 0,
+                    cost,
+                    queued: Some(QueuedPart::new(
+                        held.clone(),
+                        MIN_PART_BYTES + H3_PART_ALLOWANCE,
+                    )),
+                }),
+            };
+            writer.tx.send(part(true)).await.ok().unwrap();
+            let (started, mut starts) = mpsc::unbounded_channel();
+            let (results, outcomes) = mpsc::unbounded_channel();
+            let task = tokio::spawn(write_parts(
+                path.conn.clone(),
+                HeldWrite {
+                    started,
+                    results: outcomes,
+                },
+                reader,
+                b"fixture send failed",
+            ));
+            tokio::time::timeout(Duration::from_secs(3), starts.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                held.load(Ordering::Acquire),
+                80,
+                "active writer retains its charge"
+            );
+            assert_eq!(path.conn.stream_send_buffer_bytes().1, 0);
+            writer.tx.send(part(false)).await.ok().unwrap();
+            assert_eq!(
+                held.load(Ordering::Acquire),
+                160,
+                "held and queued parts both count"
+            );
+            // Replacing a PathPace creates an independent counter. Old writers
+            // must release their own generation even after its slot is replaced.
+            pace = PathPace::new(path.conn.stable_id().wrapping_add(1), 0, 64_000);
+            let next_generation = QueuedPart::new(pace.queued.clone(), 96);
+            if let Some(success) = outcome {
+                results.send(success).unwrap();
+                if success {
+                    tokio::time::timeout(Duration::from_secs(3), starts.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        held.load(Ordering::Acquire),
+                        80,
+                        "completed first part releases once"
+                    );
+                    task.abort();
+                    assert!(task.await.unwrap_err().is_cancelled());
+                } else {
+                    tokio::time::timeout(Duration::from_secs(3), task)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                }
+            } else {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            }
+            assert_eq!(held.load(Ordering::Acquire), 0);
+            assert_eq!(
+                refunds[0].swap(0, Ordering::Relaxed),
+                if outcome == Some(true) { 0 } else { cost }
+            );
+            assert_eq!(refunds[0].load(Ordering::Relaxed), 0);
+            assert_eq!(pace.queued.load(Ordering::Acquire), 96);
+            drop(next_generation);
+            assert_eq!(pace.queued.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn mixed_in_flight_blocks_until_real_ack_releases_room() {
+        use super::super::{capacity_probe, quality, transport, writer};
+        use std::{net::SocketAddr, sync::Mutex, time::Duration};
+        use tokio::{net::UdpSocket, sync::oneshot, time::timeout};
+
+        let temp = tempfile::tempdir().unwrap();
+        let identity = temp.path().join("identity");
+        transport::initialize(&identity, "localhost").unwrap();
+        let server = transport::server(
+            "127.0.0.1:0".parse().unwrap(),
+            &identity.join("cert.pem"),
+            &identity.join("key.pem"),
+            transport::Congestion::Bbr,
+        )
+        .unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let (command, mut commands) = mpsc::channel::<(bool, oneshot::Sender<usize>)>(1);
+        let proxy = tokio::spawn(async move {
+            let mut forward = true;
+            let mut peer: Option<SocketAddr> = None;
+            let mut held: Vec<Vec<u8>> = Vec::new();
+            let mut buffer = vec![0; 65_536];
+            loop {
+                tokio::select! {
+                    command = commands.recv() => {
+                        let Some((allow, confirmed)) = command else { break };
+                        forward = allow;
+                        let count = held.len();
+                        if forward {
+                            for packet in held.drain(..) {
+                                relay.send_to(&packet, peer.unwrap()).await.unwrap();
+                            }
+                        }
+                        let _ = confirmed.send(count);
+                    }
+                    packet = relay.recv_from(&mut buffer) => {
+                        let (length, source) = packet.unwrap();
+                        if source == server_addr {
+                            if forward {
+                                relay.send_to(&buffer[..length], peer.unwrap()).await.unwrap();
+                            } else {
+                                assert!(held.len() < 128, "bounded ACK relay queue");
+                                held.push(buffer[..length].to_vec());
+                            }
+                        } else {
+                            peer = Some(source);
+                            relay.send_to(&buffer[..length], server_addr).await.unwrap();
+                        }
+                    }
+                }
+            }
+        });
+        // The deployed BBR default starts at 200 MTUs. Use a small, explicit
+        // real BBR window here so the ACK hold needs at most 64 local datagrams.
+        let mut roots = rustls::RootCertStore::empty();
+        for certificate in transport::certificates(&identity.join("cert.pem")).unwrap() {
+            roots.add(certificate).unwrap();
+        }
+        let mut tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut config = quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+        ));
+        let mut bbr = quinn::congestion::BbrConfig::default();
+        bbr.initial_window(12_000);
+        let mut transport_config = transport::config(transport::Congestion::Bbr);
+        transport_config.congestion_controller_factory(Arc::new(bbr));
+        transport_config.datagram_send_buffer_size(transport::MAX_DATAGRAM_SEND_BUFFER_BYTES);
+        config.transport_config(Arc::new(transport_config));
+        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client.set_default_client_config(config);
+        let (outgoing, incoming) = timeout(Duration::from_secs(3), async {
+            tokio::join!(client.connect(relay_addr, "localhost").unwrap(), async {
+                server.accept().await.unwrap().await
+            })
+        })
+        .await
+        .expect("relay handshake");
+        let outgoing = outgoing.unwrap();
+        let incoming = incoming.unwrap();
+        // Application traffic proves both handshake directions work before
+        // the relay explicitly acknowledges that server-to-client traffic is held.
+        outgoing
+            .send_datagram(Bytes::from_static(b"ready"))
+            .unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(3), incoming.read_datagram())
+                .await
+                .unwrap()
+                .unwrap(),
+            b"ready"[..]
+        );
+        incoming
+            .send_datagram(Bytes::from_static(b"ready"))
+            .unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(3), outgoing.read_datagram())
+                .await
+                .unwrap()
+                .unwrap(),
+            b"ready"[..]
+        );
+        timeout(Duration::from_secs(3), async {
+            let mut tick = tokio::time::interval(Duration::from_millis(1));
+            while outgoing.stream_send_admission().1 != 0 {
+                tick.tick().await;
+            }
+        })
+        .await
+        .expect("handshake traffic acknowledged");
+        let (confirmed, holding) = oneshot::channel();
+        command.send((false, confirmed)).await.unwrap();
+        timeout(Duration::from_secs(3), holding)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (native, mut reader) = mixed_channel();
+        let paths = [OutPath {
+            native_return: Some(native),
+            native_udp: None,
+            id: 0,
+            group: 2,
+            conn: outgoing.clone(),
+            writer: writer::Writer::spawn(&outgoing, None),
+            stream: 0,
+            stream_payload: super::super::MAX_PAYLOAD,
+            quality: Arc::new(Mutex::new(quality::State::new(7))),
+            capacity_probe: Arc::new(Mutex::new(capacity_probe::State::new(7))),
+            capacity_probe_enabled: false,
+            epoch: Instant::now(),
+            probe_reply: Arc::new(Mutex::new(None)),
+        }];
+        let mut queue = outbound::Queue::default();
+        queue
+            .push(outbound::Pending {
+                game_datagram: false,
+                data: encoded(),
+                created: Instant::now(),
+                record_id: Some(42),
+                flow: Some(stream::data_flow(17)),
+                block: None,
+                small: false,
+                hold: None,
+            })
+            .ok()
+            .unwrap();
+        let mut writes = MixedWrites::default();
+        let mut cursor = 0;
+        let cap = PART_WIRE_BYTES + super::super::GAME_PACKET_RESERVE;
+        let mut pacer = outbound::Pacer::new(100_000_000, cap);
+        let mut groups = std::array::from_fn(|_| outbound::Pacer::new(100_000_000, cap));
+        writes.path_pace[0] = Some(PathPace::new(outgoing.stable_id(), 0, 20_000_000));
+
+        // Fill real packet flight with unreliable DATAGRAMs. No STREAM storage
+        // is involved, so an unsent-only gate would incorrectly admit native data.
+        let (_, _, cwnd, mtu) = outgoing.stream_send_admission();
+        let packets = ((cwnd + 2 * u64::from(mtu)) / 1000 + 4) as usize;
+        eprintln!("ACK fixture: cwnd={cwnd}, mtu={mtu}, packets={packets}");
+        assert!(
+            packets <= 64,
+            "bounded initial-window fixture: cwnd={cwnd}, mtu={mtu}, packets={packets}"
+        );
+        for _ in 0..packets {
+            outgoing.send_datagram(Bytes::from(vec![7; 1000])).unwrap();
+        }
+        let blocked = timeout(Duration::from_secs(3), async {
+            let mut tick = tokio::time::interval(Duration::from_millis(1));
+            loop {
+                tick.tick().await;
+                let (unsent, flight, cwnd, mtu) = outgoing.stream_send_admission();
+                if mixed_part_bytes(PART_BYTES, 2500, 0, unsent, flight, cwnd, mtu) == 0 {
+                    break (unsent, flight, cwnd, mtu);
+                }
+            }
+        })
+        .await
+        .expect("real unacknowledged packet flight blocks native admission");
+        assert_eq!(blocked.0, 0);
+        assert!(blocked.1 > 0);
+        assert!(mixed_part_bytes(PART_BYTES, 2500, 0, 0, 0, blocked.2, blocked.3) > 0);
+        pacer.refill(1_000_000);
+        for group in &mut groups {
+            group.refill(1_000_000);
+        }
+        writes.drain(
+            &mut queue,
+            &paths,
+            0,
+            &mut cursor,
+            &mut pacer,
+            &mut groups,
+            1_000_000,
+            0,
+            None,
+        );
+        assert!(reader.rx.is_empty());
+        assert!(writes.partial[0].is_none());
+        assert_eq!(queue.len(), 1);
+        assert_eq!(writes.queued_bytes(&paths[0]), 0);
+        assert_eq!(paths[0].native_return.as_ref().unwrap().written_bytes(), 0);
+        assert!(pacer.available(cap) && groups[2].available(cap));
+        // Sending a packet does not imply that its peer ACK has reached the
+        // relay yet. Wait for explicit capture before releasing the hold.
+        timeout(Duration::from_secs(3), async {
+            let mut tick = tokio::time::interval(Duration::from_millis(1));
+            loop {
+                let (confirmed, captured) = oneshot::channel();
+                command.send((false, confirmed)).await.unwrap();
+                if captured.await.unwrap() != 0 {
+                    break;
+                }
+                tick.tick().await;
+            }
+        })
+        .await
+        .expect("relay captures peer traffic before release");
+        let acks = outgoing.stats().frame_rx.acks;
+        let (confirmed, released) = oneshot::channel();
+        command.send((true, confirmed)).await.unwrap();
+        let held = timeout(Duration::from_secs(3), released)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            held > 0,
+            "the relay releases real peer packets, not fabricated ACK state"
+        );
+        let part = timeout(Duration::from_secs(3), async {
+            let mut tick = tokio::time::interval(Duration::from_millis(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut now_us = 1_001_000;
+            loop {
+                tick.tick().await;
+                pacer.refill(now_us);
+                for group in &mut groups {
+                    group.refill(now_us);
+                }
+                writes.drain(
+                    &mut queue,
+                    &paths,
+                    0,
+                    &mut cursor,
+                    &mut pacer,
+                    &mut groups,
+                    now_us,
+                    0,
+                    None,
+                );
+                if let Ok(part) = reader.rx.try_recv() {
+                    break part;
+                }
+                assert!(writes.partial[0].is_none() && queue.len() == 1);
+                assert!(pacer.available(cap) && groups[2].available(cap));
+                now_us += 1000;
+            }
+        })
+        .await
+        .expect("ACK progress and the 1 ms fallback restore native admission");
+        assert!(outgoing.stats().frame_rx.acks > acks);
+        assert!(part.start.is_some());
+        assert_eq!(part.data, encoded().slice(..part.data.len()));
+        assert_eq!(
+            writes.queued_bytes(&paths[0]),
+            (part.data.len() + H3_PART_ALLOWANCE) as u64
+        );
+        let cost = wire_cost(part.data.len() + H3_PART_ALLOWANCE);
+        drop(part);
+        assert_eq!(writes.queued_bytes(&paths[0]), 0);
+        assert_eq!(writes.refunds[2].load(Ordering::Relaxed), cost);
+        writes.refund(&mut pacer, &mut groups);
+        writes.refund(&mut pacer, &mut groups);
+        assert!(pacer.available(cap) && groups[2].available(cap));
+        proxy.abort();
+        assert!(proxy.await.unwrap_err().is_cancelled());
     }
 
     async fn fill_real_stream_unsent(conn: &quinn::Connection) -> Vec<quinn::SendStream> {
@@ -3752,32 +4298,52 @@ mod tests {
             .await
             .expect("STREAM packetization wakes the mixed sender without its timer");
 
-            pacer.refill(1_008_000);
-            for group in &mut groups {
-                group.refill(1_008_000);
-            }
-            writes.drain(
-                &mut queue,
-                &paths[..1],
-                0,
-                &mut cursor,
-                &mut pacer,
-                &mut groups,
-                1_008_000,
-                0,
-                None,
-            );
-            let resumed = readers[0].rx.try_recv().expect("native partial resumes");
+            // Packetization releases unsent room, but packet bytes may remain
+            // in flight until real ACKs arrive. Exercise the existing 1 ms
+            // fallback while preserving the same partial and credit on refusal.
+            let resumed = tokio::time::timeout(Duration::from_secs(3), async {
+                let mut tick = tokio::time::interval(Duration::from_millis(1));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut now_us = 1_008_000;
+                loop {
+                    tick.tick().await;
+                    pacer.refill(now_us);
+                    for group in &mut groups {
+                        group.refill(now_us);
+                    }
+                    writes.drain(
+                        &mut queue,
+                        &paths[..1],
+                        0,
+                        &mut cursor,
+                        &mut pacer,
+                        &mut groups,
+                        now_us,
+                        0,
+                        None,
+                    );
+                    if let Ok(part) = readers[0].rx.try_recv() {
+                        break part;
+                    }
+                    assert_eq!(writes.partial[0].as_ref(), Some(&partial));
+                    assert!(pacer.available(cap));
+                    now_us += 1000;
+                }
+            })
+            .await
+            .expect("native partial resumes after transport admission room returns");
             assert!(
                 resumed.start.is_none(),
                 "resume never creates a second flight owner"
             );
-            assert_eq!(resumed.data, partial.1.slice(..PART_BYTES));
+            let count = resumed.data.len();
+            assert_eq!(resumed.data, partial.1.slice(..count));
             assert_eq!(
                 writes.partial[0].as_ref().unwrap().1,
-                partial.1.slice(PART_BYTES..)
+                partial.1.slice(count..)
             );
-            assert!(pacer.available(reserve) && !pacer.available(reserve + 1));
+            let remaining_credit = cap - wire_cost(count + H3_PART_ALLOWANCE);
+            assert!(pacer.available(remaining_credit) && !pacer.available(remaining_credit + 1));
             assert!(
                 !writes.path_pace[0]
                     .as_ref()

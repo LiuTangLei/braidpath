@@ -3743,10 +3743,8 @@ impl Connection {
         Some(packet.payload.to_vec())
     }
 
-    /// The number of bytes of packets containing retransmittable frames that have not been
-    /// acknowledged or declared lost.
-    #[cfg(test)]
-    pub(crate) fn bytes_in_flight(&self) -> u64 {
+    /// Congestion-controlled packet bytes not yet acknowledged or declared lost.
+    pub fn bytes_in_flight(&self) -> u64 {
         self.path.in_flight.bytes
     }
 
