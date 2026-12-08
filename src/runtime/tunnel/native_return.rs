@@ -806,6 +806,28 @@ fn path_completion_rank(
     )
 }
 
+// The registry admits at most MAX_PATHS. Preserve the old stable sort's
+// rotated tie order, but do not allocate a Vec or cached-key buffer per record.
+fn rotated_path_order(len: usize, cursor: usize) -> [usize; super::MAX_PATHS] {
+    let mut order = [0; super::MAX_PATHS];
+    for (offset, slot) in order[..len].iter_mut().enumerate() {
+        *slot = (cursor + offset) % len;
+    }
+    order
+}
+
+fn rank_path_order<K: Ord + Copy + Default>(order: &mut [usize], mut key: impl FnMut(usize) -> K) {
+    let mut ranked = [(K::default(), 0usize, 0usize); super::MAX_PATHS];
+    let ranked = &mut ranked[..order.len()];
+    for (tie, (&index, slot)) in order.iter().zip(ranked.iter_mut()).enumerate() {
+        *slot = (key(index), tie, index);
+    }
+    ranked.sort_unstable();
+    for (slot, &(_, _, index)) in order.iter_mut().zip(ranked.iter()) {
+        *slot = index;
+    }
+}
+
 impl Credit {
     pub(super) fn udp_recovery_rate(&self) -> Option<u64> {
         (self.download_pace.delivery_limited_recovery || self.download_pace.upstream_udp_standing)
@@ -1684,9 +1706,8 @@ pub(super) fn drain(
         if !pacer.available(cost) {
             break;
         }
-        let mut order: Vec<_> = (0..paths.len())
-            .map(|n| (*cursor + n) % paths.len())
-            .collect();
+        let mut order = rotated_path_order(paths.len(), *cursor);
+        let order = &mut order[..paths.len()];
         let mut path_ranks: [(bool, u64); super::MAX_PATHS] = [(true, u64::MAX); super::MAX_PATHS];
         let mut runway_capped = [false; super::MAX_PATHS];
         let mut runway_blocked = false;
@@ -1766,7 +1787,7 @@ pub(super) fn drain(
             if best_ect_us < u64::MAX {
                 straggler_limit_us = best_ect_us.saturating_mul(2).saturating_add(150_000);
             }
-            order.sort_by_cached_key(|&i| {
+            rank_path_order(order, |i| {
                 let path = &paths[i];
                 let avoided = Some(path.id) == avoid_path;
                 let Some(writer) = path.native_writer(ordered_udp) else {
@@ -1778,7 +1799,7 @@ pub(super) fn drain(
                 (avoided, runway_capped[id], full, probing, ect)
             });
         }
-        let ready = order.into_iter().find_map(|i| {
+        let ready = order.iter().copied().find_map(|i| {
             let path = &paths[i];
             let id = usize::from(path.id);
             if !snapshots[id].active || !groups[usize::from(path.group)].available(cost) {
@@ -2141,10 +2162,8 @@ impl MixedWrites {
         feedback_reserve: usize,
         reserved_group: Option<u8>,
     ) {
-        let start = *cursor;
-        let mut order: Vec<_> = (0..paths.len())
-            .map(|n| (start + n) % paths.len())
-            .collect();
+        let mut order = rotated_path_order(paths.len(), *cursor);
+        let order = &mut order[..paths.len()];
         let active_native = paths
             .iter()
             .filter(|p| {
@@ -2208,7 +2227,7 @@ impl MixedWrites {
             }
             // Finish already-started partial records first, then rank idle paths
             // by estimated completion time for new records.
-            order.sort_by_cached_key(|&i| {
+            rank_path_order(order, |i| {
                 let path = &paths[i];
                 let id = usize::from(path.id);
                 let has_partial = self.partial[id]
@@ -2224,7 +2243,7 @@ impl MixedWrites {
                 (!has_partial, probing, ect)
             });
         }
-        for i in order {
+        for &i in order.iter() {
             let path = &paths[i];
             let id = usize::from(path.id);
             let connection = path.conn.stable_id();
@@ -2586,6 +2605,48 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stack_path_order_matches_stable_cached_key_for_all_path_counts() {
+        for len in 0..=super::super::MAX_PATHS {
+            for cursor in 0..=super::super::MAX_PATHS * 2 {
+                for seed in 0..64 {
+                    let normal = |i| {
+                        (
+                            i % 3 == 0,
+                            (i + seed) % 5 == 0,
+                            i % 2 == 0,
+                            false,
+                            ((i * 19 + seed) % 4) as u64,
+                        )
+                    };
+                    let mixed = |i| {
+                        (
+                            i % 3 == 0,
+                            (i + seed) % 2 == 0,
+                            ((i * 11 + seed) % 3) as u64,
+                        )
+                    };
+                    let mut expected: Vec<_> = (0..len).map(|n| (cursor + n) % len).collect();
+                    let mut actual = rotated_path_order(len, cursor);
+                    assert_eq!(&actual[..len], expected.as_slice());
+                    expected.sort_by_cached_key(|&i| normal(i));
+                    let mut calls = 0;
+                    rank_path_order(&mut actual[..len], |i| {
+                        calls += 1;
+                        normal(i)
+                    });
+                    assert_eq!(calls, len);
+                    assert_eq!(&actual[..len], expected.as_slice());
+                    let mut actual = rotated_path_order(len, cursor);
+                    let mut expected: Vec<_> = (0..len).map(|n| (cursor + n) % len).collect();
+                    expected.sort_by_cached_key(|&i| mixed(i));
+                    rank_path_order(&mut actual[..len], mixed);
+                    assert_eq!(&actual[..len], expected.as_slice());
+                }
+            }
+        }
+    }
 
     #[test]
     fn download_pacing_uses_fresh_stream_delivery_and_recovers_while_busy() {
