@@ -207,6 +207,16 @@ cancels pending work. Native carrier recovery continues after the rescue budget
 is exhausted; path failure still uses the existing aggregate recovery path.
 Ambiguous acknowledgments after a rescue do not become fresh stream RTT samples.
 
+Game sessions feed native TCP data in 2 KiB parts. Their mixed writer bounds
+unpacketized STREAM data, queued writer parts and the next part by ten
+milliseconds of estimated path service, clamped to 4–64 KiB. Already transmitted
+data keeps the existing in-flight window. A part already taken by the writer may
+still enter Quinn after the check, adding at most one part plus H3 framing to
+the allowance. Transport progress wakes the sender; the existing periodic tick
+also remains available. A blocked path preserves its partial record and spends
+no new pacing credit, while other paths can continue. This local queue bound
+does not extend the 10 ms Game UDP admission deadline or promise a WAN RTT bound.
+
 Ordinary ordered UDP also uses this probe when at most 64 KiB remains
 outstanding and a single selective ACK newly covers three later DATAGRAM
 segments sent once on the missing segment's own path. This lets a short burst
