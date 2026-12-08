@@ -1090,10 +1090,13 @@ async fn data_blackhole_is_quarantined_and_rejoins_the_same_tcp_flow_after_recov
     }));
     let (mut tcp, status, _) = socks(listen, TCP, Address::Ip(at)).await;
     assert_eq!(status, 0);
+    let (first_received, first_ready) = tokio::sync::oneshot::channel();
     let transfer = tokio::spawn(async move {
         tcp.write_all(b"one-connection").await.unwrap();
         tcp.shutdown().await.unwrap();
-        let mut received = Vec::new();
+        let mut received = vec![0; 32 * 1024 * 1024];
+        tcp.read_exact(&mut received).await.unwrap();
+        first_received.send(tokio::time::Instant::now()).unwrap();
         tcp.read_to_end(&mut received).await.unwrap();
         received
     });
@@ -1112,43 +1115,120 @@ async fn data_blackhole_is_quarantined_and_rejoins_the_same_tcp_flow_after_recov
     })
     .await
     .expect("blackholed route continued receiving new data work");
-    blocked.store(false, Ordering::Release);
-    timeout(Duration::from_secs(10), async {
-        while pool.test_path_failed(&normal("a"), via) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("recovered path did not pass its isolated liveness probe");
-    let native_frames = || {
+    let native_progress = || {
         let snapshot = server_metrics
             .snapshot(false, "recovery-diagnostic", None)
             .unwrap();
-        snapshot["stats"]["paths"]
+        let path = snapshot["stats"]["paths"]
             .as_object()
             .unwrap()
             .values()
             .find(|path| path["peer_socket"].as_str() == Some(relay_peer.as_str()))
-            .expect("authenticated relay path")["quinn"]["stream_frames_tx"]
-            .as_u64()
-            .unwrap()
+            .expect("authenticated relay path");
+        let mut selected = serde_json::Map::new();
+        for key in [
+            "stream_frames_tx",
+            "stream_frame_bytes_tx",
+            "stream_send_buffer_bytes",
+            "stream_unsent_bytes",
+            "ack_frames_rx",
+            "sent_packets",
+            "lost_packets",
+            "download_pacing_cap_bps",
+            "capped_pacing_delays",
+            "pacing_rate_bps",
+            "congestion_window_bytes",
+            "smoothed_rtt_ms",
+            "min_rtt_ms",
+            "native_rtt_probe",
+            "closed",
+        ] {
+            let value = &path["quinn"][key];
+            assert!(value.is_number() || value.is_boolean() || value.is_null());
+            selected.insert(key.to_owned(), value.clone());
+        }
+        for key in ["path_id", "total_generations", "retired_generations"] {
+            selected.insert(key.to_owned(), path[key].clone());
+        }
+        (
+            path["connection_id"].as_u64().unwrap(),
+            serde_json::Value::Object(selected),
+        )
     };
-    let before = native_frames();
+    let recovery_at = tokio::time::Instant::now();
+    let recovery_deadline = recovery_at + Duration::from_secs(10);
+    blocked.store(false, Ordering::Release);
+    let (_, recovery_start) = native_progress();
+    eprintln!(
+        "BLACKHOLE_DIAGNOSTIC {}",
+        serde_json::json!({"phase": "recovery_start", "budget_us": 10_000_000,
+            "recovery_elapsed_us": recovery_at.elapsed().as_micros(), "relay": recovery_start})
+    );
+    let (before_connection, before, first_at, saw_cap) =
+        tokio::time::timeout_at(recovery_deadline, async {
+            let first_at = first_ready.await.unwrap();
+            let mut saw_cap = !recovery_start["download_pacing_cap_bps"].is_null();
+            loop {
+                let healthy = !pool.test_path_failed(&normal("a"), via);
+                let (connection, progress) = native_progress();
+                saw_cap |= !progress["download_pacing_cap_bps"].is_null();
+                // A PING ACK restores liveness before old STREAM work or a
+                // learned loss cap drains. Start fresh bulk only after both.
+                if healthy
+                    && progress["closed"] == false
+                    && progress["stream_send_buffer_bytes"] == 0
+                    && progress["stream_unsent_bytes"] == 0
+                    && progress["download_pacing_cap_bps"].is_null()
+                {
+                    return (connection, progress, first_at, saw_cap);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("recovered path did not become healthy and drain its first backlog and loss cap");
+    let before_frames = before["stream_frames_tx"].as_u64().unwrap();
+    let go_at = tokio::time::Instant::now();
+    assert!(go_at <= recovery_deadline, "recovery exceeded its budget");
+    let transfer_deadline = go_at + Duration::from_secs(8);
     go.send(()).unwrap();
-    let received = timeout(Duration::from_secs(8), transfer)
+    eprintln!(
+        "BLACKHOLE_DIAGNOSTIC {}",
+        serde_json::json!({"phase": "recovery_ready", "recovery_elapsed_us": go_at.duration_since(recovery_at).as_micros(),
+            "first_payload_bytes": 32 * 1024 * 1024, "first_payload_before_recovery": first_at < recovery_at,
+            "first_payload_elapsed_us": first_at.checked_duration_since(recovery_at).map(|d| d.as_micros()),
+            "saw_nonnull_cap": saw_cap, "relay": before})
+    );
+    let received = tokio::time::timeout_at(transfer_deadline, transfer)
         .await
         .unwrap()
         .unwrap();
+    let transfer_elapsed_us = go_at.elapsed().as_micros();
     assert_eq!(received.len(), 64 * 1024 * 1024);
     assert!(received.iter().all(|b| *b == 71));
+    let (after_connection, at_completion) = native_progress();
+    let same_connection = after_connection == before_connection;
+    let immediate_pass = at_completion["stream_frames_tx"].as_u64().unwrap() >= before_frames + 32;
+    eprintln!(
+        "BLACKHOLE_DIAGNOSTIC {}",
+        serde_json::json!({"phase": "fresh_backlog_complete", "budget_us": 8_000_000,
+            "elapsed_us": go_at.elapsed().as_micros(), "recovery_plus_transfer_us": recovery_at.elapsed().as_micros(),
+            "transfer_elapsed_us": transfer_elapsed_us, "received_bytes": received.len(),
+            "same_connection": same_connection, "immediate_pass": immediate_pass, "relay": at_completion})
+    );
+    assert!(
+        same_connection,
+        "recovered native connection changed during fresh bulk"
+    );
+    assert!(
+        tokio::time::Instant::now() <= transfer_deadline,
+        "fresh bulk exceeded its budget"
+    );
     assert!(
         // The default now sends bulk return data as STREAM frames. A burst of
         // at least 32 frames excludes isolated HTTP/3 control and probe traffic.
-        native_frames() >= before + 32,
-        "restored path never resumed carrying native bulk payload; server paths={}",
-        server_metrics
-            .snapshot(false, "recovery-diagnostic", None)
-            .unwrap()["stats"]["paths"]
+        immediate_pass,
+        "restored path never resumed carrying native bulk payload; before_frames={before_frames}; final_observation={at_completion}"
     );
     empty(&identity, a).await;
 }
