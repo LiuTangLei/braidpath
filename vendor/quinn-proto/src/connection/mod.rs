@@ -1247,6 +1247,7 @@ impl Connection {
                     debug!("path validation failed");
                     if let Some((_, prev)) = self.prev_path.take() {
                         self.path = prev;
+                        self.path.congestion.on_path_change();
                         self.reset_pacing_limit();
                     }
                     self.path.challenge = None;
@@ -1333,7 +1334,10 @@ impl Connection {
     /// Current path packet bytes in flight and largest outstanding selective-ACK
     /// span on a bidirectional stream. The two counters use different units of work.
     pub fn stream_delivery_pressure(&self) -> (u64, u64) {
-        (self.path.in_flight.bytes, self.streams.bidirectional_ack_gap_span())
+        (
+            self.path.in_flight.bytes,
+            self.streams.bidirectional_ack_gap_span(),
+        )
     }
 
     /// STREAM bytes queued for retransmission on the stream with reserved storage.
@@ -1557,6 +1561,7 @@ impl Connection {
         if ack.largest >= self.spaces[space].next_packet_number {
             return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
         }
+        let mut rtt_sample_packet = None;
         let new_largest = {
             let space = &mut self.spaces[space];
             if space.largest_acked_packet.is_none_or(|pn| ack.largest > pn) {
@@ -1566,6 +1571,9 @@ impl Connection {
                     // haven't sent. At worst, that will result in us spuriously reducing the
                     // congestion window.
                     space.largest_acked_packet_sent = info.time_sent;
+                    rtt_sample_packet = info
+                        .ack_eliciting
+                        .then_some((info.time_sent, info.path_generation));
                 }
                 true
             } else {
@@ -1614,6 +1622,14 @@ impl Connection {
             }
         }
 
+        let rtt_sample = (new_largest && ack_eliciting_acked)
+            .then(|| now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent));
+        if let (Some(sample), Some((sent, generation))) = (rtt_sample, rtt_sample_packet) {
+            if generation == self.path.generation() && self.path.challenge.is_none() {
+                self.path.congestion.on_rtt_sample(now, sent, sample);
+            }
+        }
+
         self.path.congestion.on_end_acks(
             now,
             self.path.in_flight.bytes,
@@ -1621,7 +1637,7 @@ impl Connection {
             self.spaces[space].largest_acked_packet,
         );
 
-        if new_largest && ack_eliciting_acked {
+        if let Some(rtt) = rtt_sample {
             let ack_delay = if space != SpaceId::Data {
                 Duration::from_micros(0)
             } else {
@@ -1630,7 +1646,6 @@ impl Connection {
                     Duration::from_micros(ack.delay << self.peer_params.ack_delay_exponent.0),
                 )
             };
-            let rtt = now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent);
             self.path.rtt.update(ack_delay, rtt);
             if self.path.first_packet_after_rtt_sample.is_none() {
                 self.path.first_packet_after_rtt_sample =
@@ -3204,6 +3219,7 @@ impl Connection {
 
     /// Handle a change in the local address, i.e. an active migration
     pub fn local_address_changed(&mut self) {
+        self.path.congestion.on_path_change();
         self.reset_pacing_limit();
         self.update_rem_cid();
         self.ping();
@@ -4217,6 +4233,227 @@ fn negotiate_max_idle_timeout(x: Option<VarInt>, y: Option<VarInt>) -> Option<Du
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "rustls-ring")]
+    mod fresh_rtt {
+        use super::*;
+        use crate::congestion::Controller;
+        use std::{any::Any, sync::Mutex};
+
+        #[derive(Debug, PartialEq)]
+        enum Event {
+            Delivery,
+            Ack(Duration),
+            Sample(Instant, Duration),
+            End,
+            PathChange,
+        }
+
+        #[derive(Clone)]
+        struct Observer(Arc<Mutex<Vec<Event>>>);
+
+        impl Controller for Observer {
+            fn on_packet_acked(
+                &mut self,
+                _: Instant,
+                _: Instant,
+                _: u64,
+                _: Option<crate::congestion::PacketState>,
+            ) {
+                self.0.lock().unwrap().push(Event::Delivery);
+            }
+            fn on_ack(&mut self, _: Instant, _: Instant, _: u64, _: bool, rtt: &RttEstimator) {
+                self.0.lock().unwrap().push(Event::Ack(rtt.get()));
+            }
+            fn on_rtt_sample(&mut self, _: Instant, sent: Instant, sample: Duration) {
+                self.0.lock().unwrap().push(Event::Sample(sent, sample));
+            }
+            fn on_end_acks(&mut self, _: Instant, _: u64, _: bool, _: Option<u64>) {
+                self.0.lock().unwrap().push(Event::End);
+            }
+            fn on_path_change(&mut self) {
+                self.0.lock().unwrap().push(Event::PathChange);
+            }
+            fn on_congestion_event(&mut self, _: Instant, _: Instant, _: bool, _: u64) {}
+            fn on_mtu_update(&mut self, _: u16) {}
+            fn window(&self) -> u64 {
+                240_000
+            }
+            fn clone_box(&self) -> Box<dyn Controller> {
+                Box::new(self.clone())
+            }
+            fn initial_window(&self) -> u64 {
+                self.window()
+            }
+            fn into_any(self: Box<Self>) -> Box<dyn Any> {
+                self
+            }
+        }
+
+        fn connection() -> (Connection, Arc<Mutex<Vec<Event>>>, Instant, u64) {
+            let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(cert.cert.der().clone()).unwrap();
+            let config = crate::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+            let mut endpoint =
+                crate::Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
+            let now = Instant::now();
+            let (_, mut conn) = endpoint
+                .connect(now, config, "127.0.0.1:4433".parse().unwrap(), "localhost")
+                .unwrap();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            conn.path.congestion = Box::new(Observer(events.clone()));
+            let packet = transmit(&mut conn, now);
+            assert!(conn.spaces[SpaceId::Initial].sent_packets[&packet].ack_eliciting);
+            (conn, events, now, packet)
+        }
+
+        fn transmit(conn: &mut Connection, now: Instant) -> u64 {
+            let mut buffer = Vec::new();
+            assert!(conn.poll_transmit(now, 1, &mut buffer).is_some());
+            *conn.spaces[SpaceId::Initial]
+                .sent_packets
+                .last_key_value()
+                .unwrap()
+                .0
+        }
+
+        fn ack(packets: &[u64]) -> frame::Ack {
+            let mut ranges = ArrayRangeSet::new();
+            for &packet in packets {
+                ranges.insert_one(packet);
+            }
+            let mut bytes = Vec::new();
+            frame::Ack::encode(0, &ranges, None, &mut bytes);
+            let Frame::Ack(ack) = frame::Iter::new(bytes.into())
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+            else {
+                unreachable!()
+            };
+            ack
+        }
+
+        #[test]
+        fn actual_packet_sample_precedes_end_acks_and_ignores_duplicate_and_stale_acks() {
+            let (mut conn, events, start, first) = connection();
+            let sent = start + Duration::from_millis(1);
+            conn.ping();
+            let second = transmit(&mut conn, sent);
+            let previous_rtt = conn.path.rtt.get();
+            let now = sent + Duration::from_millis(10);
+            conn.on_ack_received(now, SpaceId::Initial, ack(&[second]))
+                .unwrap();
+            assert_eq!(
+                *events.lock().unwrap(),
+                [
+                    Event::Delivery,
+                    Event::Ack(previous_rtt),
+                    Event::Sample(sent, now - sent),
+                    Event::End
+                ]
+            );
+            assert_eq!(conn.path.rtt.min(), now - sent);
+            events.lock().unwrap().clear();
+            conn.on_ack_received(now, SpaceId::Initial, ack(&[second]))
+                .unwrap();
+            assert!(events.lock().unwrap().is_empty());
+            conn.on_ack_received(
+                now + Duration::from_millis(1),
+                SpaceId::Initial,
+                ack(&[first]),
+            )
+            .unwrap();
+            assert_eq!(
+                *events.lock().unwrap(),
+                [Event::Delivery, Event::Ack(now - sent), Event::End]
+            );
+        }
+
+        #[test]
+        fn invalid_sample_metadata_and_inferred_acks_do_not_call_fresh_hook() {
+            for case in [
+                "inferred",
+                "old_path",
+                "validating",
+                "missing_largest",
+                "ack_only_largest",
+            ] {
+                let (mut conn, events, start, first) = connection();
+                let sent = start + Duration::from_millis(1);
+                let mut packets = vec![first];
+                match case {
+                    "inferred" => {}
+                    "old_path" | "ack_only_largest" => {
+                        conn.path = PathData::from_previous(
+                            conn.path.remote,
+                            &conn.path,
+                            conn.path.generation() + 1,
+                            sent,
+                        );
+                        conn.path.validated = true;
+                        if case == "ack_only_largest" {
+                            let acks = &mut conn.spaces[SpaceId::Initial].pending_acks;
+                            acks.insert_one(7, sent);
+                            acks.set_immediate_ack_required();
+                            let second = transmit(&mut conn, sent);
+                            assert!(
+                                !conn.spaces[SpaceId::Initial].sent_packets[&second].ack_eliciting
+                            );
+                            packets.push(second);
+                        }
+                    }
+                    "validating" => conn.path.challenge = Some(123),
+                    "missing_largest" => {
+                        conn.ping();
+                        let second = transmit(&mut conn, sent);
+                        let removed = conn.spaces[SpaceId::Initial].take(second).unwrap();
+                        conn.remove_in_flight(&removed);
+                        packets.push(second);
+                    }
+                    _ => unreachable!(),
+                }
+                events.lock().unwrap().clear();
+                let now = sent + Duration::from_millis(10);
+                if case == "inferred" {
+                    // Retry calls this same delivery helper without processing an ACK frame.
+                    let packet = conn.spaces[SpaceId::Initial].take(first).unwrap();
+                    conn.on_packet_acked(now, packet);
+                } else {
+                    conn.on_ack_received(now, SpaceId::Initial, ack(&packets))
+                        .unwrap();
+                    assert!(events.lock().unwrap().contains(&Event::End), "{case}");
+                }
+                assert!(
+                    !events
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|event| matches!(event, Event::Sample(..))),
+                    "{case}"
+                );
+            }
+        }
+
+        #[test]
+        fn path_identity_hooks_cover_local_change_inheritance_and_rollback() {
+            let (mut conn, events, start, _) = connection();
+            conn.path.congestion.clone_box();
+            assert!(events.lock().unwrap().is_empty());
+            conn.local_address_changed();
+            assert_eq!(*events.lock().unwrap(), [Event::PathChange]);
+            events.lock().unwrap().clear();
+            conn.migrate(start, "127.0.0.1:4434".parse().unwrap());
+            assert_eq!(*events.lock().unwrap(), [Event::PathChange]);
+            events.lock().unwrap().clear();
+            let timeout = conn.timers.get(Timer::PathValidation).unwrap();
+            conn.handle_timeout(timeout);
+            assert_eq!(*events.lock().unwrap(), [Event::PathChange]);
+            assert!(conn.prev_path.is_none());
+        }
+    }
 
     #[cfg(feature = "rustls-ring")]
     #[test]

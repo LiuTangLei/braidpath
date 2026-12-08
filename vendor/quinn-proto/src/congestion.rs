@@ -1,7 +1,7 @@
 //! Logic for controlling the rate at which data is sent
 
-use crate::Instant;
 use crate::connection::RttEstimator;
+use crate::{Duration, Instant};
 use std::any::Any;
 use std::sync::Arc;
 
@@ -40,6 +40,16 @@ pub trait Controller: Send + Sync {
     /// The sender ran out of data while not congestion blocked.
     #[allow(unused_variables)]
     fn on_app_limited(&mut self, in_flight: u64) {}
+
+    /// A real ACK supplied a fresh raw RTT sample for an ACK-eliciting packet on
+    /// the current path, with no path validation challenge pending.
+    /// Called before `on_end_acks`; inferred ACKs and cached RTTs are excluded.
+    #[allow(unused_variables)]
+    fn on_rtt_sample(&mut self, now: Instant, sent: Instant, sample: Duration) {}
+
+    /// The path identity changed, including local migration or validation rollback.
+    /// Discard transient observations that must not cross that boundary.
+    fn on_path_change(&mut self) {}
 
     /// Packet deliveries were confirmed
     ///

@@ -4358,6 +4358,100 @@ fn game_datagram_pacing_still_waits_for_real_cwnd_and_ack_progress() {
     assert_eq!(pair.server_datagrams(server_ch).recv(), Some(message));
 }
 
+#[test]
+fn bbr_idle_restart_uses_real_rtt_before_two_busy_ack_batches() {
+    let _guard = subscribe();
+    let mut bbr = congestion::BbrConfig::default();
+    bbr.initial_window(12_000);
+    let mut transport = TransportConfig::default();
+    transport
+        .congestion_controller_factory(Arc::new(bbr))
+        .stream_receive_window(VarInt::from_u32(256 * 1024))
+        .receive_window(VarInt::from_u32(512 * 1024))
+        .send_window(256 * 1024)
+        .mtu_discovery_config(None);
+    let transport = Arc::new(transport);
+    let mut server = server_config();
+    server.transport_config(transport.clone());
+    let mut client = client_config();
+    client.transport_config(transport);
+    let mut pair = Pair::new(Default::default(), server);
+    pair.latency = Duration::from_millis(50);
+    let (client_ch, server_ch) = pair.connect_with(client);
+
+    let stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let warm = [0x31; 128];
+    assert_eq!(
+        pair.client_send(client_ch, stream).write(&warm).unwrap(),
+        warm.len()
+    );
+    assert!(!pair.drive_bounded());
+    assert_eq!(pair.client_conn_mut(client_ch).bytes_in_flight(), 0);
+    assert_eq!(
+        pair.client_conn_mut(client_ch).stream_send_buffer_bytes(),
+        (0, 0)
+    );
+    assert!(
+        !pair
+            .client_conn_mut(client_ch)
+            .congestion_state()
+            .is_probing_rtt()
+    );
+    // Real ACKs drained the application flight. Polling the empty sender made
+    // it app-limited; only the virtual network clock moves during this idle.
+    pair.time += Duration::from_secs(11);
+
+    let data = vec![0x52; 128 * 1024];
+    assert!(data.len() as u64 > 4 * pair.client_conn_mut(client_ch).congestion_window());
+    assert_eq!(
+        pair.client_send(client_ch, stream).write(&data).unwrap(),
+        data.len()
+    );
+    pair.client_send(client_ch, stream).finish().unwrap();
+    let mut ack_batches = 0;
+    for _ in 0..100 {
+        let before = pair.client_conn_mut(client_ch).stats().frame_rx.acks;
+        let unsent = pair.client_conn_mut(client_ch).stream_send_buffer_bytes().1;
+        let active = pair.step();
+        let conn = pair.client_conn_mut(client_ch);
+        let after = conn.stats().frame_rx.acks;
+        if after > before {
+            assert!(unsent > 0, "the sampled ACKs must belong to a busy restart");
+            assert!(
+                !conn.congestion_state().is_probing_rtt(),
+                "fresh RTT from actual ACK handling must precede the probe decision"
+            );
+            ack_batches += after - before;
+        }
+        if ack_batches >= 2 {
+            break;
+        }
+        assert!(active, "the first two ACK batches must arrive");
+    }
+    assert!(
+        ack_batches >= 2,
+        "bounded virtual network must deliver two ACK batches"
+    );
+    assert!(!pair.drive_bounded());
+    assert_eq!(pair.client_conn_mut(client_ch).bytes_in_flight(), 0);
+
+    assert_eq!(
+        pair.server_streams(server_ch).accept(Dir::Uni),
+        Some(stream)
+    );
+    let mut recv = pair.server_recv(server_ch, stream);
+    let mut chunks = recv.read(true).unwrap();
+    let mut received = Vec::new();
+    while let Some(chunk) = chunks.next(usize::MAX).unwrap() {
+        assert_eq!(chunk.offset, received.len() as u64);
+        received.extend_from_slice(&chunk.bytes);
+    }
+    let _ = chunks.finalize();
+    assert_eq!(received.len(), warm.len() + data.len());
+    assert_eq!(&received[..warm.len()], warm.as_slice());
+    assert_eq!(&received[warm.len()..], data.as_slice());
+}
+
 /// Verify that dropping oversized datagrams will trigger a DatagramsUnblocked event.
 #[test]
 fn oversized_datagrams_trigger_unblock() {

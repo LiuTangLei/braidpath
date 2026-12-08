@@ -46,7 +46,8 @@ pub struct Bbr {
     exit_probe_rtt_at: Option<Instant>,
     probe_rtt_last_started_at: Option<Instant>,
     min_rtt: Duration,
-    exiting_quiescence: bool,
+    /// An empty, app-limited flight awaiting a fresh RTT after resuming.
+    idle_restart: Option<Instant>,
     pacing_rate: u64,
     max_acked_packet_number: u64,
     max_sent_packet_number: u64,
@@ -87,7 +88,7 @@ impl Bbr {
             exit_probe_rtt_at: None,
             probe_rtt_last_started_at: None,
             min_rtt: Default::default(),
-            exiting_quiescence: false,
+            idle_restart: None,
             pacing_rate: 0,
             max_acked_packet_number: 0,
             max_sent_packet_number: 0,
@@ -227,7 +228,7 @@ impl Bbr {
         app_limited: bool,
     ) {
         let min_rtt_expired = self.is_min_rtt_expired(now, app_limited);
-        if min_rtt_expired && !self.exiting_quiescence && self.mode != Mode::ProbeRtt {
+        if min_rtt_expired && self.mode != Mode::ProbeRtt {
             self.mode = Mode::ProbeRtt;
             self.pacing_gain = 1.0;
             // Do not decide on the time to exit ProbeRtt until the
@@ -258,8 +259,6 @@ impl Bbr {
                 Some(_) => {}
             }
         }
-
-        self.exiting_quiescence = false;
     }
 
     fn get_target_cwnd(&self, gain: f32) -> u64 {
@@ -398,7 +397,11 @@ impl Controller for Bbr {
     }
 
     fn on_packet_sent(&mut self, now: Instant, in_flight: u64) -> Option<super::PacketState> {
-        Some(self.max_bandwidth.on_sent(now, in_flight))
+        let state = self.max_bandwidth.on_sent(now, in_flight);
+        if in_flight == 0 && state.app_limited {
+            self.idle_restart = Some(now);
+        }
+        Some(state)
     }
 
     fn on_packet_acked(
@@ -413,6 +416,26 @@ impl Controller for Bbr {
 
     fn on_app_limited(&mut self, in_flight: u64) {
         self.max_bandwidth.on_app_limited(in_flight);
+    }
+
+    fn on_rtt_sample(&mut self, now: Instant, sent: Instant, sample: Duration) {
+        if sample.is_zero() || sent >= now {
+            return;
+        }
+        if self.idle_restart.is_some_and(|resumed| sent >= resumed) {
+            // Consume this opportunity even before expiry or during ProbeRtt.
+            // A later busy flight must not inherit an old idle exemption.
+            self.idle_restart = None;
+            if self.mode != Mode::ProbeRtt {
+                // Natural draining already provided a fresh observation. Only
+                // refresh the probe clock, preserving the RTT filter and cwnd.
+                self.probe_rtt_last_started_at = Some(now);
+            }
+        }
+    }
+
+    fn on_path_change(&mut self) {
+        self.idle_restart = None;
     }
 
     fn on_ack(
@@ -781,6 +804,209 @@ mod regression_tests {
         assert_eq!(controller.mode, Mode::Startup);
         assert!(!controller.is_min_rtt_expired(now + Duration::from_secs(9), false));
         assert!(controller.is_min_rtt_expired(now + Duration::from_secs(11), false));
+    }
+
+    fn delivered_idle_controller() -> (Bbr, RttEstimator, Instant) {
+        let mut controller = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let start = Instant::now();
+        let mut rtt = RttEstimator::new(Duration::from_millis(100));
+
+        // A real delivery drains the first flight. The application then has no
+        // more data; do not manufacture a probe clock or an app-limited state.
+        let first = controller.on_packet_sent(start, 0);
+        controller.on_sent(start, 1200, 1);
+        controller.on_app_limited(1200);
+        let delivered = start + Duration::from_millis(100);
+        controller.on_packet_acked(delivered, start, 1200, first);
+        controller.on_ack(delivered, start, 1200, true, &rtt);
+        controller.on_rtt_sample(delivered, start, delivered - start);
+        controller.on_end_acks(delivered, 0, true, Some(1));
+        // Connection::on_ack_received updates this estimator after end_acks.
+        rtt.update(Duration::ZERO, delivered - start);
+        controller.on_app_limited(0);
+        assert!(!controller.is_probing_rtt());
+        (controller, rtt, delivered)
+    }
+
+    #[test]
+    fn idle_restart_fresh_rtt_avoids_probe_for_two_ack_batches() {
+        let (mut controller, mut rtt, delivered) = delivered_idle_controller();
+
+        let resumed = delivered + Duration::from_secs(11);
+        assert!(controller.is_min_rtt_expired(resumed, false));
+        let mut flight = Vec::new();
+        for offset in 0..3 {
+            let sent = resumed + Duration::from_millis(offset);
+            let state = controller.on_packet_sent(sent, offset * 1200);
+            controller.on_sent(sent, 1200, offset + 2);
+            if offset == 0 {
+                assert!(state.expect("BBR send snapshot").app_limited);
+            }
+            flight.push((sent, state));
+        }
+
+        // Resume with a busy flight, and independently ACK its first two
+        // packets. A one-batch idle exemption alone would fail the second ACK.
+        let mut probing = Vec::new();
+        for (offset, (sent, state)) in flight.into_iter().take(2).enumerate() {
+            let now = sent + Duration::from_millis(100);
+            controller.on_packet_acked(now, sent, 1200, state);
+            controller.on_ack(now, sent, 1200, false, &rtt);
+            controller.on_rtt_sample(now, sent, now - sent);
+            controller.on_end_acks(
+                now,
+                (2 - offset as u64) * 1200,
+                false,
+                Some(offset as u64 + 2),
+            );
+            rtt.update(Duration::ZERO, now - sent);
+            probing.push(controller.is_probing_rtt());
+        }
+        assert_eq!(probing, [false, false], "idle restart ACK batches");
+    }
+
+    #[test]
+    fn idle_restart_consumes_early_sample_but_busy_flow_still_probes() {
+        let (mut controller, mut rtt, delivered) = delivered_idle_controller();
+        let mut now = delivered + Duration::from_secs(1);
+        let resumed = now;
+        let mut entered = None;
+        for number in 2..=104 {
+            let sent = now;
+            let state = controller.on_packet_sent(sent, 0);
+            assert_eq!(state.unwrap().app_limited, number == 2);
+            controller.on_sent(sent, 1200, number);
+            now += Duration::from_millis(100);
+            controller.on_packet_acked(now, sent, 1200, state);
+            controller.on_ack(now, sent, 1200, false, &rtt);
+            controller.on_rtt_sample(now, sent, now - sent);
+            controller.on_end_acks(now, 0, false, Some(number));
+            rtt.update(Duration::ZERO, now - sent);
+            assert!(controller.idle_restart.is_none());
+            if controller.is_probing_rtt() {
+                entered = Some(now);
+                break;
+            }
+        }
+        let refreshed = resumed + Duration::from_millis(100);
+        let entered = entered.expect("busy flow must still probe after ten seconds");
+        assert!(entered > refreshed + Duration::from_secs(10));
+        assert!(entered <= refreshed + Duration::from_millis(10_100));
+    }
+
+    #[test]
+    fn idle_restart_requires_a_matching_positive_fresh_sample() {
+        for case in ["none", "old", "zero", "future", "inferred", "loss"] {
+            let (mut controller, rtt, delivered) = delivered_idle_controller();
+            let sent = delivered + Duration::from_secs(11);
+            let state = controller.on_packet_sent(sent, 0);
+            controller.on_sent(sent, 1200, 2);
+            let now = sent + Duration::from_millis(100);
+            let clock = controller.probe_rtt_last_started_at;
+            match case {
+                "none" => {}
+                "old" => controller.on_rtt_sample(
+                    now,
+                    sent - Duration::from_millis(1),
+                    Duration::from_millis(101),
+                ),
+                "zero" => controller.on_rtt_sample(now, sent, Duration::ZERO),
+                "future" => controller.on_rtt_sample(now, now, Duration::from_nanos(1)),
+                "inferred" => {
+                    // Retry's inferred ACK path has delivery callbacks but no RTT sample.
+                    controller.on_packet_acked(now, sent, 1200, state);
+                    controller.on_ack(now, sent, 1200, false, &rtt);
+                }
+                "loss" => controller.on_congestion_event(now, sent, false, 1200),
+                _ => unreachable!(),
+            }
+            assert_eq!(controller.probe_rtt_last_started_at, clock, "{case}");
+            assert_eq!(controller.idle_restart, Some(sent), "{case}");
+            controller.on_end_acks(now, 0, false, Some(2));
+            assert!(controller.is_probing_rtt(), "{case}");
+        }
+    }
+
+    #[test]
+    fn idle_restart_does_not_shorten_an_active_probe() {
+        let (mut controller, rtt, delivered) = delivered_idle_controller();
+        let sent = delivered + Duration::from_secs(11);
+        let state = controller.on_packet_sent(sent, 0);
+        controller.on_sent(sent, 1200, 2);
+        let started = sent + Duration::from_millis(100);
+        controller.on_packet_acked(started, sent, 1200, state);
+        controller.on_ack(started, sent, 1200, false, &rtt);
+        controller.on_end_acks(started, 0, false, Some(2));
+        assert!(controller.is_probing_rtt());
+        let exit = controller.exit_probe_rtt_at.unwrap();
+        assert_eq!(exit, started + Duration::from_millis(200));
+        let unchanged = (
+            controller.min_rtt,
+            controller.window(),
+            controller.pacing_rate,
+            controller.probe_rtt_last_started_at,
+        );
+
+        controller.on_app_limited(0);
+        let sent = started + Duration::from_millis(1);
+        let state = controller.on_packet_sent(sent, 0);
+        controller.on_sent(sent, 1200, 3);
+        let acked = sent + Duration::from_millis(50);
+        controller.on_packet_acked(acked, sent, 1200, state);
+        controller.on_ack(acked, sent, 1200, false, &rtt);
+        controller.on_rtt_sample(acked, sent, acked - sent);
+        assert!(controller.idle_restart.is_none());
+        assert_eq!(
+            (
+                controller.min_rtt,
+                controller.window(),
+                controller.pacing_rate,
+                controller.probe_rtt_last_started_at
+            ),
+            unchanged
+        );
+        controller.on_end_acks(acked, 0, false, Some(3));
+        assert!(
+            controller.is_probing_rtt(),
+            "a new round before 200ms is insufficient"
+        );
+        assert_eq!(controller.exit_probe_rtt_at, Some(exit));
+
+        let sent = exit + Duration::from_millis(1);
+        controller.on_end_acks(sent, 0, false, Some(3));
+        assert!(
+            controller.is_probing_rtt(),
+            "elapsed time without a new round is insufficient"
+        );
+        let state = controller.on_packet_sent(sent, 0);
+        controller.on_sent(sent, 1200, 4);
+        let acked = sent + Duration::from_millis(100);
+        controller.on_packet_acked(acked, sent, 1200, state);
+        controller.on_ack(acked, sent, 1200, false, &rtt);
+        controller.on_rtt_sample(acked, sent, acked - sent);
+        controller.on_end_acks(acked, 0, false, Some(4));
+        assert!(!controller.is_probing_rtt());
+        assert_eq!(controller.probe_rtt_last_started_at, Some(started));
+    }
+
+    #[test]
+    fn idle_restart_is_cloned_for_inspection_but_cleared_on_path_change() {
+        let (mut controller, _, delivered) = delivered_idle_controller();
+        let sent = delivered + Duration::from_secs(11);
+        controller.on_packet_sent(sent, 0);
+        controller.on_sent(sent, 1200, 2);
+        let mut copied = controller.clone_box().into_any().downcast::<Bbr>().unwrap();
+        assert_eq!(copied.idle_restart, Some(sent));
+        let clock = copied.probe_rtt_last_started_at;
+        copied.on_path_change();
+        assert!(copied.idle_restart.is_none());
+        assert_eq!(copied.probe_rtt_last_started_at, clock);
+        assert_eq!(copied.window(), controller.window());
+        let now = sent + Duration::from_millis(100);
+        copied.on_rtt_sample(now, sent, now - sent);
+        assert_eq!(copied.probe_rtt_last_started_at, clock);
+        controller.on_rtt_sample(now, sent, now - sent);
+        assert_eq!(controller.probe_rtt_last_started_at, Some(now));
     }
 
     #[test]
