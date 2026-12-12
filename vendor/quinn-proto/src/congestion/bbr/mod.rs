@@ -324,10 +324,10 @@ impl Bbr {
             }
             target
         } else {
-            // Acknowledgements lag the sender's acceleration by a flight.
-            // Allow half a BDP for growth beyond measured delivery, plus
-            // the actual ACK burst. Keep room for the 1.25x queue probe.
-            self.get_target_cwnd(K_STARTUP_CWND_GAIN) + excess_acked
+            // Acknowledgements lag acceleration by a flight. Leave room for
+            // one bandwidth probe plus the observed ACK burst without
+            // growing a second probe's worth of unmeasured queue.
+            self.get_target_cwnd(K_PACING_GAIN[0]) + excess_acked
         };
         // Instead of immediately setting the target CWND as the new one, BBR grows
         // the CWND towards |target_window| by only increasing it |bytes_acked| at a
@@ -734,7 +734,6 @@ fn calculate_min_window(current_mtu: u64) -> u64 {
 
 // STARTUP pacing gain, equal to 2/ln(2).
 const K_DEFAULT_HIGH_GAIN: f32 = 2.885;
-const K_STARTUP_CWND_GAIN: f32 = 1.5;
 const K_CWND_GAIN: f32 = 2.0;
 // The cycle of gains used during the ProbeBw stage.
 const K_PACING_GAIN: [f32; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
@@ -841,11 +840,11 @@ mod regression_tests {
         controller.acked_bytes = 500_000;
         // A compressed ACK must stop at the startup target, even with more
         // credit available. Include an actual burst allowance on the next ACK.
-        controller.cwnd = 746_000;
+        controller.cwnd = 621_000;
         controller.calculate_cwnd(32_000, 0);
-        assert_eq!(controller.cwnd, 750_000);
+        assert_eq!(controller.cwnd, 625_000);
         controller.calculate_cwnd(32_000, 12_000);
-        assert_eq!(controller.cwnd, 762_000);
+        assert_eq!(controller.cwnd, 637_000);
         let window = controller.cwnd;
         for _ in 0..100 {
             controller.calculate_cwnd(1200, 0);
