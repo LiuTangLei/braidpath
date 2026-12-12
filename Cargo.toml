@@ -42,6 +42,9 @@ quinn = { path = "vendor/quinn" }
 nix = { version = "0.31", default-features = false, features = ["resource"] }
 rustix = { version = "1", features = ["fs"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["net", "uio"] }
+
 [dev-dependencies]
 assert_matches = "1"
 tokio = { version = "1", features = ["test-util"] }

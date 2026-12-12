@@ -15,7 +15,9 @@ use tokio::{
 };
 use tracing::{debug, info};
 
+mod batch;
 mod budget;
+use batch::{Batch, Receiver};
 use budget::Budget;
 pub(crate) use budget::HostBudget;
 
@@ -43,19 +45,73 @@ struct Mapping {
     sender: mpsc::Sender<Vec<u8>>,
     activity: Arc<Mutex<Instant>>,
 }
-fn forward(mapping: &Mapping, data: &[u8], metrics: &Metrics) {
+
+/// Charge the original datagrams, even when the kernel delivered one burst.
+fn admit<'a>(
+    batch: Batch<'a>,
+    budget: &Budget,
+    metrics: &Metrics,
+    direction: &'static str,
+    mut impaired: impl FnMut() -> bool,
+) -> Option<Batch<'a>> {
+    let received = batch.count();
+    let (mut oversize, mut dropped, mut limited) = (0, 0, 0);
+    let admitted = budget.with_credit(|take| {
+        batch.retain(|len| {
+            if len > 2048 {
+                oversize += 1;
+            } else if impaired() {
+                dropped += 1;
+            } else if !take(len) {
+                limited += 1;
+            } else {
+                return true;
+            }
+            false
+        })
+    });
+    count(metrics, direction, |d| {
+        d.received += received;
+        d.oversize_dropped += oversize;
+        d.impairment_dropped += dropped;
+        d.budget_dropped += limited;
+    });
+    admitted
+}
+
+fn send_segmented(
+    socket: &UdpSocket,
+    peer: Option<SocketAddr>,
+    data: &Batch<'_>,
+    metrics: &Metrics,
+    direction: &'static str,
+) -> bool {
+    if !data.try_segment(socket, peer) {
+        return false;
+    }
+    count(metrics, direction, |d| {
+        d.forwarded += data.count();
+        d.forwarded_bytes += data.bytes.len() as u64;
+    });
+    true
+}
+
+fn forward(mapping: &Mapping, data: Batch<'_>, metrics: &Metrics) {
     *mapping.activity.lock().expect("relay activity") = Instant::now();
-    // Most packets can go directly to the kernel without allocation or a second
-    // task wakeup. Retain the bounded queue only when the socket is backpressured.
-    match mapping.back.try_send(data) {
-        Ok(n) => count(metrics, stats::FORWARD, |d| {
-            d.forwarded += 1;
-            d.forwarded_bytes += n as u64;
-        }),
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-            enqueue(&mapping.sender, data, metrics)
+    if send_segmented(&mapping.back, None, &data, metrics, stats::FORWARD) {
+        return;
+    }
+    for packet in data.packets() {
+        match mapping.back.try_send(packet) {
+            Ok(n) => count(metrics, stats::FORWARD, |d| {
+                d.forwarded += 1;
+                d.forwarded_bytes += n as u64;
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                enqueue(&mapping.sender, packet, metrics)
+            }
+            Err(_) => count(metrics, stats::FORWARD, |d| d.socket_send_dropped += 1),
         }
-        Err(_) => count(metrics, stats::FORWARD, |d| d.socket_send_dropped += 1),
     }
 }
 
@@ -86,47 +142,112 @@ async fn discard_queued(receiver: &mut mpsc::Receiver<Vec<u8>>, metrics: &Metric
         });
     }
 }
-/// If an awaited UDP send is cancelled by its mapping timeout, account the consumed datagram.
-struct Sending {
-    metrics: Metrics,
+/// If an awaited UDP send is cancelled by its mapping timeout, account all unsent datagrams.
+struct Sending<'a> {
+    metrics: &'a Metrics,
     direction: &'static str,
-    done: bool,
+    remaining: u64,
 }
-impl Drop for Sending {
+impl Drop for Sending<'_> {
     fn drop(&mut self) {
-        if !self.done {
-            count(&self.metrics, self.direction, |d| {
-                d.socket_send_cancelled_dropped += 1
+        if self.remaining != 0 {
+            count(self.metrics, self.direction, |d| {
+                d.socket_send_cancelled_dropped += self.remaining
             });
         }
     }
 }
 async fn send(
     socket: &UdpSocket,
-    data: &[u8],
+    data: Batch<'_>,
     peer: Option<SocketAddr>,
     metrics: &Metrics,
     direction: &'static str,
 ) -> std::io::Result<()> {
+    if send_segmented(socket, peer, &data, metrics, direction) {
+        return Ok(());
+    }
     let mut guard = Sending {
-        metrics: metrics.clone(),
+        metrics,
         direction,
-        done: false,
+        remaining: data.count(),
     };
-    let result = match peer {
-        Some(peer) => socket.send_to(data, peer).await,
-        None => socket.send(data).await,
-    };
-    guard.done = true;
-    count(metrics, direction, |d| match &result {
-        Ok(n) => {
-            d.forwarded += 1;
-            d.forwarded_bytes += *n as u64;
-        }
-        Err(_) => d.socket_send_dropped += 1,
-    });
-    result.map(|_| ())
+    for packet in data.packets() {
+        let result = match peer {
+            Some(peer) => socket.send_to(packet, peer).await,
+            None => socket.send(packet).await,
+        };
+        guard.remaining -= 1;
+        count(metrics, direction, |d| match &result {
+            Ok(n) => {
+                d.forwarded += 1;
+                d.forwarded_bytes += *n as u64;
+            }
+            Err(_) => d.socket_send_dropped += 1,
+        });
+        result?;
+    }
+    Ok(())
 }
+
+async fn open_mapping(
+    peer: SocketAddr,
+    target: SocketAddr,
+    front: Arc<UdpSocket>,
+    budget: Arc<Budget>,
+    metrics: Metrics,
+    mut quit: watch::Receiver<bool>,
+    tasks: &mut JoinSet<()>,
+) -> std::io::Result<Mapping> {
+    let back = UdpSocket::bind(if target.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    })
+    .await?;
+    super::transport::datagram_socket_buffers(socket2::SockRef::from(&back), "relay-back");
+    back.connect(target).await?;
+    let mut responses = Receiver::new(&back);
+    let back = Arc::new(back);
+    let activity = Arc::new(Mutex::new(Instant::now()));
+    let (sender, mut rx) = mpsc::channel::<Vec<u8>>(32);
+    let mapping = Mapping {
+        back: back.clone(),
+        sender,
+        activity: activity.clone(),
+    };
+    tasks.spawn(async move {
+        const IDLE: Duration = Duration::from_secs(30);
+        loop {
+            let action = async {
+                let (_, batch) = tokio::select! {
+                    data = rx.recv() => {
+                        let mut data = data.ok_or(std::io::ErrorKind::BrokenPipe)?;
+                        return send(&back, Batch::single(&mut data), None, &metrics, stats::FORWARD).await;
+                    },
+                    received = responses.recv(&back) => received?,
+                };
+                if let Some(data) = admit(batch, &budget, &metrics, stats::RETURN, || false) {
+                    send(&front, data, Some(peer), &metrics, stats::RETURN).await?;
+                }
+                Ok(())
+            };
+            let result = tokio::select! {
+                _ = quit.changed() => break,
+                result = timeout(IDLE, action) => result,
+            };
+            match result {
+                Ok(Ok(())) => {}
+                Err(_) if activity.lock().expect("relay activity").elapsed() < IDLE => {}
+                _ => break,
+            }
+        }
+        let shutting_down = *quit.borrow();
+        discard_queued(&mut rx, &metrics, shutting_down).await;
+    });
+    Ok(mapping)
+}
+
 pub async fn run(options: Options) -> Result<()> {
     let front = Arc::new(UdpSocket::bind(options.listen).await?);
     run_on_socket(options, front, true).await
@@ -177,7 +298,7 @@ async fn run_with_budget(
     let mut peers: HashMap<SocketAddr, Mapping> = HashMap::new();
     let mut tasks = JoinSet::new();
     let (stop, _) = watch::channel(false);
-    let mut b = vec![0; 65536];
+    let mut ingress = Receiver::new(&front);
     let mut packets = 0u64;
     let mut tick = tokio::time::interval(Duration::from_secs(5));
     let mut shutdown = Shutdown::new();
@@ -187,48 +308,73 @@ async fn run_with_budget(
     } else {
         debug!(listen=%front.local_addr()?,target=%options.target,"mesh relay allocation ready");
     }
-    let result:Result<()>=async {loop {tokio::select!{
-        _=shutdown.wait()=>break,
-        _=tick.tick()=>{peers.retain(|_,mapping|!mapping.sender.is_closed());if announce {info!(mappings=peers.len(),packets,"relay statistics");} else {debug!(mappings=peers.len(),packets,"mesh relay statistics");}},
-        received=front.recv_from(&mut b)=>{
-            let (n,peer)=received?;count(&options.stats,stats::FORWARD,|d|d.received+=1);
-            if !options.allow.contains(&peer.ip()){count(&options.stats,stats::FORWARD,|d|d.unauthorized_dropped+=1);continue;}
-            if n>2048{count(&options.stats,stats::FORWARD,|d|d.oversize_dropped+=1);continue;}
-            packets+=1;
-            if options.drop_every>0 && packets.is_multiple_of(options.drop_every){count(&options.stats,stats::FORWARD,|d|d.impairment_dropped+=1);continue;}
-            if !budget.take(n){count(&options.stats,stats::FORWARD,|d|d.budget_dropped+=1);continue;}
-            if peers.get(&peer).is_some_and(|mapping|mapping.sender.is_closed()){peers.remove(&peer);}
-            if !peers.contains_key(&peer){
-                if peers.len()>=64{count(&options.stats,stats::FORWARD,|d|d.mapping_limit_dropped+=1);continue;}
-                let mapping=async{let back=UdpSocket::bind(if options.target.is_ipv4(){"0.0.0.0:0"}else{"[::]:0"}).await?;super::transport::datagram_socket_buffers(socket2::SockRef::from(&back), "relay-back");back.connect(options.target).await?;Ok::<_,std::io::Error>(Arc::new(back))}.await;
-                let back=match mapping{Ok(back)=>back,Err(error)=>{count(&options.stats,stats::FORWARD,|d|d.mapping_error_dropped+=1);tracing::debug!(%peer,%error,"relay mapping unavailable");continue;}};
-                let activity = Arc::new(Mutex::new(Instant::now()));
-                let (tx,mut rx)=mpsc::channel::<Vec<u8>>(32);peers.insert(peer,Mapping { back: back.clone(), sender: tx, activity: activity.clone() });
-                let front=front.clone();let budget=budget.clone();let metrics=options.stats.clone();let mut quit=stop.subscribe();
-                tasks.spawn(async move {
-                    let mut back_buffer=vec![0;2049];
-                    loop {
-                        let action=async{tokio::select!{
-                            data=rx.recv()=>match data{Some(data)=>send(&back,&data,None,&metrics,stats::FORWARD).await,None=>Err(std::io::ErrorKind::BrokenPipe.into())},
-                            received=back.recv(&mut back_buffer)=>match received{
-                                Ok(n)=>{count(&metrics,stats::RETURN,|d|d.received+=1);
-                                    if n>2048{count(&metrics,stats::RETURN,|d|d.oversize_dropped+=1);Ok(())}
-                                    else if !budget.take(n){count(&metrics,stats::RETURN,|d|d.budget_dropped+=1);Ok(())}
-                                    else{send(&front,&back_buffer[..n],Some(peer),&metrics,stats::RETURN).await}
-                                },Err(e)=>Err(e),
-                            }
-                        }};
-                        let completed=tokio::select!{_=quit.changed()=>false,r=timeout(Duration::from_secs(30),action)=>match r { Ok(Ok(())) => true, Err(_) => activity.lock().expect("relay activity").elapsed() < Duration::from_secs(30), _ => false }};
-                        if !completed{break;}
-                    }
-                    let shutting_down = *quit.borrow();
-                    discard_queued(&mut rx, &metrics, shutting_down).await;
-                });
+    let result = loop {
+        let (peer, batch) = tokio::select! {
+            _ = shutdown.wait() => break Ok(()),
+            _ = tick.tick() => {
+                peers.retain(|_, mapping| !mapping.sender.is_closed());
+                if announce {
+                    info!(mappings=peers.len(), packets, "relay statistics");
+                } else {
+                    debug!(mappings=peers.len(), packets, "mesh relay statistics");
+                }
+                continue;
+            },
+            received = ingress.recv(&front) => match received {
+                Ok(data) => data,
+                Err(error) => break Err(error.into()),
+            },
+            _ = tasks.join_next(), if !tasks.is_empty() => continue,
+        };
+        if !options.allow.contains(&peer.ip()) {
+            count(&options.stats, stats::FORWARD, |d| {
+                d.received += batch.count();
+                d.unauthorized_dropped += batch.count();
+            });
+            continue;
+        }
+        let Some(data) = admit(batch, &budget, &options.stats, stats::FORWARD, || {
+            packets += 1;
+            options.drop_every > 0 && packets.is_multiple_of(options.drop_every)
+        }) else {
+            continue;
+        };
+        if let Some(mapping) = peers.get(&peer) {
+            if !mapping.sender.is_closed() {
+                forward(mapping, data, &options.stats);
+                continue;
             }
-            forward(peers.get(&peer).expect("inserted mapping"), &b[..n], &options.stats);
-        },
-        _=tasks.join_next(),if !tasks.is_empty()=>{}
-    }}Ok(())}.await;
+            peers.remove(&peer);
+        }
+        if peers.len() >= 64 {
+            count(&options.stats, stats::FORWARD, |d| {
+                d.mapping_limit_dropped += data.count()
+            });
+            continue;
+        }
+        match open_mapping(
+            peer,
+            options.target,
+            front.clone(),
+            budget.clone(),
+            options.stats.clone(),
+            stop.subscribe(),
+            &mut tasks,
+        )
+        .await
+        {
+            Ok(mapping) => {
+                forward(&mapping, data, &options.stats);
+                peers.insert(peer, mapping);
+            }
+            Err(error) => {
+                count(&options.stats, stats::FORWARD, |d| {
+                    d.mapping_error_dropped += data.count()
+                });
+                debug!(%peer, %error, "relay mapping unavailable");
+            }
+        }
+    };
     options.stats.readiness(false, 0);
     let _ = stop.send(true);
     peers.clear();

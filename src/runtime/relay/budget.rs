@@ -157,25 +157,30 @@ impl Budget {
             None => Self::Local(Mutex::new(Bucket::new(rate as f64 / 8.0, Instant::now()))),
         }
     }
-    pub(super) fn take(&self, n: usize) -> bool {
+    /// All datagrams returned by one receive arrived before this instant.
+    /// Hold the bucket once, but charge each packet and its own wire overhead.
+    pub(super) fn with_credit<T>(
+        &self,
+        use_credit: impl FnOnce(&mut dyn FnMut(usize) -> bool) -> T,
+    ) -> T {
         let now = Instant::now();
         match self {
-            Self::Shared(lease) => lease
-                .host
-                .0
-                .lock()
-                .expect("host relay budget")
-                .take(lease.id, n, now),
+            Self::Shared(lease) => {
+                let mut state = lease.host.0.lock().expect("host relay budget");
+                use_credit(&mut |n| state.take(lease.id, n, now))
+            }
             Self::Local(bucket) => {
                 let mut bucket = bucket.lock().expect("relay budget");
                 bucket.refill(now);
-                let cost = (n + 48) as f64;
-                if bucket.tokens < cost {
-                    false
-                } else {
-                    bucket.tokens -= cost;
-                    true
-                }
+                use_credit(&mut |n| {
+                    let cost = (n + 48) as f64;
+                    if bucket.tokens < cost {
+                        false
+                    } else {
+                        bucket.tokens -= cost;
+                        true
+                    }
+                })
             }
         }
     }
