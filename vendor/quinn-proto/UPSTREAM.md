@@ -81,6 +81,16 @@ compares the current window against its target, correcting a comparison of the
 unitless gain against a byte count that otherwise allowed continued growth
 after the target was reached; a bounded-growth regression covers this.
 
+The local BBR startup controller uses the high ProbeBW pacing gain while
+smoothed RTT exceeds the path minimum by at least the larger of 10 ms and
+one quarter of the minimum, after one initial window has been acknowledged.
+It records the peak flight observed under that pressure for one packet round.
+A peak of at least 1.25 times estimated BDP (subject to the congestion window
+floor) lets a round count toward startup exit even when the selected packet
+was application-limited. If bandwidth misses the existing 25% growth target
+in such a round, BBR enters drain. A path change or RTT probe clears both
+queue observations. The delivery-rate filter keeps its original sampling rules.
+
 The controller interface also exposes whether BBR is currently in its native
 RTT-probe phase. Other controllers return false. This is phase telemetry only;
 it does not change BBR's probe timing, pacing, loss response or flight window.

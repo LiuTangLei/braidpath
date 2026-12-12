@@ -10,7 +10,7 @@ BraidPath 是一个从零构建的 Rust 多路径传输项目，结合 **前向�
 
 “Braid” 是编织：把多条不完美的路径编成一条更稳定的连接。
 
-> **BraidPath 0.7.5** 改善普通 SOCKS5 UDP 的突发接收，并依据客户端实测延迟选择和保留中继路径。详见[版本说明](docs/releases/v0.7.5.md)。
+> **BraidPath 0.7.7 开发版** 优化单条 TCP 连接经多台服务器传输时的上下行速度。每条路径根据实际排队情况调整 BBR 启动阶段的发送速率。详见[开发说明](docs/releases/v0.7.7.md)和[发布条件](docs/release-readiness.md)。
 
 每个选定出口提供一个本地 SOCKS5 入口，默认使用四条协同路径。配置见[代理与分布式运行指南](docs/mesh.md)，模式选择见[流量策略](docs/runtime.md#traffic-modes)。
 

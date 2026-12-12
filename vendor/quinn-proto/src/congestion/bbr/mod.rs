@@ -46,6 +46,8 @@ pub struct Bbr {
     exit_probe_rtt_at: Option<Instant>,
     probe_rtt_last_started_at: Option<Instant>,
     min_rtt: Duration,
+    startup_queued: bool,
+    queued_flight_peak: u64,
     /// An empty, app-limited flight awaiting a fresh RTT after resuming.
     idle_restart: Option<Instant>,
     pacing_rate: u64,
@@ -88,6 +90,8 @@ impl Bbr {
             exit_probe_rtt_at: None,
             probe_rtt_last_started_at: None,
             min_rtt: Default::default(),
+            startup_queued: false,
+            queued_flight_peak: 0,
             idle_restart: None,
             pacing_rate: 0,
             max_acked_packet_number: 0,
@@ -230,6 +234,8 @@ impl Bbr {
         let min_rtt_expired = self.is_min_rtt_expired(now, app_limited);
         if min_rtt_expired && self.mode != Mode::ProbeRtt {
             self.mode = Mode::ProbeRtt;
+            self.startup_queued = false;
+            self.queued_flight_peak = 0;
             self.pacing_gain = 1.0;
             // Do not decide on the time to exit ProbeRtt until the
             // |bytes_in_flight| is at the target small value.
@@ -291,6 +297,12 @@ impl Bbr {
             self.pacing_rate = target_rate;
             return;
         }
+        // Keep probing while the round is still growing, but avoid driving
+        // an already queued flight at the full startup gain.
+        if self.startup_queued {
+            self.pacing_rate = (bw as f64 * K_PACING_GAIN[0] as f64) as u64;
+            return;
+        }
 
         // Pace at the rate of initial_window / RTT as soon as RTT measurements are
         // available.
@@ -300,7 +312,7 @@ impl Bbr {
             return;
         }
 
-        // Do not decrease the pacing rate during startup.
+        // Without queue pressure, preserve startup pacing across sample noise.
         if self.pacing_rate < target_rate {
             self.pacing_rate = target_rate;
         }
@@ -370,11 +382,16 @@ impl Bbr {
 
     /// <https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control#section-4.3.2.2>
     fn check_if_full_bw_reached(&mut self, app_limited: bool) {
-        if app_limited {
+        // A striped writer can run out of local records between bursts even
+        // with more than a full pipe still in flight. Do not let that marker
+        // mask a delivery plateau while the path is building a queue.
+        let bw = self.max_bandwidth.get_estimate();
+        let peak = std::mem::take(&mut self.queued_flight_peak);
+        let queued_flight = bw > 0 && peak >= self.get_target_cwnd(K_PACING_GAIN[0]);
+        if app_limited && !queued_flight {
             return;
         }
         let target = (self.bw_at_last_round as f64 * K_STARTUP_GROWTH_TARGET as f64) as u64;
-        let bw = self.max_bandwidth.get_estimate();
         if bw >= target {
             self.bw_at_last_round = bw;
             self.round_wo_bw_gain = 0;
@@ -383,7 +400,8 @@ impl Bbr {
         }
 
         self.round_wo_bw_gain += 1;
-        if self.round_wo_bw_gain >= K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP as u64
+        if queued_flight
+            || self.round_wo_bw_gain >= K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP as u64
             || (self.recovery_state.in_recovery())
         {
             self.is_at_full_bandwidth = true;
@@ -436,6 +454,8 @@ impl Controller for Bbr {
 
     fn on_path_change(&mut self) {
         self.idle_restart = None;
+        self.startup_queued = false;
+        self.queued_flight_peak = 0;
     }
 
     fn on_ack(
@@ -447,6 +467,11 @@ impl Controller for Bbr {
         rtt: &RttEstimator,
     ) {
         self.acked_bytes += bytes;
+        if self.mode == Mode::Startup {
+            self.startup_queued = self.acked_bytes >= self.init_cwnd
+                && rtt.get().saturating_sub(rtt.min())
+                    >= (rtt.min() / 4).max(Duration::from_millis(10));
+        }
         if self.min_rtt.is_zero() {
             self.min_rtt = rtt.min();
             self.probe_rtt_last_started_at = Some(now);
@@ -494,8 +519,15 @@ impl Controller for Bbr {
             self.update_gain_cycle_phase(now, in_flight);
         }
 
-        if is_round_start && !self.is_at_full_bandwidth {
-            self.check_if_full_bw_reached(sample_app_limited);
+        if self.mode == Mode::Startup {
+            // Round boundaries can coincide with a drained writer. Compare
+            // this round's queued flight with the latest BDP at its end.
+            if self.startup_queued && bytes_acked > 0 {
+                self.queued_flight_peak = self.queued_flight_peak.max(in_flight);
+            }
+            if is_round_start {
+                self.check_if_full_bw_reached(sample_app_limited);
+            }
         }
 
         self.maybe_exit_startup_or_drain(now, in_flight);
@@ -718,6 +750,53 @@ mod regression_tests {
         assert!(controller.is_probing_rtt());
         controller.mode = Mode::ProbeBw;
         assert!(!controller.is_probing_rtt());
+    }
+
+    #[test]
+    fn queued_full_flights_exit_startup_even_between_writer_bursts() {
+        let mut controller = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let mut rtt = RttEstimator::new(Duration::from_millis(80));
+        rtt.update(Duration::ZERO, Duration::from_millis(80));
+        let start = Instant::now();
+        let bytes = controller.init_cwnd;
+        let mut round = |number, flight, rtt: &RttEstimator| {
+            let sent = start + Duration::from_millis(number * 200);
+            controller.on_app_limited(0);
+            let state = controller.on_packet_sent(sent, 0);
+            controller.on_sent(sent, bytes, number);
+            let now = sent + rtt.get();
+            controller.on_packet_acked(now, sent, bytes, state);
+            controller.on_ack(now, sent, bytes, true, rtt);
+            controller.on_end_acks(now, flight, true, Some(number));
+            if number == 2 {
+                assert_eq!(controller.pacing_rate(), Some(3_750_000));
+            }
+            controller.mode
+        };
+        // An unqueued burst, or RTT growth with a nearly empty flight, is
+        // insufficient to conclude that the link is full.
+        assert_eq!(round(1, 2 * bytes, &rtt), Mode::Startup);
+        rtt.update(Duration::ZERO, Duration::from_millis(320));
+        assert_eq!(round(2, 1200, &rtt), Mode::Startup);
+        assert_eq!(round(3, 2 * bytes, &rtt), Mode::Startup);
+        assert_eq!(round(4, 2 * bytes, &rtt), Mode::Drain);
+    }
+
+    #[test]
+    fn startup_queue_evidence_does_not_cross_a_probe_or_path_change() {
+        let mut controller = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let start = Instant::now();
+        controller.probe_rtt_last_started_at = Some(start);
+        controller.startup_queued = true;
+        controller.queued_flight_peak = controller.init_cwnd;
+        let mut moved = controller.clone();
+        moved.on_path_change();
+        assert!(!moved.startup_queued);
+        assert_eq!(moved.queued_flight_peak, 0);
+        controller.maybe_enter_or_exit_probe_rtt(start + Duration::from_secs(11), false, 0, false);
+        assert_eq!(controller.mode, Mode::ProbeRtt);
+        assert!(!controller.startup_queued);
+        assert_eq!(controller.queued_flight_peak, 0);
     }
 
     #[test]
