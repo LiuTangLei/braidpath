@@ -201,10 +201,10 @@ async fn send(
                 }
                 Err(_) => d.socket_send_dropped += 1,
             });
-            if let Err(error) = result {
-                if !message_too_large(&error) {
-                    return Err(error);
-                }
+            if let Err(error) = result
+                && !message_too_large(&error)
+            {
+                return Err(error);
             }
         }
     }
