@@ -113,8 +113,8 @@ pub enum Frame {
     Ack(Ack),
     Reset,
 }
-/// Start a DATA frame in its final record buffer. The retransmit ring may
-/// have two disjoint slices, so append the body directly after this prefix.
+/// Start a DATA frame in its final record buffer. Append the retained
+/// slices directly after this prefix, even for a resegmented repair.
 fn data_prefix(offset: u64, fin: bool, len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(DATA_HEADER + len);
     out.extend([DATA, if fin { FIN_BIT } else { 0 }]);
@@ -412,6 +412,19 @@ pub(crate) struct PacedUdpPath<'a> {
     pub copy_queue_wait: Option<Duration>,
 }
 
+/// A local read retained until cumulative acknowledgment. The first
+/// block may begin before the lowest byte still needed for retransmission.
+struct Retained {
+    start: u64,
+    bytes: Vec<u8>,
+}
+
+impl Retained {
+    fn end(&self) -> u64 {
+        self.start + self.bytes.len() as u64
+    }
+}
+
 /// One reliable sending half. Data offsets start at zero.
 ///
 /// A transmission is lost once it is older than the reorder threshold and a
@@ -423,7 +436,7 @@ pub(crate) struct PacedUdpPath<'a> {
 pub struct Sender {
     pub(crate) pmtu_splits: u64,
     pub(crate) ordered_udp_gap_repair: bool,
-    buffer: VecDeque<u8>,
+    buffer: VecDeque<Retained>,
     base: u64,
     written: u64,
     next: u64,
@@ -530,9 +543,24 @@ impl Sender {
         }
     }
     pub fn push(&mut self, data: &[u8]) {
+        self.push_owned(data.to_vec());
+    }
+    pub(crate) fn push_owned(&mut self, data: Vec<u8>) {
         assert!(self.fin.is_none(), "data after local end of stream");
-        self.buffer.extend(data);
+        if data.is_empty() {
+            return;
+        }
+        let start = self.written;
         self.written += data.len() as u64;
+        // Coalesce tiny reads so metadata cannot grow by one node per byte.
+        if let Some(last) = self.buffer.back_mut()
+            && last.bytes.len() < RELIABLE_SEGMENT / 2
+            && data.len() < RELIABLE_SEGMENT / 2
+        {
+            last.bytes.extend_from_slice(&data);
+        } else {
+            self.buffer.push_back(Retained { start, bytes: data });
+        }
     }
     pub fn finish(&mut self) {
         self.fin.get_or_insert(self.written);
@@ -562,8 +590,11 @@ impl Sender {
     pub(crate) fn recovery_diagnostics(&self, now: Instant) -> impl std::fmt::Debug {
         (
             self.reorder,
-            self.buffer.len(),
-            self.buffer.capacity(),
+            self.written - self.base,
+            self.buffer
+                .iter()
+                .map(|block| block.bytes.capacity())
+                .sum::<usize>(),
             self.segments.first_key_value().map(|(start, segment)| {
                 (
                     *start,
@@ -675,16 +706,20 @@ impl Sender {
     fn send_segment(&mut self, start: u64, end: u64, now: Instant, probe: bool) -> Transmit {
         let fin = self.fin.is_some_and(|f| end == f + 1);
         let data_end = if fin { end - 1 } else { end };
-        let from = (start - self.base) as usize;
-        let to = (data_end - self.base) as usize;
-        let (head, tail) = self.buffer.as_slices();
-        let mut payload = data_prefix(start, fin, to - from);
-        if from < head.len() {
-            payload.extend_from_slice(&head[from..to.min(head.len())]);
+        let mut payload = data_prefix(start, fin, (data_end - start) as usize);
+        let first = self.buffer.partition_point(|block| block.end() <= start);
+        for block in self.buffer.range(first..) {
+            if block.start >= data_end {
+                break;
+            }
+            let from = start.saturating_sub(block.start) as usize;
+            let to = (data_end.min(block.end()) - block.start) as usize;
+            payload.extend_from_slice(&block.bytes[from..to]);
+            if block.end() >= data_end {
+                break;
+            }
         }
-        if to > head.len() {
-            payload.extend_from_slice(&tail[from.saturating_sub(head.len())..to - head.len()]);
-        }
+        debug_assert_eq!(payload.len(), DATA_HEADER + (data_end - start) as usize);
         if self.segments.is_empty() {
             // Failure detection measures from the first send into an empty flight.
             self.last_progress = Some(now);
@@ -1190,9 +1225,12 @@ impl Sender {
         self.acked = cumulative;
         let release_to = cumulative.min(self.written).max(self.base);
         let released = release_to - self.base;
-        self.buffer.drain(..released as usize);
-        if self.buffer.capacity() > (128 * 1024).max(self.buffer.len().saturating_mul(4)) {
-            self.buffer.shrink_to_fit();
+        while self
+            .buffer
+            .front()
+            .is_some_and(|block| block.end() <= release_to)
+        {
+            self.buffer.pop_front();
         }
         self.base = release_to;
         if self.needs_probe() {
@@ -1655,10 +1693,79 @@ pub enum Violation {
     FinalSize,
 }
 
+/// Consecutive stream bytes. Keep full-sized records in their original
+/// allocations when filling a hole releases many records at once.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Delivery {
+    first: Vec<u8>,
+    more: Vec<Vec<u8>>,
+    len: usize,
+}
+
+impl From<Vec<u8>> for Delivery {
+    fn from(first: Vec<u8>) -> Self {
+        Self {
+            len: first.len(),
+            first,
+            more: Vec::new(),
+        }
+    }
+}
+
+impl Delivery {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn push(&mut self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.len += bytes.len();
+        let last = self.more.last_mut().unwrap_or(&mut self.first);
+        // Bound metadata even for a peer sending one-byte records. Never
+        // grow a full record just to append a small tail.
+        const PACK: usize = RELIABLE_SEGMENT / 2;
+        if last.is_empty() {
+            *last = bytes;
+        } else if last.len() < PACK && bytes.len() < PACK {
+            last.extend_from_slice(&bytes);
+        } else {
+            self.more.push(bytes);
+        }
+    }
+
+    pub(crate) fn append(&mut self, next: Self) {
+        self.push(next.first);
+        for bytes in next.more {
+            self.push(bytes);
+        }
+    }
+
+    pub fn chunks(&self) -> impl Iterator<Item = &[u8]> {
+        std::iter::once(&self.first)
+            .chain(&self.more)
+            .filter(|part| !part.is_empty())
+            .map(Vec::as_slice)
+    }
+
+    pub fn into_vec(mut self) -> Vec<u8> {
+        self.first.reserve(self.len - self.first.len());
+        for bytes in self.more {
+            self.first.extend(bytes);
+        }
+        self.first
+    }
+}
+
 /// One reliable receiving half.
 pub struct Receiver {
     cumulative: u64,
-    ranges: BTreeMap<u64, Vec<u8>>,
+    ranges: BTreeMap<u64, Delivery>,
     recent: VecDeque<u64>,
     out_of_order: u64,
     final_size: Option<u64>,
@@ -1727,6 +1834,9 @@ impl Receiver {
     pub fn additional_bytes(&self, offset: u64, len: usize) -> usize {
         let end = offset + len as u64;
         let mut cursor = offset.max(self.cumulative).min(end);
+        if self.ranges.is_empty() {
+            return (end - cursor) as usize;
+        }
         if let Some((&start, data)) = self.ranges.range(..=cursor).next_back() {
             cursor = cursor.max(start + data.len() as u64).min(end);
         }
@@ -1755,7 +1865,7 @@ impl Receiver {
         fin: bool,
         mut data: Vec<u8>,
         now: Instant,
-    ) -> Result<Vec<u8>, Violation> {
+    ) -> Result<Delivery, Violation> {
         let end = offset + data.len() as u64;
         let ack_immediately = data.is_empty() || fin;
         if end > self.advertised {
@@ -1774,9 +1884,21 @@ impl Receiver {
         if fin {
             self.final_size = Some(end);
         }
-        let mut ready = Vec::new();
+        let mut ready = Delivery::default();
         let mut start = offset.max(self.cumulative);
         let mut duplicate = start.min(end) - offset;
+        // Ordered records, including a complete hole repair, need no
+        // overlap search. A range starting exactly at end is drained below.
+        if offset == self.cumulative
+            && self
+                .ranges
+                .first_key_value()
+                .is_none_or(|(&at, _)| at >= end)
+        {
+            ready = std::mem::take(&mut data).into();
+            self.cumulative = end;
+            start = end;
+        }
         while start < end {
             // Store only the gaps between existing ranges; overlaps are duplicates.
             let covering = self
@@ -1805,7 +1927,7 @@ impl Receiver {
             };
             if start == self.cumulative {
                 self.cumulative = gap_end;
-                ready = piece;
+                ready = piece.into();
             } else {
                 self.out_of_order += piece.len() as u64;
                 // Data arriving after a hole extends the range before it, so
@@ -1816,9 +1938,9 @@ impl Receiver {
                     .next_back()
                     .filter(|(k, v)| **k + v.len() as u64 == start)
                 {
-                    Some((_, before)) => before.extend_from_slice(&piece),
+                    Some((_, before)) => before.push(piece),
                     None => {
-                        self.ranges.insert(start, piece);
+                        self.ranges.insert(start, piece.into());
                     }
                 }
                 if self.recent.len() == RECENT_RANGES {
@@ -1835,7 +1957,7 @@ impl Receiver {
             let piece = entry.remove();
             self.out_of_order -= piece.len() as u64;
             self.cumulative += piece.len() as u64;
-            ready.extend(piece);
+            ready.append(piece);
         }
         self.duplicates += duplicate;
         self.unacknowledged += 1;
@@ -1971,15 +2093,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wrapped_retransmit_ring_encodes_both_slices_and_fin_once() {
+    fn retained_reads_span_a_partial_ack_repair_and_fin_without_repacking() {
         let mut sender = Sender::new(false);
         let now = Instant::now();
-        sender.buffer.reserve_exact(16);
-        let prefix = sender.buffer.capacity() - 3;
-        sender.push(&vec![0; prefix]);
-        let sent = sender.poll_transmit(now).unwrap();
+        let prefix = RELIABLE_SEGMENT;
+        let mut first = vec![0; prefix];
+        first.extend(b"abc");
+        let pointer = first.as_ptr();
+        sender.push_owned(first);
+        assert_eq!(sender.buffer[0].bytes.as_ptr(), pointer);
+        let sent = sender
+            .poll_transmit_reliable(now, RELIABLE_PAYLOAD)
+            .unwrap();
         sender.admitted(sent.start, sent.transmission, 0, INITIAL_RTT, now);
-        sender.push(b"abc");
         sender
             .on_ack(
                 &Ack {
@@ -1992,7 +2118,7 @@ mod tests {
             .unwrap();
         sender.push(b"def");
         sender.finish();
-        assert!(!sender.buffer.as_slices().1.is_empty());
+        assert_eq!(sender.buffer.len(), 2);
         let packet = sender.poll_transmit(now).unwrap();
         assert_eq!(
             packet.decoded(),
@@ -2004,6 +2130,17 @@ mod tests {
         );
         assert!(sender.locally_dropped(packet.start, packet.transmission));
         assert_eq!(sender.poll_transmit(now).unwrap().payload, packet.payload);
+        sender
+            .on_ack(
+                &Ack {
+                    cumulative: sender.written() + 1,
+                    limit: INITIAL_WINDOW,
+                    ..Ack::default()
+                },
+                now,
+            )
+            .unwrap();
+        assert!(sender.buffer.is_empty());
     }
 
     #[test]
@@ -2331,7 +2468,12 @@ mod tests {
             assert!(!sender.locally_dropped(old[0].start, old[0].transmission));
             assert_eq!(sender.segments[&first.start].transmissions, current);
             if let Frame::Data { offset, fin, data } = first.decoded() {
-                ready.extend(receiver.on_data(offset, fin, data, later).unwrap());
+                ready.extend(
+                    receiver
+                        .on_data(offset, fin, data, later)
+                        .unwrap()
+                        .into_vec(),
+                );
             }
             if deliver_old {
                 // The old large record may arrive after its smaller repair.
@@ -2340,7 +2482,8 @@ mod tests {
                         ready.extend(
                             receiver
                                 .on_data(*offset, *fin, data.clone(), later)
-                                .unwrap(),
+                                .unwrap()
+                                .into_vec(),
                         );
                     }
                 }
@@ -2349,7 +2492,12 @@ mod tests {
                 assert!(t.payload.len() <= 700);
                 sender.admitted(t.start, t.transmission, 1, INITIAL_RTT, later);
                 if let Frame::Data { offset, fin, data } = t.decoded() {
-                    ready.extend(receiver.on_data(offset, fin, data, later).unwrap());
+                    ready.extend(
+                        receiver
+                            .on_data(offset, fin, data, later)
+                            .unwrap()
+                            .into_vec(),
+                    );
                 }
             }
             assert_eq!(ready, bytes);
@@ -3327,7 +3475,12 @@ mod tests {
     fn a_finished_receiver_keeps_an_acknowledgment_of_everything() {
         let now = Instant::now();
         let mut r = Receiver::default();
-        assert_eq!(r.on_data(0, true, b"done".to_vec(), now).unwrap(), b"done");
+        assert_eq!(
+            r.on_data(0, true, b"done".to_vec(), now)
+                .unwrap()
+                .into_vec(),
+            b"done"
+        );
         assert!(r.final_ack().is_none(), "not yet consumed");
         r.consumed(4, MAX_WINDOW);
         let ack = r.final_ack().unwrap();
@@ -3481,7 +3634,7 @@ mod tests {
                 let ready = receiver
                     .on_data(offset, fin, bytes, now)
                     .expect("valid data");
-                output.extend(ready);
+                output.extend(ready.into_vec());
             }
             let consumed = output.len() as u64 - (receiver.consumed);
             receiver.consumed(consumed, window);
@@ -3811,6 +3964,29 @@ mod tests {
     }
 
     #[test]
+    fn filling_a_hole_releases_original_bulk_buffers_in_order() {
+        let mut receiver = Receiver::default();
+        let now = Instant::now();
+        let size = RELIABLE_SEGMENT;
+        let records = [vec![1; size], vec![2; size], vec![3; size]];
+        let pointers = records.each_ref().map(|data| data.as_ptr());
+        let [first, second, last] = records;
+        receiver.on_data(size as u64, false, second, now).unwrap();
+        receiver
+            .on_data((size * 2) as u64, true, last, now)
+            .unwrap();
+        assert_eq!(receiver.range_count(), 1);
+        let ready = receiver.on_data(0, false, first, now).unwrap();
+        assert_eq!(ready.len(), 3 * size);
+        assert_eq!(
+            ready.chunks().map(|c| c.as_ptr()).collect::<Vec<_>>(),
+            pointers
+        );
+        assert_eq!(receiver.range_count(), 0);
+        assert!(receiver.fin_received());
+    }
+
+    #[test]
     fn data_after_one_hole_is_held_as_one_range() {
         let now = Instant::now();
         let mut receiver = Receiver::default();
@@ -3830,7 +4006,7 @@ mod tests {
         let expected: Vec<u8> = (0..100u8)
             .flat_map(|i| std::iter::repeat_n(i, MAX_SEGMENT))
             .collect();
-        assert_eq!(ready, expected);
+        assert_eq!(ready.into_vec(), expected);
         assert_eq!(receiver.buffered(), 100 * segment);
         assert!(receiver.ranges.is_empty());
     }
@@ -4294,7 +4470,10 @@ mod tests {
         let t0 = Instant::now();
         let mut receiver = Receiver::default();
         assert_eq!(
-            receiver.on_data(10, false, vec![1; 10], t0).unwrap(),
+            receiver
+                .on_data(10, false, vec![1; 10], t0)
+                .unwrap()
+                .into_vec(),
             Vec::<u8>::new()
         );
         assert_eq!(

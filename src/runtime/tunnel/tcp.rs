@@ -17,7 +17,7 @@ use super::{
 };
 use crate::runtime::{
     stats::RETURN,
-    stream::{self, Frame},
+    stream::{self, Delivery, Frame},
     wire::Record,
 };
 use std::{
@@ -502,7 +502,7 @@ impl Association {
 }
 
 enum WriteOp {
-    Data(Vec<u8>),
+    Data(Delivery),
     Finish,
 }
 
@@ -644,7 +644,7 @@ impl Stream {
             let _ = done.send(result);
         }
     }
-    fn deliver(&mut self, data: Vec<u8>) {
+    fn deliver(&mut self, data: Delivery) {
         if data.is_empty() || self.refused {
             return;
         }
@@ -652,7 +652,7 @@ impl Stream {
             Some(writer) => {
                 let _ = writer.send(WriteOp::Data(data));
             }
-            None => self.undelivered.push(data),
+            None => self.undelivered.push(data.into_vec()),
         }
     }
     fn finish_writes(&mut self) {
@@ -1012,7 +1012,7 @@ impl Mux {
         ));
         s.reset_writer = Some(reset);
         for data in std::mem::take(&mut s.undelivered) {
-            let _ = writer.send(WriteOp::Data(data));
+            let _ = writer.send(WriteOp::Data(data.into()));
         }
         s.reads = Some(reads);
         s.writer = Some(writer);
@@ -1241,7 +1241,7 @@ impl Mux {
             Io::ReadBudgeted(id, data, credit) => {
                 if let Some(s) = self.streams.get_mut(&id) {
                     self.stats.bytes_from_application += data.len() as u64;
-                    s.send.push(&data);
+                    s.send.push_owned(data);
                     s.lease.retain_tx(credit);
                 }
             }
@@ -1579,12 +1579,19 @@ impl Mux {
     }
 
     /// Handle in-order bytes: destination headers and status bytes first.
-    fn arrived(&mut self, id: u32, mut ready: Vec<u8>) {
+    fn arrived(&mut self, id: u32, ready: Delivery) {
         let window = self.window();
         let allow_private = self.targets.proxy.is_some_and(|p| p.allow_private);
         let Some(s) = self.streams.get_mut(&id) else {
             return;
         };
+        if s.header.is_none() && !s.status_pending {
+            s.deliver(ready);
+            s.finish_writes();
+            return;
+        }
+        // A destination or status header may itself span a repaired hole.
+        let mut ready = ready.into_vec();
         if let Some(header) = &mut s.header {
             header.append(&mut ready);
             let ordered = usize::from(header.first() == Some(&ORDERED_UDP));
@@ -1673,7 +1680,7 @@ impl Mux {
                 }
             }
         }
-        s.deliver(ready);
+        s.deliver(ready.into());
         s.finish_writes();
     }
 
@@ -2322,7 +2329,8 @@ async fn read_loop(
     events: mpsc::UnboundedSender<Io>,
     lease: Arc<Lease>,
 ) {
-    let mut buffer = vec![0; READ_CHUNK];
+    use bytes::BufMut;
+    let mut buffer = Vec::new();
     loop {
         let Ok(first) = reads.acquire().await else {
             return;
@@ -2337,68 +2345,60 @@ async fn read_loop(
                 .forget();
         }
         let capacity = extra + 1;
-        match &mut read {
-            LocalRead::Tcp(tcp) => {
-                // Idle sockets keep their flow slot, never shared data credit. A
-                // readiness false positive returns both credits before waiting again.
-                if tcp.readable().await.is_err() {
-                    let _ = events.send(Io::Failed(id));
-                    return;
-                }
-                let mut credit = lease.tx.take(capacity).await;
-                match tcp.try_read(&mut buffer[..capacity]) {
-                    Ok(0) => {
-                        let _ = events.send(Io::ReadEnd(id));
-                        return;
-                    }
-                    Ok(n) => {
-                        reads.add_permits(capacity - n);
-                        credit.truncate(n);
-                        if let Some(rate) = &lease.rate {
-                            rate.acquire(n).await;
-                        }
-                        if events
-                            .send(Io::ReadBudgeted(id, buffer[..n].to_vec(), credit))
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        reads.add_permits(capacity);
-                    }
-                    Err(_) => {
-                        let _ = events.send(Io::Failed(id));
-                        return;
-                    }
-                }
+        // Wait for socket readiness before reserving shared TX credit.
+        // A memory stream must obtain its credit only after a successful read.
+        let credit = if let LocalRead::Tcp(tcp) = &read {
+            if tcp.readable().await.is_err() {
+                let _ = events.send(Io::Failed(id));
+                return;
             }
-            LocalRead::Memory(stream) => {
-                // In-memory duplex channels wait without holding shared TX credit.
-                match stream.read(&mut buffer[..capacity]).await {
-                    Ok(0) => {
-                        let _ = events.send(Io::ReadEnd(id));
-                        return;
-                    }
-                    Ok(n) => {
-                        reads.add_permits(capacity - n);
-                        let credit = lease.tx.take(n).await;
-                        if let Some(rate) = &lease.rate {
-                            rate.acquire(n).await;
-                        }
-                        if events
-                            .send(Io::ReadBudgeted(id, buffer[..n].to_vec(), credit))
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    Err(_) => {
-                        let _ = events.send(Io::Failed(id));
-                        return;
-                    }
-                }
+            Some(lease.tx.take(capacity).await)
+        } else {
+            None
+        };
+        buffer.reserve_exact(capacity);
+        let mut dest = (&mut buffer).limit(capacity);
+        let result = match &mut read {
+            LocalRead::Tcp(tcp) => tcp.try_read_buf(&mut dest),
+            LocalRead::Memory(stream) => stream.read_buf(&mut dest).await,
+        };
+        let n = match result {
+            Ok(0) => {
+                let _ = events.send(Io::ReadEnd(id));
+                return;
             }
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                reads.add_permits(capacity);
+                continue;
+            }
+            Err(_) => {
+                let _ = events.send(Io::Failed(id));
+                return;
+            }
+        };
+        reads.add_permits(capacity - n);
+        let credit = match credit {
+            Some(mut reservation) => {
+                reservation.truncate(n);
+                reservation
+            }
+            None => lease.tx.take(n).await,
+        };
+        // Transfer the allocation for a full read. Small reads must not
+        // hold an entire read buffer in the unbounded event channel.
+        let data = if n == buffer.capacity() {
+            std::mem::take(&mut buffer)
+        } else {
+            let data = buffer.clone();
+            buffer.clear();
+            data
+        };
+        if let Some(rate) = &lease.rate {
+            rate.acquire(n).await;
+        }
+        if events.send(Io::ReadBudgeted(id, data, credit)).is_err() {
+            return;
         }
     }
 }
@@ -2430,7 +2430,7 @@ async fn write_loop(
                 while data.len() < READ_CHUNK {
                     match ops.try_recv() {
                         Ok(WriteOp::Data(next)) if next.len() <= READ_CHUNK - data.len() => {
-                            data.extend_from_slice(&next);
+                            data.append(next);
                         }
                         Ok(next) => {
                             pending = Some(next);
@@ -2489,20 +2489,45 @@ async fn write_loop(
 async fn write_payload<W: tokio::io::AsyncWrite + Unpin>(
     id: u32,
     write: &mut W,
-    data: &[u8],
+    data: &Delivery,
     lease: &Lease,
     events: &mpsc::UnboundedSender<Io>,
 ) -> io::Result<()> {
-    // Filling a receive hole can release a contiguous block larger than the
-    // host rate bucket's maximum burst. A whole-block request could never be
-    // granted; bounded chunks also release receive credit as writes progress.
-    for chunk in data.chunks(READ_CHUNK) {
-        if let Some(rate) = &lease.rate {
-            rate.acquire(chunk.len()).await;
+    // Both the host rate bucket and the receive-credit return cadence are
+    // bounded by READ_CHUNK, including after a large reordering gap closes.
+    let mut chunks = data.chunks();
+    let mut rest = chunks.next().unwrap_or_default();
+    while !rest.is_empty() {
+        let mut slices = [io::IoSlice::new(&[]); 8];
+        let mut bytes = 0;
+        let mut count = 0;
+        while !rest.is_empty() && bytes < READ_CHUNK && count < slices.len() {
+            let (head, tail) = rest.split_at(rest.len().min(READ_CHUNK - bytes));
+            slices[count] = io::IoSlice::new(head);
+            count += 1;
+            bytes += head.len();
+            rest = if tail.is_empty() {
+                chunks.next().unwrap_or_default()
+            } else {
+                tail
+            };
         }
-        write.write_all(chunk).await?;
+        if let Some(rate) = &lease.rate {
+            rate.acquire(bytes).await;
+        }
+        let mut remaining = &mut slices[..count];
+        while remaining.len() > 1 {
+            let n = write.write_vectored(remaining).await?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            io::IoSlice::advance_slices(&mut remaining, n);
+        }
+        if let Some(last) = remaining.first() {
+            write.write_all(last).await?;
+        }
         events
-            .send(Io::Written(id, chunk.len()))
+            .send(Io::Written(id, bytes))
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "stream mux ended"))?;
     }
     Ok(())
@@ -2746,6 +2771,39 @@ mod tests {
     use crate::runtime::{MAX_PATHS, stats};
 
     #[tokio::test]
+    async fn short_read_reuses_storage_without_exceeding_the_next_grant() {
+        let budget = Arc::new(Budget::default());
+        let lease = budget.try_flow().unwrap();
+        let reads = Arc::new(Semaphore::new(READ_CHUNK));
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (mut peer, stream) = tokio::io::duplex(READ_CHUNK * 2);
+        let (read, _write) = LocalStream::Memory(stream).split();
+        let task = tokio::spawn(read_loop(7, read, reads.clone(), events, lease));
+        timeout(Duration::from_secs(3), async {
+            peer.write_all(&[1; 17]).await.unwrap();
+            for (len, value) in [(17, 1), (READ_CHUNK - 17, 2), (17, 2)] {
+                let Some(Io::ReadBudgeted(7, data, credit)) = rx.recv().await else {
+                    panic!("expected local input");
+                };
+                assert_eq!(data, vec![value; len]);
+                assert_eq!(credit.len(), len);
+                if value == 1 {
+                    assert!(data.capacity() < READ_CHUNK);
+                    peer.write_all(&vec![2; READ_CHUNK]).await.unwrap();
+                    peer.shutdown().await.unwrap();
+                } else if len > 17 {
+                    reads.add_permits(18);
+                }
+            }
+            assert!(matches!(rx.recv().await, Some(Io::ReadEnd(7))));
+            task.await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(budget.snapshot(), (0, 0));
+    }
+
+    #[tokio::test]
     async fn ready_write_batches_coalesce_without_delaying_or_crossing_fin() {
         for finish_before_tail in [false, true] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2767,12 +2825,12 @@ mod tests {
             let total = expected.len() + usize::from(finish_before_tail) * 512;
             lease.retain_rx(lease.rx.try_take(total, false).unwrap());
             if finish_before_tail {
-                ops.send(WriteOp::Data(vec![7; 512])).unwrap();
+                ops.send(WriteOp::Data(vec![7; 512].into())).unwrap();
                 ops.send(WriteOp::Finish).unwrap();
-                ops.send(WriteOp::Data(vec![9; 512])).unwrap();
+                ops.send(WriteOp::Data(vec![9; 512].into())).unwrap();
             } else {
                 for _ in 0..READ_CHUNK / 512 {
-                    ops.send(WriteOp::Data(vec![7; 512])).unwrap();
+                    ops.send(WriteOp::Data(vec![7; 512].into())).unwrap();
                 }
                 ops.send(WriteOp::Finish).unwrap();
             }
@@ -2964,6 +3022,37 @@ mod tests {
         assert_eq!(budget.snapshot(), (0, 0));
     }
 
+    #[tokio::test]
+    async fn partial_vectored_writes_across_records_release_only_completed_chunks() {
+        let budget = Arc::new(Budget::default());
+        let lease = budget.try_flow().unwrap();
+        let mut data = Delivery::default();
+        for i in 0..7 {
+            data.append(vec![i; 23_000].into());
+        }
+        let expected = data.chunks().flatten().copied().collect::<Vec<_>>();
+        // The first write stops inside the second record. The credit
+        // boundary splits the third one, independently of socket capacity.
+        let (mut write, mut read) = tokio::io::duplex(30_001);
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            write_payload(9, &mut write, &data, &lease, &events)
+                .await
+                .unwrap();
+        });
+        let mut received = Vec::new();
+        timeout(Duration::from_secs(3), read.read_to_end(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        task.await.unwrap();
+        assert_eq!(received, expected);
+        for part in expected.chunks(READ_CHUNK) {
+            assert!(matches!(rx.try_recv(), Ok(Io::Written(9, n)) if n == part.len()));
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn reassembled_write_larger_than_rate_burst_makes_bounded_progress() {
         use tokio::io::AsyncReadExt;
@@ -2974,7 +3063,7 @@ mod tests {
         let (mut writer, mut reader) = tokio::io::duplex(size);
         let (events, mut received) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
-            write_payload(1, &mut writer, &vec![7; size], &lease, &events)
+            write_payload(1, &mut writer, &vec![7; size].into(), &lease, &events)
                 .await
                 .unwrap();
         });
@@ -4032,7 +4121,9 @@ mod tests {
         assert!(matches!(sent.decoded(), Frame::Data { fin: true, .. }));
         lease.retain_rx(lease.rx.try_take(4, true).unwrap());
         assert_eq!(
-            recv.on_data(0, true, b"back".to_vec(), now).unwrap(),
+            recv.on_data(0, true, b"back".to_vec(), now)
+                .unwrap()
+                .into_vec(),
             b"back"
         );
         let (released, _) = send

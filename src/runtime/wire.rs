@@ -1335,7 +1335,7 @@ mod tests {
                 else {
                     panic!("data")
                 };
-                delivered.extend(bytes.on_data(offset, fin, data, at).unwrap());
+                delivered.extend(bytes.on_data(offset, fin, data, at).unwrap().into_vec());
             }
         }
         assert_eq!(delivered, b"late");
