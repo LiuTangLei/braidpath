@@ -182,9 +182,10 @@ impl Bbr {
         } else {
             self.min_rtt
         };
-        let mut should_advance_gain_cycling = self
+        let elapsed = self
             .last_cycle_start
-            .is_some_and(|last| now.duration_since(last) > cycle_rtt);
+            .map_or(Duration::ZERO, |last| now.duration_since(last));
+        let mut should_advance_gain_cycling = elapsed > cycle_rtt;
         // If the pacing gain is above 1.0, the connection is trying to probe the
         // bandwidth by increasing the number of bytes in flight to at least
         // pacing_gain * BDP.  Make sure that it actually reaches the target, as
@@ -200,16 +201,29 @@ impl Bbr {
         }
 
         if self.pacing_gain < 1.0 {
-            if in_flight <= self.get_target_cwnd(1.0) {
+            let target = self.get_target_cwnd(1.0);
+            if in_flight <= target {
                 should_advance_gain_cycling = true;
             } else if should_advance_gain_cycling {
-                if !delayed {
+                // A busy reverse link can keep ACKs in transit even after
+                // the forward queue drains. After four current RTTs at low
+                // gain, tolerate one packet of rounding in the estimated
+                // flight, only when this ACK delivered at least that excess.
+                let limit = if delayed {
+                    self.init_cwnd
+                } else if !self.small_probe
+                    && !self.recovery_state.in_recovery()
+                    && !self.loss_state.has_losses()
+                    && elapsed >= self.smoothed_rtt * 4
+                {
+                    target.saturating_add(bytes_acked.min(self.current_mtu))
+                } else {
                     return;
-                }
+                };
                 let low_flight = (self.max_bandwidth.get_estimate() as f64
                     * self.smoothed_rtt.as_secs_f64()
                     * f64::from(self.pacing_gain)) as u64;
-                if in_flight > low_flight.min(self.init_cwnd) {
+                if in_flight > low_flight.min(limit) {
                     return;
                 }
             }
@@ -1357,6 +1371,44 @@ mod regression_tests {
             (28, 90_000, 2),
         ] {
             bbr.update_gain_cycle_phase(start + Duration::from_millis(ms), flight, 1452);
+            assert_eq!(bbr.current_cycle_offset, phase, "at {ms} ms");
+        }
+    }
+
+    #[test]
+    fn sustained_low_gain_allows_at_most_one_packet_of_slack() {
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1452);
+        let sent = Instant::now();
+        let state = bbr.on_packet_sent(sent, 0);
+        let start = sent + Duration::from_millis(10);
+        bbr.on_packet_acked(start, sent, 100_000, state);
+        bbr.max_bandwidth.end_acks(1);
+        bbr.mode = Mode::ProbeBw;
+        bbr.min_rtt = Duration::from_millis(20);
+        bbr.smoothed_rtt = Duration::from_millis(32);
+        bbr.cwnd = 400_000;
+        bbr.last_cycle_start = Some(start);
+        bbr.current_cycle_offset = 1;
+        bbr.pacing_gain = K_PACING_GAIN[1];
+
+        // At 10 MB/s the old BDP is 200 kB. After four current RTTs,
+        // the reduced rate sustains 240 kB. Even a large ACK must
+        // leave no more than one extra packet in flight.
+        let mut queued = bbr.clone();
+        queued.update_gain_cycle_phase(start + Duration::from_millis(150), 201_453, 50_000);
+        assert_eq!(queued.current_cycle_offset, 1);
+        let mut lossy = bbr.clone();
+        lossy.small_probe = true;
+        lossy.update_gain_cycle_phase(start + Duration::from_millis(150), 201_452, 10_000);
+        assert_eq!(lossy.current_cycle_offset, 1);
+
+        let mut recovery = bbr.clone();
+        recovery.loss_state.lost_bytes = 1452;
+        recovery.update_gain_cycle_phase(start + Duration::from_millis(150), 201_452, 10_000);
+        assert_eq!(recovery.current_cycle_offset, 1);
+
+        for (ms, acked, phase) in [(127, 1452, 1), (128, 1451, 1), (129, 1452, 2)] {
+            bbr.update_gain_cycle_phase(start + Duration::from_millis(ms), 201_452, acked);
             assert_eq!(bbr.current_cycle_offset, phase, "at {ms} ms");
         }
     }

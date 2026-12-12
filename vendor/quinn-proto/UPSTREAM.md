@@ -148,6 +148,14 @@ allow exit when the remaining flight fits the reduced rate over that RTT,
 capped at the initial window. Recovery and reduced probes after burst loss
 keep the original phase timing and drain threshold.
 
+Outside that small-window case, a low-gain phase can outlast its probe
+when the return path delays acknowledgments. After four smoothed RTTs at
+low gain, BBR can advance to neutral with at most one path MTU above the
+original target. The current ACK batch must cover the excess and the
+remaining flight must fit the reduced rate over a smoothed RTT. A loss
+in that batch, recovery or reduced probing disables this allowance.
+The ordinary early exit at the original target remains immediate.
+
 The controller interface also exposes whether BBR is currently in its native
 RTT-probe phase. Other controllers return false. This is phase telemetry only;
 it does not change BBR's probe timing, pacing, loss response or flight window.
