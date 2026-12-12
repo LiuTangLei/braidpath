@@ -61,9 +61,50 @@ pub(super) fn receiver_delay_us(path: &OutPath) -> u64 {
     }
 }
 
+/// A full loss report can finalize old symbols long after the last transit
+/// sample. Do not let that refresh an isolated delay spike indefinitely.
+/// Both feedback and probe replies belong to this path's authenticated
+/// generation. Require even the probe's send time to follow delivery.
+fn interactive_transit_ms(
+    snapshot: &super::quality::Snapshot,
+    now_us: u64,
+    min_rtt_ms: f64,
+    rtt_ms: f64,
+) -> f64 {
+    let received = &snapshot.sender_estimate;
+    let delay = received.delay_variation_ms;
+    let (Some(delivered), Some(probed)) =
+        (received.delivered_updated_us, snapshot.probe_updated_us)
+    else {
+        return delay;
+    };
+    let interval = super::quality::INTERVAL_US;
+    let latest = snapshot.probe_rtt_latest_ms;
+    let recent = snapshot.probe_rtt_ms.max(latest);
+    let ceiling = min_rtt_ms + (min_rtt_ms / 4.0).max(2.0);
+    if received.network_expected() < 16
+        || received.loss_rate != 0.0
+        || received.sample_loss_rate != 0.0
+        || now_us.saturating_sub(delivered) < interval
+        || probed > now_us
+        || now_us - probed > interval
+        || latest <= 0.0
+        || probed.saturating_sub((latest * 1000.0).ceil() as u64) <= delivered
+        || min_rtt_ms <= 0.0
+        || rtt_ms > ceiling
+        || recent > ceiling
+    {
+        return delay;
+    }
+    // Only discount uncorroborated receiver variation. Flight, live RTT
+    // inflation and the local writer queue still price the route below.
+    delay.min((recent - min_rtt_ms).max(0.0))
+}
+
 fn measurements<T>(
     path: &OutPath,
     flight: u64,
+    interactive: bool,
     sample: impl FnOnce(&super::quality::Estimate, u64, f64) -> T,
 ) -> (f64, Option<T>) {
     let rtt_ms = path.conn.rtt_hint().as_secs_f64() * 1000.0;
@@ -74,7 +115,11 @@ fn measurements<T>(
         let now_us = super::quality_time(path);
         if fresh_delivery(received, now_us) {
             (
-                received.delay_variation_ms,
+                if interactive {
+                    interactive_transit_ms(&feedback.snapshot, now_us, min_rtt_ms, rtt_ms)
+                } else {
+                    received.delay_variation_ms
+                },
                 (received.expected >= 16).then(|| sample(received, now_us, rtt_ms)),
             )
         } else {
@@ -100,8 +145,10 @@ fn measurements<T>(
     (delay, quality)
 }
 
-pub(super) fn route_estimate(path: &OutPath, flight: u64) -> (f64, Option<f64>) {
-    let (delay, loss) = measurements(path, flight, |received, _, _| received.loss_rate);
+pub(super) fn route_estimate(path: &OutPath, flight: u64, interactive: bool) -> (f64, Option<f64>) {
+    let (delay, loss) = measurements(path, flight, interactive, |received, _, _| {
+        received.loss_rate
+    });
     (
         delay,
         loss.filter(|loss| loss.is_finite())
@@ -110,7 +157,7 @@ pub(super) fn route_estimate(path: &OutPath, flight: u64) -> (f64, Option<f64>) 
 }
 
 fn estimate(path: &OutPath) -> Estimate {
-    let (delay_ms, quality) = measurements(path, 0, |received, now_us, rtt_ms| Quality {
+    let (delay_ms, quality) = measurements(path, 0, false, |received, now_us, rtt_ms| Quality {
         loss_rate: received.loss_rate,
         weight: super::scheduler::weight(received, now_us, rtt_ms),
     });
@@ -127,11 +174,14 @@ pub(super) fn frontier_sample(
     path: &OutPath,
     frame_bytes: usize,
     used: u8,
+    interactive: bool,
 ) -> Option<super::super::sender_frontier::Sample> {
     // Match UDP ranking under bulk load. Flight is a scheduling hint only,
     // so leave the admission masks and their loss weights independent of it.
     let (_, _, flight) = path.conn.path_delivery_hint();
-    let (finish_ms, loss) = measurements(path, flight, |received, _, _| received.loss_rate);
+    let (finish_ms, loss) = measurements(path, flight, interactive, |received, _, _| {
+        received.loss_rate
+    });
     Some(super::super::sender_frontier::Sample {
         id: path.id,
         finish_ms,
@@ -301,6 +351,93 @@ pub(super) fn copy_ready(path: &OutPath, used: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interactive_probe_supersedes_finalized_but_stale_transit() {
+        use super::super::quality::{Probe, Report, State};
+        let mut path = State::new(9);
+        for _ in 0..32 {
+            path.admitted(128);
+        }
+        let mut report = Report {
+            id: 0,
+            generation: 9,
+            sent: 0,
+            number: 1,
+            expected: 0,
+            received: 0,
+            delay_us: 28_640,
+            received_bytes: 4096,
+            report_time_us: 500_000,
+        };
+        path.apply(&report, 1_500_000).unwrap();
+        let mut reply = Probe {
+            generation: 8,
+            nonce: 1,
+            response: true,
+        };
+        path.probe_admitted(1, 1_950_000);
+        assert!(path.apply_probe(&reply, 1_980_000).is_err());
+        assert!(path.snapshot.probe_updated_us.is_none());
+        reply.generation = 9;
+        path.apply_probe(&reply, 1_980_000).unwrap();
+        // A later loss-window report finalizes the very same delivered
+        // bytes. Its timestamp is not a new measurement of transit delay.
+        report.number += 1;
+        report.report_time_us += 500_000;
+        report.expected = 32;
+        report.received = 32;
+        path.apply(&report, 2_000_000).unwrap();
+        assert!(path.apply(&report, 2_010_000).is_err());
+        let s = path.snapshot;
+        assert_eq!(s.sender_estimate.updated_us, Some(2_000_000));
+        assert_eq!(s.sender_estimate.delivered_updated_us, Some(1_500_000));
+        let stale = s.sender_estimate.delay_variation_ms;
+        let delay = interactive_transit_ms(&s, 2_030_000, 26.0, 29.0);
+        let sibling = delay_estimate(29.0, 53.0, 12.0, 0, 200_000);
+        assert!(delay_estimate(26.0, 29.0, stale, 0, 200_000) > sibling);
+        assert_eq!(delay, 4.0);
+        assert!(delay_estimate(26.0, 29.0, delay, 0, 200_000) < sibling);
+        assert!(delay_estimate(26.0, 29.0, delay, 200_000, 200_000) > sibling);
+    }
+
+    #[test]
+    fn interactive_delay_preserves_congestion_and_rejects_stale_or_reordered_probes() {
+        use super::super::quality::{Estimate, Snapshot};
+        let mut s = Snapshot {
+            sender_estimate: Estimate {
+                expected: 64,
+                delay_variation_ms: 30.0,
+                delivered_updated_us: Some(1_000_000),
+                ..Default::default()
+            },
+            probe_rtt_ms: 27.0,
+            probe_rtt_latest_ms: 28.0,
+            probe_updated_us: Some(1_800_000),
+            ..Default::default()
+        };
+        let delay = |s: &Snapshot| interactive_transit_ms(s, 2_000_000, 26.0, 29.0);
+        assert_eq!(delay(&s), 2.0);
+        assert_eq!(interactive_transit_ms(&s, 2_000_000, 26.0, 51.0), 30.0);
+        for stamp in [None, Some(999_000), Some(1_350_000), Some(2_010_000)] {
+            s.probe_updated_us = stamp;
+            assert_eq!(delay(&s), 30.0);
+        }
+        s.probe_updated_us = Some(1_800_000);
+        s.probe_rtt_latest_ms = 50.0;
+        assert_eq!(delay(&s), 30.0);
+        s.probe_rtt_latest_ms = 28.0;
+        s.probe_rtt_ms = 45.0;
+        assert_eq!(delay(&s), 30.0);
+        s.probe_rtt_ms = 27.0;
+        s.sender_estimate.loss_rate = 0.01;
+        assert_eq!(delay(&s), 30.0);
+        s.sender_estimate.loss_rate = 0.0;
+        s.sender_estimate.delivered_updated_us = Some(1_950_000);
+        assert_eq!(delay(&s), 30.0);
+        s.sender_estimate.delivered_updated_us = Some(1_780_000);
+        assert_eq!(interactive_transit_ms(&s, 2_290_000, 26.0, 29.0), 30.0);
+    }
 
     #[test]
     fn flight_only_charges_excess_and_does_not_stack_with_rtt_or_receiver_queue() {

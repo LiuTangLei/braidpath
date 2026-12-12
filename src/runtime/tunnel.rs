@@ -3576,6 +3576,19 @@ async fn sender_with_inputs(
             if is_small && policy.adaptive && !gaming_datagram && !escaping_retry && order.len() > 1
             {
                 frontier.small_rank_evaluations += 1;
+                // Rank only admitted candidates: never widen the loss/timing
+                // mask, change retries, or disturb Game and UDP traffic.
+                let interactive = !repair
+                    && !policy.game_mode
+                    && policy.fec == automatic_fec::AUTO
+                    && front.flow.is_some_and(|flow| {
+                        stream::stream_id(flow).is_some()
+                            && !tcp::is_ordered_udp_data(flow)
+                            && !stream::is_ack_flow(flow)
+                    })
+                    && front.hold.as_ref().is_some_and(|hold| {
+                        hold.interactive() && hold.transmission() == 1 && !hold.local_retry()
+                    });
                 let ids: Vec<_> = order.iter().map(|i| paths[*i].id).collect();
                 let samples: Vec<_> = order
                     .iter()
@@ -3588,6 +3601,7 @@ async fn sender_with_inputs(
                             path,
                             frame,
                             if repair { used } else { 0 },
+                            interactive,
                         )?;
                         let reserve = if Some(path.group) == reserved_group {
                             feedback_reserve
@@ -3628,7 +3642,12 @@ async fn sender_with_inputs(
                         }
                     }
                 } else if !repair && !latency_datagram {
-                    native_return::udp_order(&mut order, &paths, policy.latency_target_ms);
+                    native_return::order_datagrams(
+                        &mut order,
+                        &paths,
+                        policy.latency_target_ms,
+                        interactive,
+                    );
                 }
             }
             let mut accepted = None;

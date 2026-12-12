@@ -79,11 +79,12 @@ fn rank_udp(routes: &mut [UdpRoute], slack_ms: f64) {
             .then_with(|| a.delay_ms.total_cmp(&b.delay_ms))
     });
 }
-fn udp_route(index: usize, path: &OutPath) -> UdpRoute {
+fn udp_route(index: usize, path: &OutPath, interactive: bool) -> UdpRoute {
     let (sent, lost, flight) = path.conn.path_delivery_hint();
     let quic_loss =
         (sent >= 64 || (sent >= 16 && lost >= 4)).then(|| (lost as f64 / sent as f64).min(1.0));
-    let (delay_ms, feedback_loss) = super::small_delivery::route_estimate(path, flight);
+    let (delay_ms, feedback_loss) =
+        super::small_delivery::route_estimate(path, flight, interactive);
     let writer_loss = path
         .native_return
         .as_ref()
@@ -106,13 +107,22 @@ fn udp_route(index: usize, path: &OutPath) -> UdpRoute {
 /// feedback are transport/session evidence; this is only ordering and never
 /// removes a fallback.
 pub(super) fn udp_order(order: &mut [usize], paths: &[OutPath], target_ms: u64) {
+    order_datagrams(order, paths, target_ms, false);
+}
+
+pub(super) fn order_datagrams(
+    order: &mut [usize],
+    paths: &[OutPath],
+    target_ms: u64,
+    interactive: bool,
+) {
     if order.len() < 2 {
         return;
     }
     let mut routes = [UdpRoute::default(); super::MAX_PATHS];
     let routes = &mut routes[..order.len()];
     for (route, &index) in routes.iter_mut().zip(order.iter()) {
-        *route = udp_route(index, &paths[index]);
+        *route = udp_route(index, &paths[index], interactive);
     }
     rank_udp(routes, target_ms.min(20) as f64);
     for (index, route) in order.iter_mut().zip(routes) {
