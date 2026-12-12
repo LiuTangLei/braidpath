@@ -36,8 +36,6 @@ pub struct Bbr {
     pacing_gain: f32,
     high_gain: f32,
     drain_gain: f32,
-    cwnd_gain: f32,
-    high_cwnd_gain: f32,
     last_cycle_start: Option<Instant>,
     current_cycle_offset: u8,
     init_cwnd: u64,
@@ -80,8 +78,6 @@ impl Bbr {
             pacing_gain: K_DEFAULT_HIGH_GAIN,
             high_gain: K_DEFAULT_HIGH_GAIN,
             drain_gain: 1.0 / K_DEFAULT_HIGH_GAIN,
-            cwnd_gain: K_DEFAULT_HIGH_GAIN,
-            high_cwnd_gain: K_DEFAULT_HIGH_GAIN,
             last_cycle_start: None,
             current_cycle_offset: 0,
             init_cwnd: initial_window,
@@ -110,12 +106,10 @@ impl Bbr {
     fn enter_startup_mode(&mut self) {
         self.mode = Mode::Startup;
         self.pacing_gain = self.high_gain;
-        self.cwnd_gain = self.high_cwnd_gain;
     }
 
     fn enter_probe_bandwidth_mode(&mut self, now: Instant) {
         self.mode = Mode::ProbeBw;
-        self.cwnd_gain = K_DERIVED_HIGH_CWNDGAIN;
         self.last_cycle_start = Some(now);
         // Pick a random offset for the gain cycle out of {0, 2..7} range. 1 is
         // excluded because in that case increased gain and decreased gain would not
@@ -209,7 +203,6 @@ impl Bbr {
         if self.mode == Mode::Startup && self.is_at_full_bandwidth {
             self.mode = Mode::Drain;
             self.pacing_gain = self.drain_gain;
-            self.cwnd_gain = self.high_cwnd_gain;
         }
         if self.mode == Mode::Drain && in_flight <= self.get_target_cwnd(1.0) {
             self.enter_probe_bandwidth_mode(now);
@@ -304,14 +297,6 @@ impl Bbr {
             return;
         }
 
-        // Pace at the rate of initial_window / RTT as soon as RTT measurements are
-        // available.
-        if self.pacing_rate == 0 && self.min_rtt.as_nanos() != 0 {
-            self.pacing_rate =
-                BandwidthEstimation::bw_from_delta(self.init_cwnd, self.min_rtt).unwrap();
-            return;
-        }
-
         // Without queue pressure, preserve startup pacing across sample noise.
         if self.pacing_rate < target_rate {
             self.pacing_rate = target_rate;
@@ -322,10 +307,21 @@ impl Bbr {
         if self.mode == Mode::ProbeRtt {
             return;
         }
-        let mut target_window = self.get_target_cwnd(self.cwnd_gain);
+        let mut target_window = self.get_target_cwnd(K_CWND_GAIN);
         if self.is_at_full_bandwidth {
             // Add the max recently measured ack aggregation to CWND.
             target_window += self.ack_aggregation.max_ack_height.get();
+            // On sub-tick paths a single very fast ACK can shrink the BDP
+            // below a send burst. Waiting for the pacing timer then lowers
+            // the delivery estimate on every round, even without packet loss.
+            // Allow one timer tick of measured delivery, capped at the initial
+            // window. Keep pacing, recovery and the actual RTT sample intact.
+            if self.min_rtt < crate::TIMER_GRANULARITY {
+                let per_tick = (u128::from(self.max_bandwidth.get_estimate())
+                    * crate::TIMER_GRANULARITY.as_nanos()
+                    / 1_000_000_000) as u64;
+                target_window = target_window.max(per_tick.min(self.init_cwnd));
+            }
         } else {
             // Add the most recent excess acked.  Because CWND never decreases in
             // STARTUP, this will automatically create a very localized max filter.
@@ -439,6 +435,16 @@ impl Controller for Bbr {
     fn on_rtt_sample(&mut self, now: Instant, sent: Instant, sample: Duration) {
         if sample.is_zero() || sent >= now {
             return;
+        }
+        // The connection updates its RTT estimator *after* on_end_acks.
+        // Seed startup with the first measured flight instead of the
+        // estimator's initial guess, at most one initial window per tick.
+        if self.mode == Mode::Startup && self.pacing_rate == 0 {
+            self.pacing_rate = BandwidthEstimation::bw_from_delta(
+                self.init_cwnd,
+                sample.max(crate::TIMER_GRANULARITY),
+            )
+            .unwrap();
         }
         if self.idle_restart.is_some_and(|resumed| sent >= resumed) {
             // Consume this opportunity even before expiry or during ProbeRtt.
@@ -722,10 +728,11 @@ fn calculate_min_window(current_mtu: u64) -> u64 {
     4 * current_mtu
 }
 
-// The gain used for the STARTUP, equal to 2/ln(2).
+// STARTUP pacing gain, equal to 2/ln(2).
 const K_DEFAULT_HIGH_GAIN: f32 = 2.885;
-// The newly derived CWND gain for STARTUP, 2.
-const K_DERIVED_HIGH_CWNDGAIN: f32 = 2.0;
+// Two BDPs permit a full round of growth. Using the higher startup
+// pacing gain here as well can fill the queue before its first RTT signal.
+const K_CWND_GAIN: f32 = 2.0;
 // The cycle of gains used during the ProbeBw stage.
 const K_PACING_GAIN: [f32; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
 
@@ -741,6 +748,26 @@ const DRAIN_TO_TARGET: bool = true;
 #[cfg(test)]
 mod regression_tests {
     use super::*;
+
+    #[test]
+    fn sub_tick_rtt_retains_one_tick_of_delivery_without_enlarging_probes() {
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let sent = Instant::now();
+        let state = bbr.on_packet_sent(sent, 0);
+        bbr.on_packet_acked(sent + Duration::from_millis(1), sent, 64_000, state);
+        bbr.max_bandwidth.end_acks(1);
+        bbr.is_at_full_bandwidth = true;
+        bbr.mode = Mode::ProbeBw;
+        bbr.min_rtt = Duration::from_micros(5);
+        bbr.calculate_cwnd(1200, 0);
+        assert_eq!(bbr.window(), 64_000);
+        bbr.mode = Mode::ProbeRtt;
+        assert_eq!(bbr.window(), bbr.min_cwnd);
+        bbr.mode = Mode::ProbeBw;
+        bbr.min_rtt = Duration::from_millis(20);
+        bbr.calculate_cwnd(1200, 0);
+        assert_eq!(bbr.window(), 65_200, "growth remains ACK-clocked");
+    }
 
     #[test]
     fn native_rtt_probe_hint_tracks_the_actual_controller_phase() {
@@ -802,8 +829,15 @@ mod regression_tests {
     #[test]
     fn startup_stops_growing_an_already_satisfied_window() {
         let mut controller = Bbr::new(Arc::new(BbrConfig::default()), 1200);
-        controller.acked_bytes = controller.init_cwnd;
-        controller.cwnd = controller.get_target_cwnd(controller.cwnd_gain) + 1200;
+        let sent = Instant::now();
+        let rtt = Duration::from_millis(80);
+        let state = controller.on_packet_sent(sent, 0);
+        controller.on_packet_acked(sent + rtt, sent, 500_000, state);
+        controller.max_bandwidth.end_acks(1);
+        controller.min_rtt = rtt;
+        controller.acked_bytes = 500_000;
+        // Two measured flights suffice even with the higher startup pacing gain.
+        controller.cwnd = 1_000_000;
         let window = controller.cwnd;
         for _ in 0..100 {
             controller.calculate_cwnd(1200, 0);
@@ -877,9 +911,11 @@ mod regression_tests {
             sent,
             1200,
             false,
-            &RttEstimator::new(Duration::from_millis(100)),
+            &RttEstimator::new(Duration::from_millis(333)),
         );
+        controller.on_rtt_sample(now, sent, now - sent);
         controller.on_end_acks(now, 0, false, Some(1));
+        assert_eq!(controller.pacing_rate(), Some(controller.init_cwnd * 10));
         assert_eq!(controller.mode, Mode::Startup);
         assert!(!controller.is_min_rtt_expired(now + Duration::from_secs(9), false));
         assert!(controller.is_min_rtt_expired(now + Duration::from_secs(11), false));

@@ -81,6 +81,14 @@ compares the current window against its target, correcting a comparison of the
 unitless gain against a byte count that otherwise allowed continued growth
 after the target was reached; a bounded-growth regression covers this.
 
+BBR seeds startup pacing from the first positive RTT sample for the current
+path. The RTT estimator still holds its initial guess at that point in ACK
+processing. The seed is limited to one initial window per timer tick.
+Startup and drain now use the same base congestion window target as ProbeBW,
+twice the estimated bandwidth-delay product. The higher startup pacing gain
+still controls the rate of transmission. ACK aggregation and the initial
+window allowance still apply.
+
 The local BBR startup controller uses the high ProbeBW pacing gain while
 smoothed RTT exceeds the path minimum by at least the larger of 10 ms and
 one quarter of the minimum, after one initial window has been acknowledged.
@@ -90,6 +98,12 @@ floor) lets a round count toward startup exit even when the selected packet
 was application-limited. If bandwidth misses the existing 25% growth target
 in such a round, BBR enters drain. A path change or RTT probe clears both
 queue observations. The delivery-rate filter keeps its original sampling rules.
+
+Once BBR reaches full bandwidth, a minimum RTT below the transport timer
+granularity can leave too little data in flight between pacing wakeups. For
+these paths the normal congestion window target includes a floor of one timer
+tick of measured delivery, capped at the initial window. The actual RTT,
+ACK-clocked growth, pacing rate, recovery limit and ProbeRTT window are unchanged.
 
 The controller interface also exposes whether BBR is currently in its native
 RTT-probe phase. Other controllers return false. This is phase telemetry only;
