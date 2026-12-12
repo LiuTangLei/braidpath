@@ -131,3 +131,10 @@ When there are no selective ACK ranges, acknowledging a contiguous prefix
 advances it directly. Overlapping ACKs still count each byte once. Local
 send-buffer tests cover partial trimming, reordered ACKs, retransmission,
 reuse after draining the queue and replay from the first segment.
+
+After removing header protection, the decoder stores small packet headers
+inline. A short header needs at most 25 bytes for the flags, destination
+connection ID and packet number. Advancing the payload cursor avoids a
+shared buffer split for these headers. Larger headers and Initial headers
+with token slices retain shared storage. The decoder passes the exact
+original unprotected bytes to packet authentication in both cases.

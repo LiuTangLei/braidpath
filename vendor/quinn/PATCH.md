@@ -24,6 +24,11 @@ transport-error queue is not enabled. `tests/udp_backend.rs` exercises the real
 Tokio adapter's error policy and IPv4/IPv6 receive boundaries, including GSO when
 the socket advertises it.
 
+When the endpoint separates a GRO receive into datagrams, it moves the
+remaining buffer into the last datagram. This avoids creating a shared
+owner for an empty tail. A single datagram takes this path directly. UDP
+boundaries, connection routing and event delivery order are unchanged.
+
 The new receive interface index and kernel timestamp fields remain available in
 `RecvMeta`; the protocol driver continues to use its existing receive clock and
 address metadata. This dependency change does not claim timestamp-driven RTT

@@ -797,7 +797,13 @@ impl RecvState {
                     for (meta, buf) in metas.iter().zip(iovs.iter()).take(msgs) {
                         let mut data: BytesMut = buf[0..meta.len].into();
                         while !data.is_empty() {
-                            let buf = data.split_to(meta.stride.min(data.len()));
+                            // The last (often only) datagram can take the buffer
+                            // without creating another shared owner for an empty tail.
+                            let buf = if data.len() <= meta.stride {
+                                mem::take(&mut data)
+                            } else {
+                                data.split_to(meta.stride)
+                            };
                             let mut response_buffer = Vec::new();
                             match endpoint.handle(
                                 now,

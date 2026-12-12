@@ -141,7 +141,7 @@ impl PartialDecode {
                     number,
                     version,
                 }),
-                header_data,
+                header_data: HeaderData::Shared(header_data),
                 payload: bytes,
             });
         }
@@ -193,9 +193,10 @@ impl PartialDecode {
 
         let header_len = buf.position() as usize;
         let mut bytes = buf.into_inner();
+        let header_data = HeaderData::take(&mut bytes, header_len);
         Ok(Packet {
             header,
-            header_data: bytes.split_to(header_len).freeze(),
+            header_data,
             payload: bytes,
         })
     }
@@ -219,9 +220,46 @@ impl PartialDecode {
     }
 }
 
+// Flags, destination connection ID and packet number. Keep the exact
+// unprotected bytes for authentication without sharing the payload buffer.
+const MAX_SHORT_HEADER: usize = 1 + crate::MAX_CID_SIZE + 4;
+
+pub(crate) enum HeaderData {
+    Inline {
+        bytes: [u8; MAX_SHORT_HEADER],
+        len: u8,
+    },
+    Shared(Bytes),
+}
+
+impl HeaderData {
+    fn take(buf: &mut BytesMut, len: usize) -> Self {
+        if len > MAX_SHORT_HEADER {
+            return Self::Shared(buf.split_to(len).freeze());
+        }
+        let mut bytes = [0; MAX_SHORT_HEADER];
+        bytes[..len].copy_from_slice(&buf[..len]);
+        buf.advance(len);
+        Self::Inline {
+            bytes,
+            len: len as u8,
+        }
+    }
+}
+
+impl std::ops::Deref for HeaderData {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Inline { bytes, len } => &bytes[..usize::from(*len)],
+            Self::Shared(bytes) => bytes,
+        }
+    }
+}
+
 pub(crate) struct Packet {
     pub(crate) header: Header,
-    pub(crate) header_data: Bytes,
+    pub(crate) header_data: HeaderData,
     pub(crate) payload: BytesMut,
 }
 
@@ -237,7 +275,7 @@ impl Packet {
 
 pub(crate) struct InitialPacket {
     pub(crate) header: InitialHeader,
-    pub(crate) header_data: Bytes,
+    pub(crate) header_data: HeaderData,
     pub(crate) payload: BytesMut,
 }
 
@@ -901,6 +939,26 @@ mod tests {
     use super::*;
     use hex_literal::hex;
     use std::io;
+
+    #[test]
+    fn header_and_mutable_payload_preserve_their_exact_boundaries() {
+        let raw: Vec<_> = (0..=255u8).collect();
+        for len in 2..=MAX_SHORT_HEADER + 1 {
+            let mut burst = BytesMut::from(&raw[..]);
+            let mut packet = burst.split_to(127);
+            let body = packet[len..].as_ptr();
+            let header = HeaderData::take(&mut packet, len);
+            assert_eq!(
+                matches!(header, HeaderData::Inline { .. }),
+                len <= MAX_SHORT_HEADER
+            );
+            assert_eq!(packet.as_ptr(), body);
+            assert_eq!(&packet[..], &raw[len..127]);
+            packet.fill(0);
+            assert_eq!(&header[..], &raw[..len]);
+            assert_eq!(&burst[..], &raw[127..]);
+        }
+    }
 
     fn check_pn(typed: PacketNumber, encoded: &[u8]) {
         let mut buf = Vec::new();
