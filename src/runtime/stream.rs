@@ -1961,7 +1961,10 @@ impl Receiver {
         }
         self.duplicates += duplicate;
         self.unacknowledged += 1;
-        if ack_immediately {
+        // FIN can arrive on a faster path than the last missing bytes.
+        // Once the gap closes, the mux may retire this stream before a
+        // delayed ACK fires. Include the virtual FIN byte immediately.
+        if ack_immediately || (self.fin_received() && !ready.is_empty()) {
             self.ack_now = true;
         } else if duplicate > 0 {
             // One immediate duplicate report preserves loss-recovery feedback.
@@ -3469,6 +3472,41 @@ mod tests {
         assert!(recovery.retransmission);
         assert_eq!(recovery.start, 0);
         assert!(!sender.failed(late));
+    }
+
+    #[test]
+    fn closing_the_last_gap_acknowledges_an_early_fin_before_retirement() {
+        for tail in [b"".as_slice(), b"tail"] {
+            let now = Instant::now();
+            let mut sender = Sender::new(false);
+            let mut receiver = Receiver::default();
+            sender.push(b"head");
+            let head = sender.poll_transmit(now).unwrap();
+            sender.push(tail);
+            sender.finish();
+            let (offset, fin, bytes) = data(&sender.poll_transmit(now).unwrap().decoded());
+            assert!(fin);
+            assert!(
+                receiver
+                    .on_data(offset, fin, bytes, now)
+                    .unwrap()
+                    .is_empty()
+            );
+            let early = receiver.take_ack(now, INITIAL_WINDOW).unwrap();
+            assert_eq!(early.cumulative, 0);
+            sender.on_ack(&early, now).unwrap();
+            assert!(!sender.finished());
+
+            let (offset, fin, bytes) = data(&head.decoded());
+            let ready = receiver.on_data(offset, fin, bytes, now).unwrap();
+            receiver.consumed(ready.len() as u64, INITIAL_WINDOW);
+            assert!(receiver.finished());
+            let ack = receiver.take_ack(now, INITIAL_WINDOW).expect("final ACK");
+            assert_eq!(ack.cumulative, sender.written() + 1);
+            sender.on_ack(&ack, now).unwrap();
+            assert!(sender.finished());
+            assert!(receiver.next_deadline().is_none());
+        }
     }
 
     #[test]
