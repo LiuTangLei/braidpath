@@ -40,7 +40,6 @@ pub struct Bbr {
     current_cycle_offset: u8,
     init_cwnd: u64,
     min_cwnd: u64,
-    prev_in_flight_count: u64,
     exit_probe_rtt_at: Option<Instant>,
     probe_rtt_last_started_at: Option<Instant>,
     min_rtt: Duration,
@@ -82,7 +81,6 @@ impl Bbr {
             current_cycle_offset: 0,
             init_cwnd: initial_window,
             min_cwnd: calculate_min_window(current_mtu as u64),
-            prev_in_flight_count: 0,
             exit_probe_rtt_at: None,
             probe_rtt_last_started_at: None,
             min_rtt: Default::default(),
@@ -155,7 +153,7 @@ impl Bbr {
         }
     }
 
-    fn update_gain_cycle_phase(&mut self, now: Instant, in_flight: u64) {
+    fn update_gain_cycle_phase(&mut self, now: Instant, in_flight: u64, bytes_acked: u64) {
         // In most cases, the cycle is advanced after an RTT passes.
         let mut should_advance_gain_cycling = self
             .last_cycle_start
@@ -165,10 +163,12 @@ impl Bbr {
         // bandwidth by increasing the number of bytes in flight to at least
         // pacing_gain * BDP.  Make sure that it actually reaches the target, as
         // long as there are no losses suggesting that the buffers are not able to
-        // hold that much.
+        // hold that much. Recovery has already removed this ACK batch from
+        // the flight. Include the delivered bytes when checking the probe
+        // target, but use only the remaining flight to judge draining.
         if self.pacing_gain > 1.0
             && !self.loss_state.has_losses()
-            && self.prev_in_flight_count < self.get_target_cwnd(self.pacing_gain)
+            && in_flight.saturating_add(bytes_acked) < self.get_target_cwnd(self.pacing_gain)
         {
             should_advance_gain_cycling = false;
         }
@@ -526,7 +526,7 @@ impl Controller for Bbr {
         self.update_recovery_state(is_round_start);
 
         if self.mode == Mode::ProbeBw {
-            self.update_gain_cycle_phase(now, in_flight);
+            self.update_gain_cycle_phase(now, in_flight, bytes_acked);
         }
 
         if self.mode == Mode::Startup {
@@ -549,7 +549,6 @@ impl Controller for Bbr {
         self.calculate_cwnd(bytes_acked, excess_acked);
         self.calculate_recovery_window(bytes_acked, self.loss_state.lost_bytes, in_flight);
 
-        self.prev_in_flight_count = in_flight;
         self.loss_state.reset();
     }
 
@@ -1132,6 +1131,37 @@ mod regression_tests {
     }
 
     #[test]
+    fn probe_checks_the_flight_before_the_current_ack_batch() {
+        let start = Instant::now();
+        let rtt = Duration::from_millis(40);
+        let mut controller = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let state = controller.on_packet_sent(start, 0);
+        controller.on_packet_acked(start + rtt, start, 120_000, state);
+        controller.max_bandwidth.end_acks(1);
+        controller.is_at_full_bandwidth = true;
+        controller.min_rtt = rtt;
+        controller.probe_rtt_last_started_at = Some(start);
+        controller.mode = Mode::ProbeBw;
+        controller.current_cycle_offset = 0;
+        controller.pacing_gain = K_PACING_GAIN[0];
+        controller.last_cycle_start = Some(start + rtt);
+        assert_eq!(controller.get_target_cwnd(K_PACING_GAIN[0]), 150_000);
+
+        // The first batch acknowledges a flight just below the probe target.
+        // After replenishment the next batch reaches it, even though both
+        // post-ACK samples stay below the target.
+        for (n, flight) in [(1, 149_999), (2, 150_000)] {
+            let now = start + rtt * (n + 2);
+            for _ in 0..10 {
+                controller.on_packet_acked(now, now - rtt, 1200, None);
+            }
+            controller.on_end_acks(now, flight - 12_000, false, Some(n.into()));
+            assert_eq!(controller.current_cycle_offset, (n - 1) as u8);
+        }
+        assert_eq!(controller.pacing_gain, K_PACING_GAIN[1]);
+    }
+
+    #[test]
     fn a_busy_drain_phase_does_not_skip_neutral_probe_phases() {
         let mut controller = Bbr::new(Arc::new(BbrConfig::default()), 1200);
         let start = Instant::now();
@@ -1142,12 +1172,15 @@ mod regression_tests {
         controller.last_cycle_start = Some(start);
         let target = controller.get_target_cwnd(1.0);
         for round in 2..5 {
-            controller
-                .update_gain_cycle_phase(start + Duration::from_millis(round * 100), target * 2);
+            controller.update_gain_cycle_phase(
+                start + Duration::from_millis(round * 100),
+                target * 2,
+                0,
+            );
             assert_eq!(controller.current_cycle_offset, 1);
             assert_eq!(controller.pacing_gain, 0.75);
         }
-        controller.update_gain_cycle_phase(start + Duration::from_millis(500), target / 2);
+        controller.update_gain_cycle_phase(start + Duration::from_millis(500), target / 2, target);
         assert_eq!(controller.current_cycle_offset, 2);
         assert_eq!(controller.pacing_gain, 1.0);
     }

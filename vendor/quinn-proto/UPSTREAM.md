@@ -92,6 +92,14 @@ preserves a larger window already earned. Drain and ProbeBW use twice the
 bandwidth-delay product plus the recent maximum ACK burst. The pacing gain
 remains independent.
 
+ProbeBW checks the high-gain target using the remaining flight plus the
+current batch of acknowledged bytes. Recovery has already removed those
+bytes before the controller sees the ACK. Using the previous batch's
+remaining flight could prolong the probe after reaching its target.
+The low-gain phase still checks only the remaining flight when deciding
+whether the queue has drained. A deterministic regression exercises
+adjacent flights immediately below and exactly at the target.
+
 The local BBR startup controller uses the high ProbeBW pacing gain while
 smoothed RTT exceeds the path minimum by at least the larger of 10 ms and
 one quarter of the minimum, after one initial window has been acknowledged.
