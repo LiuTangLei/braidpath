@@ -1076,40 +1076,58 @@ impl Metrics {
         outcome: &str,
         error: Option<&str>,
     ) -> Result<serde_json::Value> {
-        self.snapshot_with_connection_sample(final_snapshot, outcome, error, |conn| {
-            (conn.remote_address().to_string(), Quinn::sample(conn))
-        })
+        self.snapshot_with_connection_sample(
+            final_snapshot,
+            outcome,
+            error,
+            Self::sample_connection,
+        )
+    }
+    fn sample_connection(conn: &quinn::Connection) -> (String, Quinn) {
+        (conn.remote_address().to_string(), Quinn::sample(conn))
+    }
+
+    /// Copy only the fields required for a live query. Serialize after the locks are released.
+    pub(super) fn read_live<T>(&self, read: impl FnOnce(&State, f64) -> T) -> T {
+        self.with_sampled_state(Self::sample_connection, read)
+    }
+
+    fn with_sampled_state<T>(
+        &self,
+        mut sample: impl FnMut(&quinn::Connection) -> (String, Quinn),
+        read: impl FnOnce(&State, f64) -> T,
+    ) -> T {
+        let connections = self.0.connections.lock().expect("stats connections lock");
+        // Quinn sampling can wait for a transport lock. Keep packet-path
+        // statistics writable while retaining the connection map guard:
+        // replacement, retirement and other snapshots stay serialized.
+        let samples: Vec<_> = connections
+            .iter()
+            .map(|(key, conn)| (key, sample(conn)))
+            .collect();
+        let mut state = self.0.state.lock().expect("stats lock");
+        for (key, (peer_socket, quinn)) in samples {
+            if let Some(path) = state.paths.get_mut(key) {
+                path.peer_socket = peer_socket;
+                path.quinn = quinn;
+            }
+        }
+        let elapsed_ms = self.0.started.elapsed().as_secs_f64() * 1000.;
+        read(&state, elapsed_ms)
     }
     fn snapshot_with_connection_sample(
         &self,
         final_snapshot: bool,
         outcome: &str,
         error: Option<&str>,
-        mut sample: impl FnMut(&quinn::Connection) -> (String, Quinn),
+        sample: impl FnMut(&quinn::Connection) -> (String, Quinn),
     ) -> Result<serde_json::Value> {
-        let (state, elapsed_ms, sample_unix_ms) = {
-            let connections = self.0.connections.lock().expect("stats connections lock");
-            // Quinn sampling can wait for a transport lock. Keep packet-path
-            // statistics writable while retaining the connection map guard:
-            // replacement, retirement and other snapshots stay serialized.
-            let samples: Vec<_> = connections
-                .iter()
-                .map(|(key, conn)| (key, sample(conn)))
-                .collect();
-            let mut state = self.0.state.lock().expect("stats lock");
-            for (key, (peer_socket, quinn)) in samples {
-                if let Some(path) = state.paths.get_mut(key) {
-                    path.peer_socket = peer_socket;
-                    path.quinn = quinn;
-                }
-            }
-            let elapsed_ms = self.0.started.elapsed().as_secs_f64() * 1000.;
-            let sample_unix_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-            // Copy bounded scalar state only. The JSON tree can contain several
-            // full ID windows and must not keep packet-path metrics locked while
-            // it allocates and serializes. No Connection handles enter this copy.
-            (state.clone(), elapsed_ms, sample_unix_ms)
-        };
+        let (state, elapsed_ms, sample_unix_ms) =
+            self.with_sampled_state(sample, |state, elapsed_ms| {
+                let unix = SystemTime::now().duration_since(UNIX_EPOCH);
+                (state.clone(), elapsed_ms, unix)
+            });
+        let sample_unix_ms = sample_unix_ms?.as_millis();
         let mut value = serde_json::json!({"schema_version":1,"process_id":std::process::id(),"instance_id":self.0.instance_id,"bounds":{"session_scopes":MAX_SCOPES,"path_scopes":MAX_SCOPES,"connection_events":MAX_CONNECTION_EVENTS,"record_id_window":ID_WINDOW,"previous_generations_per_path":MAX_PREVIOUS_GENERATIONS,"current_connection_references":MAX_SCOPES,"retired_session_snapshots":MAX_RETIRED_SESSIONS},"role":self.0.role,"final":final_snapshot,"outcome":outcome,"error":error,"elapsed_ms":elapsed_ms,"sample_unix_ms":sample_unix_ms,"counters":"cumulative; units separated by records/symbols/quinn/relay; pre-path queues have aggregate scope","stats":state});
         value["repair_usefulness_guard"] = serde_json::json!(self.0.repair_usefulness_guard);
         value["logging"] = serde_json::json!({

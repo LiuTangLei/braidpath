@@ -137,6 +137,12 @@ and fixed forwards. Use distinct loopback addresses and ports. Port zero asks th
 OS to choose an available port. Listeners bind before network discovery starts.
 With a status socket enabled, `client-status` reports keys such as `socks:node-a`
 and `game:node-a`, each with its mode, bound address and path health.
+For each path, `udp_datagrams_tx` and `udp_io_operations_tx` count datagrams
+and transmit batches in Quinn. Divide their changes over the same connection
+and interval to estimate datagrams per batch when the batch count increases.
+The corresponding `_rx` fields count received datagrams and Quinn receive
+operations. These counters cannot establish kernel syscall counts or hardware
+offload. Live queries omit record ID windows and previous connection generations.
 
 Clients discover address updates in the background every 15 seconds;
 new connections use updated addresses while existing connections retain their

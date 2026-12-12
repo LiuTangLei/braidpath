@@ -142,76 +142,115 @@ pub(crate) async fn query(path: &Path) -> Result<Value> {
     }
 }
 
-/// Extract a compact, bounded diagnostic view from an existing `stats::Metrics`
-/// snapshot without adding any hot-path counters or locks.
-pub(crate) fn metrics_summary(metrics: &stats::Metrics) -> Value {
-    let Ok(snapshot) = metrics.snapshot(false, "live", None) else {
-        return json!({ "error": "snapshot unavailable" });
-    };
-    let stats = &snapshot["stats"];
-    let mut paths = Vec::new();
-    if let Some(map) = stats["paths"].as_object() {
-        for entry in map.values() {
-            let quinn = &entry["quinn"];
-            paths.push(json!({
-                "session_id": entry["session_id"],
-                "path_id": entry["path_id"],
-                "direction": entry["sending_direction"],
-                "authenticated": entry["authenticated"],
-                "local_socket": entry["local_socket"],
-                "peer_socket": entry["peer_socket"],
-                "rtt_ms": quinn["smoothed_rtt_ms"],
-                "min_rtt_ms": quinn["min_rtt_ms"],
-                "cwnd_bytes": quinn["congestion_window_bytes"],
-                "pacing_rate_bps": quinn["pacing_rate_bps"],
-                "probing_rtt": quinn["native_rtt_probe"],
-                "sent_packets": quinn["sent_packets"],
-                "lost_packets": quinn["lost_packets"],
-                "congestion_events": quinn["congestion_events"],
-                "udp_bytes_tx": quinn["udp_bytes_tx"],
-                "udp_bytes_rx": quinn["udp_bytes_rx"],
-                "stream_frame_bytes_tx": quinn["stream_frame_bytes_tx"],
-                "http_datagram_frame_bytes_tx": quinn["http_datagram_frame_bytes_tx"],
-                "stream_send_buffer_bytes": quinn["stream_send_buffer_bytes"],
-                "stream_unsent_bytes": quinn["stream_unsent_bytes"],
-                "http_datagram_frames_pending": quinn["http_datagram_frames_pending"],
-                "reconnect_attempts": entry["reconnect_attempts"],
-                "reconnect_successes": entry["reconnect_successes"],
-                "reconnect_failures": entry["reconnect_failures"],
-                "rotation_attempts": entry["rotation_attempts"],
-                "rotation_successes": entry["rotation_successes"],
-            }));
+// Do not copy previous generations, feedback histories or record ID windows
+// into a live client query. The full statistics report still includes them.
+#[derive(serde::Serialize)]
+struct LivePath {
+    session_id: String,
+    path_id: u8,
+    direction: String,
+    authenticated: bool,
+    local_socket: Option<String>,
+    peer_socket: String,
+    rtt_ms: f64,
+    min_rtt_ms: f64,
+    cwnd_bytes: u64,
+    pacing_rate_bps: Option<u64>,
+    probing_rtt: bool,
+    sent_packets: u64,
+    lost_packets: u64,
+    congestion_events: u64,
+    udp_bytes_tx: u64,
+    udp_bytes_rx: u64,
+    stream_frame_bytes_tx: u64,
+    http_datagram_frame_bytes_tx: u64,
+    stream_send_buffer_bytes: u64,
+    stream_unsent_bytes: u64,
+    http_datagram_frames_pending: u64,
+    reconnect_attempts: u64,
+    reconnect_successes: u64,
+    reconnect_failures: u64,
+    rotation_attempts: u64,
+    rotation_successes: u64,
+    udp_datagrams_tx: u64,
+    udp_datagrams_rx: u64,
+    udp_io_operations_tx: u64,
+    udp_io_operations_rx: u64,
+}
+
+impl From<&stats::Path> for LivePath {
+    fn from(path: &stats::Path) -> Self {
+        Self {
+            session_id: path.session_id.clone(),
+            path_id: path.path_id,
+            direction: path.sending_direction.clone(),
+            authenticated: path.authenticated,
+            local_socket: path.local_socket.clone(),
+            peer_socket: path.peer_socket.clone(),
+            rtt_ms: path.quinn.smoothed_rtt_ms,
+            min_rtt_ms: path.quinn.min_rtt_ms,
+            cwnd_bytes: path.quinn.congestion_window_bytes,
+            pacing_rate_bps: path.quinn.pacing_rate_bps,
+            probing_rtt: path.quinn.native_rtt_probe,
+            sent_packets: path.quinn.sent_packets,
+            lost_packets: path.quinn.lost_packets,
+            congestion_events: path.quinn.congestion_events,
+            udp_bytes_tx: path.quinn.udp_bytes_tx,
+            udp_bytes_rx: path.quinn.udp_bytes_rx,
+            stream_frame_bytes_tx: path.quinn.stream_frame_bytes_tx,
+            http_datagram_frame_bytes_tx: path.quinn.http_datagram_frame_bytes_tx,
+            stream_send_buffer_bytes: path.quinn.stream_send_buffer_bytes,
+            stream_unsent_bytes: path.quinn.stream_unsent_bytes,
+            http_datagram_frames_pending: path.quinn.http_datagram_frames_pending,
+            reconnect_attempts: path.reconnect_attempts,
+            reconnect_successes: path.reconnect_successes,
+            reconnect_failures: path.reconnect_failures,
+            rotation_attempts: path.rotation_attempts,
+            rotation_successes: path.rotation_successes,
+            udp_datagrams_tx: path.quinn.udp_datagrams_tx,
+            udp_datagrams_rx: path.quinn.udp_datagrams_rx,
+            udp_io_operations_tx: path.quinn.udp_io_operations_tx,
+            udp_io_operations_rx: path.quinn.udp_io_operations_rx,
         }
     }
-    let mut tcp_streams = serde_json::Map::new();
-    if let Some(sessions) = stats["sessions"].as_object() {
-        for (sid, dirs) in sessions {
-            if let Some(dirs) = dirs.as_object() {
-                let mut by_dir = serde_json::Map::new();
-                for (dir, value) in dirs {
-                    if !value["tcp_streams"].is_null() {
-                        by_dir.insert(dir.clone(), value["tcp_streams"].clone());
-                    }
-                }
+}
+
+pub(crate) fn metrics_summary(metrics: &stats::Metrics) -> Value {
+    use std::collections::BTreeMap;
+    let (ready, configured_paths, elapsed_ms, paths, tcp_streams, recent_events) = metrics
+        .read_live(|state, elapsed_ms| {
+            let paths: Vec<_> = state.paths.values().map(LivePath::from).collect();
+            let mut tcp_streams = BTreeMap::new();
+            for (sid, dirs) in &state.sessions {
+                let by_dir: BTreeMap<_, _> = dirs
+                    .iter()
+                    .filter_map(|(dir, value)| value.tcp_streams.clone().map(|s| (dir.clone(), s)))
+                    .collect();
                 if !by_dir.is_empty() {
-                    tcp_streams.insert(sid.clone(), Value::Object(by_dir));
+                    tcp_streams.insert(sid.clone(), by_dir);
                 }
             }
-        }
-    }
-    let recent_events: Vec<Value> = stats["connection_events"]
-        .as_array()
-        .map(|events| events.iter().rev().take(8).cloned().collect())
-        .unwrap_or_default();
-    let active_paths = paths
-        .iter()
-        .filter(|p| p["authenticated"].as_bool().unwrap_or(false))
-        .count();
+            let events: Vec<_> = state
+                .connection_events
+                .iter()
+                .rev()
+                .take(8)
+                .cloned()
+                .collect();
+            (
+                state.ready,
+                state.configured_paths,
+                elapsed_ms,
+                paths,
+                tcp_streams,
+                events,
+            )
+        });
     json!({
-        "ready": stats["ready"],
-        "configured_paths": stats["configured_paths"],
-        "active_paths": active_paths,
-        "elapsed_ms": snapshot["elapsed_ms"],
+        "ready": ready,
+        "configured_paths": configured_paths,
+        "active_paths": paths.iter().filter(|p| p.authenticated).count(),
+        "elapsed_ms": elapsed_ms,
         "paths": paths,
         "tcp_streams": tcp_streams,
         "recent_connection_events": recent_events,
@@ -221,6 +260,40 @@ pub(crate) fn metrics_summary(metrics: &stats::Metrics) -> Value {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_summary_keeps_session_directions_and_current_path_counters() {
+        let metrics = stats::Metrics::new("client");
+        metrics.readiness(true, 2);
+        metrics
+            .scope("session", stats::FORWARD)
+            .update(|direction| {
+                direction.tcp_streams = Some(crate::runtime::stream::Snapshot {
+                    opened: 3,
+                    ..Default::default()
+                });
+            });
+        metrics.scope("empty", stats::RETURN).update(|_| {});
+        metrics.state(|state| {
+            let path = state.paths.entry("session/0".into()).or_default();
+            path.authenticated = true;
+            path.quinn.udp_datagrams_tx = 81;
+            path.quinn.udp_io_operations_tx = 5;
+            path.quinn.udp_datagrams_rx = 42;
+            path.quinn.udp_io_operations_rx = 40;
+            state.paths.entry("session/1".into()).or_default();
+        });
+        let value = metrics_summary(&metrics);
+        assert_eq!(value["active_paths"], 1);
+        assert_eq!(value["configured_paths"], 2);
+        assert_eq!(value["tcp_streams"]["session"][stats::FORWARD]["opened"], 3);
+        assert!(value["tcp_streams"].get("empty").is_none());
+        let first = &value["paths"][0];
+        assert_eq!(first["udp_datagrams_tx"], 81);
+        assert_eq!(first["udp_io_operations_tx"], 5);
+        assert_eq!(first["udp_datagrams_rx"], 42);
+        assert_eq!(first["udp_io_operations_rx"], 40);
+    }
 
     #[tokio::test]
     async fn status_socket_serves_json_sets_owner_only_mode_and_refuses_regular_files() {
