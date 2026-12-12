@@ -49,6 +49,10 @@ nix = { version = "0.31", default-features = false, features = ["net", "uio"] }
 assert_matches = "1"
 tokio = { version = "1", features = ["test-util"] }
 
+# Optimize across the stream, HTTP/3 and QUIC crates in release builds.
+[profile.release]
+lto = "thin"
+
 # Socket integration tests launch the test-profile executable at fixed packet
 # rates and deadlines. Keep debug assertions, but avoid interpreting unoptimized
 # codec/packet-trace overhead on small CI runners as network packet loss.
