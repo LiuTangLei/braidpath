@@ -153,3 +153,13 @@ order. When occupancy drops below a quarter, a large allocation shrinks to
 twice the queue length with a floor of 64 slots. Only actual transmissions
 reserve entries. ACK validation, loss detection, packet numbering and
 congestion callbacks are unchanged.
+
+When outstanding packet numbers are consecutive and all slots are live,
+the sender intersects each validated ACK range with the flight bounds in
+one step. Skipped numbers or empty slots require looking up the actual sends.
+Individual acknowledged packets still pass through recovery in order.
+
+The stream event queue coalesces adjacent unread `Readable` notifications
+for the same stream. A new frame can enqueue another notification as soon
+as the previous one is polled. This preserves stream opening and event
+ordering across streams and avoids repeated reader lookups in the driver.

@@ -1592,9 +1592,9 @@ impl Connection {
         let mut newly_acked = ArrayRangeSet::new();
         for range in ack.iter() {
             self.packet_number_filter.check_ack(space, range.clone())?;
-            for (&pn, _) in self.spaces[space].sent_packets.range(range) {
-                newly_acked.insert_one(pn);
-            }
+            self.spaces[space]
+                .sent_packets
+                .collect_acked(range, &mut newly_acked);
         }
 
         if newly_acked.is_empty() {

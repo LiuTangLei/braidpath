@@ -677,15 +677,8 @@ impl StreamsState {
 
     /// Notify the application that new streams were opened or a stream became readable.
     fn on_stream_frame(&mut self, notify_readable: bool, stream: StreamId) {
-        if stream.initiator() == self.side {
-            // Notifying about the opening of locally-initiated streams would be redundant.
-            if notify_readable {
-                self.events.push_back(StreamEvent::Readable { id: stream });
-            }
-            return;
-        }
         let next = &mut self.next_remote[stream.dir() as usize];
-        if stream.index() >= *next {
+        if stream.initiator() != self.side && stream.index() >= *next {
             if stream.index() > self.max_remote[stream.dir() as usize] {
                 error!("tried to implicitly open more streams than permitted; this is a bug");
                 return;
@@ -693,7 +686,12 @@ impl StreamsState {
             *next = stream.index() + 1;
             self.opened[stream.dir() as usize] = true;
         } else if notify_readable {
-            self.events.push_back(StreamEvent::Readable { id: stream });
+            // A burst of frames for one stream only needs one pending wakeup.
+            // Once polled, even the next frame on that stream must notify again.
+            let event = StreamEvent::Readable { id: stream };
+            if self.events.back() != Some(&event) {
+                self.events.push_back(event);
+            }
         }
     }
 
@@ -1134,6 +1132,26 @@ mod tests {
             (1024 * 1024u32).into(),
             (1024 * 1024u32).into(),
         )
+    }
+
+    #[test]
+    fn readable_bursts_notify_again_after_poll_and_preserve_stream_order() {
+        let mut server = make(Side::Server);
+        let local = StreamId::new(Side::Server, Dir::Bi, 0);
+        let remote = StreamId::new(Side::Client, Dir::Bi, 0);
+        server.on_stream_frame(true, remote);
+        assert_eq!(server.poll(), Some(StreamEvent::Opened { dir: Dir::Bi }));
+        for id in [local, remote, local] {
+            for _ in 0..32 {
+                server.on_stream_frame(true, id);
+            }
+        }
+        for id in [local, remote, local] {
+            assert_eq!(server.poll(), Some(StreamEvent::Readable { id }));
+        }
+        assert_eq!(server.poll(), None);
+        server.on_stream_frame(true, local);
+        assert_eq!(server.poll(), Some(StreamEvent::Readable { id: local }));
     }
 
     #[test]

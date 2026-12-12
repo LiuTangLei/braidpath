@@ -1,9 +1,9 @@
 use std::{
     collections::VecDeque,
-    ops::{Bound, Index, RangeBounds},
+    ops::{Bound, Index, RangeBounds, RangeInclusive},
 };
 
-use super::SentPacket;
+use super::{ArrayRangeSet, SentPacket};
 
 /// Packet numbers increase on send. Keep only actual transmissions, so skipped
 /// numbers and arbitrary peer ACK ranges never determine the allocation size.
@@ -64,6 +64,27 @@ impl SentPackets {
         packet
     }
 
+    /// Only intersect with actual sends, even for a huge peer ACK range.
+    pub(super) fn collect_acked(&self, ack: RangeInclusive<u64>, out: &mut ArrayRangeSet) {
+        let (Some(&(first, _)), Some(&(last, _))) = (self.entries.front(), self.entries.back())
+        else {
+            return;
+        };
+        // Strictly increasing numbers plus no removed slots prove a dense
+        // flight. Record its intersection once instead of visiting it twice.
+        if self.holes == 0 && last - first + 1 == self.entries.len() as u64 {
+            let start = first.max(*ack.start());
+            let end = last.min(*ack.end());
+            if start <= end {
+                out.insert(start..end + 1);
+            }
+        } else {
+            for (&pn, _) in self.range(ack) {
+                out.insert_one(pn);
+            }
+        }
+    }
+
     pub(super) fn range(
         &self,
         bounds: impl RangeBounds<u64>,
@@ -122,6 +143,30 @@ mod tests {
             retransmits: Default::default(),
             stream_frames: Default::default(),
         }
+    }
+
+    #[test]
+    fn ack_intersections_exclude_skips_and_already_acked_packets() {
+        let mut sent = SentPackets::default();
+        let high = (1 << 62) - 1;
+        let check = |sent: &SentPackets, ack, expected: &[u64]| {
+            let mut out = ArrayRangeSet::new();
+            sent.collect_acked(ack, &mut out);
+            assert_eq!(out.elts().collect::<Vec<_>>(), expected);
+        };
+        check(&sent, 0..=high, &[]);
+        for n in 10..=13 {
+            sent.insert(n, packet(n));
+        }
+        check(&sent, 0..=9, &[]);
+        check(&sent, 14..=high, &[]);
+        check(&sent, 0..=11, &[10, 11]);
+        check(&sent, 12..=high, &[12, 13]);
+        sent.remove(&11).unwrap();
+        check(&sent, 0..=high, &[10, 12, 13]);
+        sent.remove(&10).unwrap();
+        sent.insert(high, packet(high));
+        check(&sent, 0..=high, &[12, 13, high]);
     }
 
     #[test]
