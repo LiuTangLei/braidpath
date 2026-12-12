@@ -45,7 +45,7 @@ impl SendPayload {
         } else {
             0
         };
-        let mut bytes = Vec::with_capacity(start + len);
+        let mut bytes = super::buffers::take(start + len);
         bytes.resize(start, 0);
         write(&mut bytes);
         debug_assert_eq!(bytes.len(), start + len);
@@ -105,7 +105,7 @@ impl Record<SendPayload> {
         bytes[..4].copy_from_slice(&(len as u32).to_be_bytes());
         bytes[4..8].copy_from_slice(&self.flow.to_be_bytes());
         bytes[8..NATIVE_HEADER].copy_from_slice(&self.id.to_be_bytes());
-        bytes.into()
+        super::buffers::into_native(bytes)
     }
 }
 

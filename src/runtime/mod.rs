@@ -1,6 +1,7 @@
 //! Authenticated multipath UDP tunnels and QUIC TCP/UDP proxy services.
 pub mod adaptive;
 pub mod automatic_fec;
+mod buffers;
 pub mod capacity_probe;
 pub mod cli;
 pub mod fec_retention;

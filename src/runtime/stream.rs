@@ -1230,7 +1230,8 @@ impl Sender {
             .front()
             .is_some_and(|block| block.end() <= release_to)
         {
-            self.buffer.pop_front();
+            let block = self.buffer.pop_front().expect("acknowledged block");
+            super::buffers::recycle(block.bytes);
         }
         self.base = release_to;
         if self.needs_probe() {
@@ -1743,6 +1744,13 @@ impl Delivery {
         self.push(next.first);
         for bytes in next.more {
             self.push(bytes);
+        }
+    }
+
+    pub(crate) fn recycle(self) {
+        super::buffers::recycle(self.first);
+        for bytes in self.more {
+            super::buffers::recycle(bytes);
         }
     }
 

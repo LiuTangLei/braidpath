@@ -16,6 +16,7 @@ use super::{
     proxy::{self, Destination},
 };
 use crate::runtime::{
+    buffers::{self, READ_CHUNK},
     stats::RETURN,
     stream::{self, Delivery, Frame},
     wire::Record,
@@ -402,7 +403,6 @@ pub(crate) const MAX_TCP_FLOWS: usize = 512;
 /// cannot starve concurrent TCP streams.
 pub(crate) const MAX_UDP_FLOWS: usize = 512;
 const MAX_CONTROL: usize = 2 * (MAX_TCP_FLOWS + MAX_UDP_FLOWS);
-const READ_CHUNK: usize = 64 * 1024;
 /// Local read-ahead beyond the peer's window, so sending never waits on a read.
 const READ_AHEAD: u64 = 256 * 1024;
 const EARLY_OPEN_BYTES: u64 = 16 * 1024;
@@ -2360,7 +2360,9 @@ async fn read_loop(
         } else {
             None
         };
-        buffer.reserve_exact(capacity);
+        if buffer.capacity() < capacity {
+            buffer = buffers::take(capacity);
+        }
         let mut dest = (&mut buffer).limit(capacity);
         let result = match &mut read {
             LocalRead::Tcp(tcp) => tcp.try_read_buf(&mut dest),
@@ -2473,6 +2475,7 @@ async fn write_loop(
                         "stream local write delayed"
                     );
                 }
+                data.recycle();
             }
             Some(WriteOp::Finish) => {
                 let ok = match &mut write {

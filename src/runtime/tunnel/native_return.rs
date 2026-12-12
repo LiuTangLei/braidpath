@@ -5,7 +5,7 @@
 //! remain authoritative, including recovery after a path disappears.
 use super::{OutPath, QueuedRecord, outbound, stream, wire::NATIVE_HEADER as HEADER_BYTES};
 use anyhow::{Context, Result, ensure};
-use bytes::{Buf, BufMut, Bytes};
+use bytes::{Buf, Bytes};
 use std::{
     sync::{
         Arc, OnceLock,
@@ -2782,8 +2782,10 @@ impl Decoded {
 pub(super) struct Decoder {
     header: [u8; HEADER_BYTES + stream::DATA_HEADER],
     filled: usize,
+    payload_len: usize,
     body: Vec<u8>,
 }
+
 impl Decoder {
     pub(super) async fn deliver_udp(
         &mut self,
@@ -2804,33 +2806,37 @@ impl Decoder {
 
     /// Reads at most one bounded frame; DATA boundaries are not record boundaries.
     pub fn next(&mut self, input: &mut impl Buf) -> Result<Option<Decoded>> {
-        let n = (self.header.len() - self.filled).min(input.remaining());
-        input.copy_to_slice(&mut self.header[self.filled..self.filled + n]);
-        self.filled += n;
-        if self.filled < HEADER_BYTES {
-            return Ok(None);
-        }
-        let payload_len = u32::from_be_bytes(self.header[..4].try_into()?) as usize;
-        ensure!(
-            (stream::DATA_HEADER..=PAYLOAD).contains(&payload_len),
-            "invalid return-stream frame length"
-        );
         if self.filled < self.header.len() {
-            return Ok(None);
+            let end = self.filled + (self.header.len() - self.filled).min(input.remaining());
+            input.copy_to_slice(&mut self.header[self.filled..end]);
+            if self.filled < HEADER_BYTES && end >= HEADER_BYTES {
+                let len = u32::from_be_bytes(self.header[..4].try_into()?) as usize;
+                ensure!(
+                    (stream::DATA_HEADER..=PAYLOAD).contains(&len),
+                    "invalid return-stream frame length"
+                );
+                self.payload_len = len;
+            }
+            self.filled = end;
+            if end < self.header.len() {
+                return Ok(None);
+            }
         }
 
         // Accumulate across arbitrary H3 splits in the allocation handed to
         // the stream receiver. Leave bytes of the following record untouched.
-        let body_len = payload_len - stream::DATA_HEADER;
-        let count = (body_len - self.body.len()).min(input.remaining());
-        if count != 0 {
-            if self.body.is_empty() {
-                self.body.reserve_exact(body_len);
+        let body_len = self.payload_len - stream::DATA_HEADER;
+        while self.body.len() < body_len {
+            if !input.has_remaining() {
+                return Ok(None);
             }
-            self.body.put(input.take(count));
-        }
-        if self.body.len() < body_len {
-            return Ok(None);
+            if self.body.is_empty() {
+                self.body = crate::runtime::buffers::take(body_len);
+            }
+            let chunk = input.chunk();
+            let count = (body_len - self.body.len()).min(chunk.len());
+            self.body.extend_from_slice(&chunk[..count]);
+            input.advance(count);
         }
         let flow = u32::from_be_bytes(self.header[4..8].try_into()?);
         let Some(stream_id) = stream::stream_id(flow).filter(|_| !stream::is_ack_flow(flow)) else {
@@ -2845,7 +2851,7 @@ impl Decoder {
         Ok(Some(Decoded {
             stream_id,
             frame,
-            payload_len,
+            payload_len: self.payload_len,
             #[cfg(test)]
             record_id: u64::from_be_bytes(self.header[8..16].try_into()?),
         }))
