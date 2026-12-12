@@ -1,6 +1,12 @@
 use braidpath::runtime::cli::Cli;
 use clap::Parser;
 
+// Keep allocator selection local to the executable. Bulk read buffers
+// frequently cross workers before an acknowledgment releases them.
+#[cfg(all(target_os = "linux", target_env = "musl", target_pointer_width = "64"))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
