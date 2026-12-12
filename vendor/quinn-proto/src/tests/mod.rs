@@ -3763,6 +3763,64 @@ fn stream_gso() {
 }
 
 #[test]
+fn gro_routes_only_one_cid_and_authenticates_each_datagram() {
+    let mut pair = Pair::default();
+    let (client, server) = pair.connect();
+    pair.server_datagrams(server)
+        .send(Bytes::new(), false)
+        .unwrap();
+    pair.drive();
+
+    for (id, len) in [(1, 1024), (2, 1024), (3, 840)] {
+        pair.client_datagrams(client)
+            .send(vec![id; len].into(), false)
+            .unwrap();
+    }
+    let now = pair.time;
+    let mut buf = Vec::new();
+    let tx = pair
+        .client_conn_mut(client)
+        .poll_transmit(now, 8, &mut buf)
+        .unwrap();
+    let stride = tx.segment_size.unwrap();
+    assert_eq!(buf.len().div_ceil(stride), 3);
+    assert!(buf.len() < 3 * stride);
+    let route = |data: &mut BytesMut| {
+        pair.server
+            .endpoint
+            .handle_gro(now, pair.client.addr, tx.ecn, data, stride)
+    };
+    let mut mixed = buf.clone();
+    mixed[stride + 1] ^= 1;
+    let mut long = buf.clone();
+    long[stride] |= packet::LONG_HEADER_FORM;
+    for other in [&mixed[..], &long[..], &buf[..stride + 1], &buf[..stride]] {
+        let mut data = BytesMut::from(other);
+        assert!(route(&mut data).is_none());
+        assert_eq!(data, other);
+    }
+
+    // Corrupt just the middle authentication tag. The short tail must
+    // still reach the same connection as a separate, valid datagram.
+    buf[2 * stride - 1] ^= 1;
+    let mut data = BytesMut::from(&buf[..]);
+    let (ch, batch) = route(&mut data).unwrap();
+    assert!(data.is_empty());
+    assert_eq!(ch, server);
+    let conn = pair.server_conn_mut(ch);
+    let before = conn.stats().udp_rx;
+    assert_eq!(batch.datagram_count(), 3);
+    conn.handle_event(batch);
+    assert_eq!(conn.stats().udp_rx.ios - before.ios, 1);
+    assert_eq!(conn.stats().udp_rx.datagrams - before.datagrams, 3);
+    assert_eq!(conn.stats().udp_rx.bytes - before.bytes, buf.len() as u64);
+    let mut datagrams = conn.datagrams();
+    assert_eq!(datagrams.recv().unwrap()[..], [1; 1024]);
+    assert_eq!(datagrams.recv().unwrap()[..], [3; 840]);
+    assert!(datagrams.recv().is_none());
+}
+
+#[test]
 fn datagram_gso() {
     let _guard = subscribe();
     let mut pair = Pair::default();

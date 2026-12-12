@@ -874,6 +874,20 @@ impl RecvState {
                     self.recv_limiter.record_work(msgs);
                     for (meta, buf) in metas.iter().zip(iovs.iter()).take(msgs) {
                         let mut data = self.bursts.copy(&buf[..meta.len], meta.stride);
+                        if meta.len > meta.stride {
+                            if let Some((handle, batch)) = endpoint.handle_gro(
+                                now,
+                                meta.addr,
+                                meta.ecn.map(proto_ecn),
+                                &mut data,
+                                meta.stride,
+                            ) {
+                                received_connection_packet = true;
+                                let _ = self.connections.senders[&handle]
+                                    .send(ConnectionEvent::Proto(batch));
+                                continue;
+                            }
+                        }
                         while !data.is_empty() {
                             // The last (often only) datagram can take the buffer
                             // without creating another shared owner for an empty tail.

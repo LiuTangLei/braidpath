@@ -1362,6 +1362,9 @@ impl State {
         shared: &Shared,
         cx: &mut Context,
     ) -> Result<(), ConnectionError> {
+        // A single channel receive can now contain a whole GRO burst. Give
+        // sends, timers and application events a turn between busy bursts.
+        let mut received = 0;
         loop {
             match self.conn_events.poll_recv(cx) {
                 Poll::Ready(Some(ConnectionEvent::Rebind(socket))) => {
@@ -1370,6 +1373,7 @@ impl State {
                     self.inner.local_address_changed();
                 }
                 Poll::Ready(Some(ConnectionEvent::Proto(event))) => {
+                    received += event.datagram_count();
                     self.inner.handle_event(event);
                 }
                 Poll::Ready(Some(ConnectionEvent::Close { reason, error_code })) => {
@@ -1385,6 +1389,10 @@ impl State {
                 Poll::Pending => {
                     return Ok(());
                 }
+            }
+            if received >= 128 {
+                cx.waker().wake_by_ref();
+                return Ok(());
             }
         }
     }

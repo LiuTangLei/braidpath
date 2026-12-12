@@ -144,6 +144,47 @@ impl Endpoint {
         None
     }
 
+    /// Route a GRO receive as one unit only when every segment is a short
+    /// header for the same active, nonempty destination CID. On a miss the
+    /// buffer is untouched and must be routed one datagram at a time.
+    pub fn handle_gro(
+        &self,
+        now: Instant,
+        remote: SocketAddr,
+        ecn: Option<EcnCodepoint>,
+        data: &mut BytesMut,
+        stride: usize,
+    ) -> Option<(ConnectionHandle, ConnectionEvent)> {
+        let cid_len = self.local_cid_generator.cid_len();
+        if cid_len == 0
+            || stride <= cid_len
+            || data.len() <= stride
+            || data.len().div_ceil(stride) > 64
+        {
+            return None;
+        }
+        // Short headers with an indexed CID always take the first route in
+        // ConnectionIndex::get. Address and reset-token routing stay there.
+        let cid = &data[1..=cid_len];
+        if !data.chunks(stride).all(|segment| {
+            segment[0] & crate::packet::LONG_HEADER_FORM == 0
+                && segment.get(1..=cid_len) == Some(cid)
+        }) {
+            return None;
+        }
+        let handle = *self.index.connection_ids.get(&ConnectionId::new(cid))?;
+        Some((
+            handle,
+            ConnectionEvent(ConnectionEventInner::Gro {
+                data: mem::take(data),
+                stride,
+                now,
+                remote,
+                ecn,
+            }),
+        ))
+    }
+
     /// Process an incoming UDP datagram
     pub fn handle(
         &mut self,

@@ -33,6 +33,14 @@ capacity prevent reuse, it allocates a fresh buffer without waiting.
 Single datagrams bypass the cache. The last datagram takes the remaining
 buffer. UDP boundaries, per-datagram routing and event order are unchanged.
 
+For up to 64 short-header datagrams sharing an indexed, nonempty
+destination CID, a GRO receive crosses the endpoint-to-connection
+channel as one event. Other receives use per-datagram dispatch. The
+connection driver counts the datagrams in each event and ends its
+receive loop after reaching 128, finishing the current event first.
+It schedules another poll so that queued events keep moving while
+timers, transmits and application notifications get a turn.
+
 The new receive interface index and kernel timestamp fields remain available in
 `RecvMeta`; the protocol driver continues to use its existing receive clock and
 address metadata. This dependency change does not claim timestamp-driven RTT

@@ -1142,51 +1142,44 @@ impl Connection {
     pub fn handle_event(&mut self, event: ConnectionEvent) {
         use ConnectionEventInner::*;
         match event.0 {
-            Datagram(DatagramConnectionEvent {
+            Datagram(event) => {
+                self.stats.udp_rx.ios += 1;
+                self.handle_datagram(event);
+            }
+            Gro {
+                mut data,
+                stride,
                 now,
                 remote,
                 ecn,
-                first_decode,
-                remaining,
-            }) => {
-                // If this packet could initiate a migration and we're a client or a server that
-                // forbids migration, drop the datagram. This could be relaxed to heuristically
-                // permit NAT-rebinding-like migration.
-                if remote != self.path.remote && !self.side.remote_may_migrate() {
-                    trace!("discarding packet from unrecognized peer {}", remote);
-                    return;
-                }
-
-                let was_anti_amplification_blocked = self.path.anti_amplification_blocked(1);
-
-                self.stats.udp_rx.datagrams += 1;
-                self.stats.udp_rx.bytes += first_decode.len() as u64;
-                let data_len = first_decode.len();
-
-                self.handle_decode(now, remote, ecn, first_decode);
-                // The current `path` might have changed inside `handle_decode`,
-                // since the packet could have triggered a migration. Make sure
-                // the data received is accounted for the most recent path by accessing
-                // `path` after `handle_decode`.
-                self.path.total_recvd = self.path.total_recvd.saturating_add(data_len as u64);
-
-                if let Some(data) = remaining {
-                    self.stats.udp_rx.bytes += data.len() as u64;
-                    self.handle_coalesced(now, remote, ecn, data);
-                }
-
-                self.config.qlog_sink.emit_recovery_metrics(
-                    self.pto_count,
-                    &mut self.path,
-                    now,
-                    self.orig_rem_cid,
-                );
-
-                if was_anti_amplification_blocked {
-                    // A prior attempt to set the loss detection timer may have failed due to
-                    // anti-amplification, so ensure it's set now. Prevents a handshake deadlock if
-                    // the server's first flight is lost.
-                    self.set_loss_detection_timer(now);
+            } => {
+                self.stats.udp_rx.ios += 1;
+                let parser = FixedLengthConnectionIdParser::new(self.local_cid_state.cid_len());
+                while !data.is_empty() {
+                    let segment = if data.len() > stride {
+                        data.split_to(stride)
+                    } else {
+                        mem::take(&mut data)
+                    };
+                    // The endpoint checked the route only. Parse and authenticate
+                    // each datagram independently, including a shorter final one.
+                    match PartialDecode::new(
+                        segment,
+                        &parser,
+                        &[self.version],
+                        self.endpoint_config.grease_quic_bit,
+                    ) {
+                        Ok((first_decode, remaining)) => {
+                            self.handle_datagram(DatagramConnectionEvent {
+                                now,
+                                remote,
+                                ecn,
+                                first_decode,
+                                remaining,
+                            })
+                        }
+                        Err(e) => trace!("malformed header: {}", e),
+                    }
                 }
             }
             NewIdentifiers(ids, now) => {
@@ -1199,6 +1192,55 @@ impl Connection {
                     self.reset_cid_retirement();
                 }
             }
+        }
+    }
+
+    fn handle_datagram(&mut self, event: DatagramConnectionEvent) {
+        let DatagramConnectionEvent {
+            now,
+            remote,
+            ecn,
+            first_decode,
+            remaining,
+        } = event;
+        // If this packet could initiate a migration and we're a client or a server that
+        // forbids migration, drop the datagram. This could be relaxed to heuristically
+        // permit NAT-rebinding-like migration.
+        if remote != self.path.remote && !self.side.remote_may_migrate() {
+            trace!("discarding packet from unrecognized peer {}", remote);
+            return;
+        }
+
+        let was_anti_amplification_blocked = self.path.anti_amplification_blocked(1);
+
+        self.stats.udp_rx.datagrams += 1;
+        self.stats.udp_rx.bytes += first_decode.len() as u64;
+        let data_len = first_decode.len();
+
+        self.handle_decode(now, remote, ecn, first_decode);
+        // The current `path` might have changed inside `handle_decode`,
+        // since the packet could have triggered a migration. Make sure
+        // the data received is accounted for the most recent path by accessing
+        // `path` after `handle_decode`.
+        self.path.total_recvd = self.path.total_recvd.saturating_add(data_len as u64);
+
+        if let Some(data) = remaining {
+            self.stats.udp_rx.bytes += data.len() as u64;
+            self.handle_coalesced(now, remote, ecn, data);
+        }
+
+        self.config.qlog_sink.emit_recovery_metrics(
+            self.pto_count,
+            &mut self.path,
+            now,
+            self.orig_rem_cid,
+        );
+
+        if was_anti_amplification_blocked {
+            // A prior attempt to set the loss detection timer may have failed due to
+            // anti-amplification, so ensure it's set now. Prevents a handshake deadlock if
+            // the server's first flight is lost.
+            self.set_loss_detection_timer(now);
         }
     }
 
@@ -2407,7 +2449,6 @@ impl Connection {
         packet: Option<Packet>,
         stateless_reset: bool,
     ) {
-        self.stats.udp_rx.ios += 1;
         if let Some(ref packet) = packet {
             trace!(
                 "got {:?} packet ({} bytes) from {} using id {}",

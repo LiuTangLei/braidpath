@@ -311,11 +311,10 @@ pub struct Quinn {
     pub udp_datagrams_rx: u64,
     pub udp_bytes_tx: u64,
     pub udp_bytes_rx: u64,
-    /// Quinn's native `ios` counters, not measured kernel syscall counts.
-    /// The pinned implementation counts TX transmit batches and RX QUIC packet handling.
-    /// A TX datagram/operation ratio indicates batching offered to the UDP layer;
-    /// it does not prove that the kernel performed GSO.
+    /// Transmit batches submitted by Quinn. The kernel can split a batch.
     pub udp_io_operations_tx: u64,
+    /// Receive events handled by Quinn. A same-connection GRO batch counts
+    /// once. One kernel receive call can supply several events.
     pub udp_io_operations_rx: u64,
     #[cfg(test)]
     pub stream_frames_tx: u64,

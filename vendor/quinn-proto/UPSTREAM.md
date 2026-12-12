@@ -164,6 +164,15 @@ advances it directly. Overlapping ACKs still count each byte once. Local
 send-buffer tests cover partial trimming, reordered ACKs, retransmission,
 reuse after draining the queue and replay from the first segment.
 
+`Endpoint::handle_gro` checks all segment boundaries and destination CIDs
+before consuming a receive buffer. Only a short-header batch with one
+active nonempty CID can use a single connection lookup. Other cases retain
+the buffer for individual routing, including address and reset-token lookups.
+Each segment goes through the ordinary packet parser and authentication.
+The RX `ios` counter measures datagram events delivered to the connection,
+including one event per routed GRO batch. Byte and datagram accounting
+remains per datagram.
+
 After removing header protection, the decoder stores small packet headers
 inline. A short header needs at most 25 bytes for the flags, destination
 connection ID and packet number. Advancing the payload cursor avoids a

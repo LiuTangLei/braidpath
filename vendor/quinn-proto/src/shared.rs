@@ -8,10 +8,29 @@ use crate::{Instant, MAX_CID_SIZE, ResetToken, coding::BufExt, packet::PartialDe
 #[derive(Debug)]
 pub struct ConnectionEvent(pub(crate) ConnectionEventInner);
 
+impl ConnectionEvent {
+    /// UDP datagrams represented by this event, for bounding receive work.
+    pub fn datagram_count(&self) -> usize {
+        match &self.0 {
+            ConnectionEventInner::Datagram(_) => 1,
+            ConnectionEventInner::Gro { data, stride, .. } => data.len().div_ceil(*stride),
+            ConnectionEventInner::NewIdentifiers(..) => 0,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum ConnectionEventInner {
     /// A datagram has been received for the Connection
     Datagram(DatagramConnectionEvent),
+    /// Short-header datagrams with a single indexed destination CID
+    Gro {
+        data: BytesMut,
+        stride: usize,
+        now: Instant,
+        remote: SocketAddr,
+        ecn: Option<EcnCodepoint>,
+    },
     /// New connection identifiers have been issued for the Connection
     NewIdentifiers(Vec<IssuedCid>, Instant),
 }
