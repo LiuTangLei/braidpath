@@ -1,5 +1,6 @@
 //! Preserve Linux UDP GRO bursts on both legs. On a connected return socket,
 //! consecutive ready packets can also share one UDP_SEGMENT send.
+use super::MAX_DATAGRAM_BYTES;
 use std::{io, net::SocketAddr};
 use tokio::net::UdpSocket;
 
@@ -132,6 +133,14 @@ impl Receiver {
     #[cfg(target_os = "linux")]
     fn with_space(socket: &UdpSocket, extra: usize) -> Self {
         use nix::sys::socket::{setsockopt, sockopt::UdpGroSegment};
+        use rustix::net::sockopt::{
+            Ipv4PathMtuDiscovery, Ipv6PathMtuDiscovery, set_ip_mtu_discover, set_ipv6_mtu_discover,
+        };
+        // Preserve the QUIC endpoints' no-fragment probes on both relay legs.
+        let _ = set_ip_mtu_discover(socket, Ipv4PathMtuDiscovery::PROBE);
+        if socket.local_addr().is_ok_and(|addr| addr.is_ipv6()) {
+            let _ = set_ipv6_mtu_discover(socket, Ipv6PathMtuDiscovery::PROBE);
+        }
         let _ = setsockopt(socket, UdpGroSegment, &true);
         Self {
             buffer: vec![0; MAX_RECEIVE + extra],
@@ -141,7 +150,10 @@ impl Receiver {
     #[cfg(target_os = "linux")]
     pub fn connected(socket: &UdpSocket) -> Self {
         // Always leave room for a complete GRO burst after the ready prefix.
-        Self::with_space(socket, (READY_PACKETS - 1) * 2048)
+        Self::with_space(
+            socket,
+            (READY_PACKETS - 1) * usize::from(MAX_DATAGRAM_BYTES),
+        )
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -149,7 +161,14 @@ impl Receiver {
         // WinSock reports WSAEMSGSIZE on truncation. Elsewhere a single
         // extra byte suffices to distinguish oversize packets.
         Self {
-            buffer: vec![0; if cfg!(windows) { 65536 } else { 2049 }],
+            buffer: vec![
+                0;
+                if cfg!(windows) {
+                    65536
+                } else {
+                    usize::from(MAX_DATAGRAM_BYTES) + 1
+                }
+            ],
         }
     }
 
@@ -208,7 +227,9 @@ impl Receiver {
             })
             .await?;
         let mut next = Ok(None);
-        if len == stride && (super::super::MAX_PAYLOAD..=2048).contains(&len) {
+        if len == stride
+            && (super::super::MAX_PAYLOAD..=usize::from(MAX_DATAGRAM_BYTES)).contains(&len)
+        {
             for _ in 1..READY_PACKETS {
                 match socket.try_io(Interest::READABLE, || {
                     receive::<()>(socket, &mut self.buffer[len..])

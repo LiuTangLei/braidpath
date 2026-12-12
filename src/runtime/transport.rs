@@ -230,6 +230,24 @@ pub fn config(congestion: Congestion) -> TransportConfig {
     t.stream_receive_window((16u32 * 1024).into());
     t
 }
+
+fn configure_endpoint(transport: &mut TransportConfig, native: bool) -> quinn::EndpointConfig {
+    let mut endpoint = quinn::EndpointConfig::default();
+    if native {
+        transport.receive_window(super::tunnel::NATIVE_RETURN_WINDOW.into());
+        transport.stream_receive_window(super::tunnel::NATIVE_RETURN_WINDOW.into());
+
+        // Keep the normal Ethernet search intact. Each direction must confirm
+        // the larger payload across the entire path before sending data at it.
+        let limit = super::relay::MAX_DATAGRAM_BYTES;
+        endpoint.max_udp_payload_size(limit).expect("relay MTU");
+        let mut discovery = quinn::MtuDiscoveryConfig::default();
+        discovery.extra_probe(limit);
+        transport.mtu_discovery_config(Some(discovery));
+    }
+    endpoint
+}
+
 pub fn server(
     bind: SocketAddr,
     cert: &Path,
@@ -369,10 +387,7 @@ pub(crate) fn server_with_session_config(
     let mut transport = config(congestion);
     transport.datagram_send_buffer_size(datagram_send_buffer_bytes);
     ack_request.apply(&mut transport);
-    if native_stream {
-        transport.receive_window(super::tunnel::NATIVE_RETURN_WINDOW.into());
-        transport.stream_receive_window(super::tunnel::NATIVE_RETURN_WINDOW.into());
-    }
+    let endpoint_config = configure_endpoint(&mut transport, native_stream);
     conf.transport_config(Arc::new(transport));
     let socket = if dual_stack {
         let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
@@ -388,7 +403,7 @@ pub(crate) fn server_with_session_config(
         enlarge_receive_buffer(socket2::SockRef::from(&socket));
     }
     Ok(Endpoint::new(
-        quinn::EndpointConfig::default(),
+        endpoint_config,
         Some(conf),
         socket,
         Arc::new(quinn::TokioRuntime),
@@ -711,10 +726,7 @@ fn client_with_alpn_and_ack(
     let mut transport = config(congestion);
     transport.datagram_send_buffer_size(datagram_send_buffer_bytes);
     ack_request.apply(&mut transport);
-    if native_return {
-        transport.receive_window(super::tunnel::NATIVE_RETURN_WINDOW.into());
-        transport.stream_receive_window(super::tunnel::NATIVE_RETURN_WINDOW.into());
-    }
+    let endpoint_config = configure_endpoint(&mut transport, native_return);
     conf.transport_config(Arc::new(transport));
     let s = Socket::new(
         if remote.is_ipv4() {
@@ -748,7 +760,7 @@ fn client_with_alpn_and_ack(
         enlarge_receive_buffer(socket2::SockRef::from(&s));
     }
     let mut endpoint = Endpoint::new(
-        quinn::EndpointConfig::default(),
+        endpoint_config,
         None,
         s.into(),
         Arc::new(quinn::TokioRuntime),

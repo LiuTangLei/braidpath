@@ -204,3 +204,8 @@ The stream event queue coalesces adjacent unread `Readable` notifications
 for the same stream. A new frame can enqueue another notification as soon
 as the previous one is polled. This preserves stream opening and event
 ordering across streams and avoids repeated reader lookups in the driver.
+
+An optional MTU discovery probe runs once per search after the configured
+binary search ceiling has been confirmed. It must fit the peer's advertised
+UDP payload limit. Loss ends the round without retransmission. The default
+configuration leaves the extra probe disabled.

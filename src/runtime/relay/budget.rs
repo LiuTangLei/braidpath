@@ -7,8 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const BURST: f64 = 16.0 * 2048.0;
-const MAX_COST: f64 = 2048.0 + 48.0;
+const BURST: f64 = 16.0 * super::MAX_DATAGRAM_BYTES as f64;
+const MAX_COST: f64 = super::MAX_DATAGRAM_BYTES as f64 + 48.0;
 const ACTIVE_FOR: Duration = Duration::from_secs(1);
 const REFRESH_EVERY: Duration = Duration::from_millis(100);
 

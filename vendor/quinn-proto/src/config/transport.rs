@@ -698,6 +698,7 @@ impl Default for QlogConfig {
 pub struct MtuDiscoveryConfig {
     pub(crate) interval: Duration,
     pub(crate) upper_bound: u16,
+    pub(crate) extra_probe: Option<u16>,
     pub(crate) minimum_change: u16,
     pub(crate) black_hole_cooldown: Duration,
 }
@@ -725,6 +726,14 @@ impl MtuDiscoveryConfig {
         self
     }
 
+    /// Try one larger UDP payload after reaching the normal search ceiling, if
+    /// the peer permits it. A lost probe ends this round without retries.
+    /// Disabled by default.
+    pub fn extra_probe(&mut self, value: u16) -> &mut Self {
+        self.extra_probe = Some(value.min(MAX_UDP_PAYLOAD));
+        self
+    }
+
     /// Specifies the amount of time that MTU discovery should wait after a black hole was detected
     /// before running again. Defaults to one minute.
     ///
@@ -748,6 +757,7 @@ impl Default for MtuDiscoveryConfig {
         Self {
             interval: Duration::from_secs(600),
             upper_bound: 1452,
+            extra_probe: None,
             black_hole_cooldown: Duration::from_secs(60),
             minimum_change: 20,
         }

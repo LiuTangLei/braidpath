@@ -212,6 +212,13 @@ impl EnabledMtuDiscovery {
                 return None;
             }
 
+            // A probe above the binary search range is one-shot. If it
+            // succeeded, on_probe_acked has already installed the new MTU.
+            if state.last_probed_mtu > state.upper_bound {
+                self.phase = Phase::Complete(now + self.config.interval);
+                return None;
+            }
+
             // Retransmit lost probes, if any
             if 0 < state.lost_probe_count && state.lost_probe_count < MAX_PROBE_RETRANSMITS {
                 state.in_flight_probe = Some(next_pn);
@@ -226,7 +233,14 @@ impl EnabledMtuDiscovery {
                 state.in_flight_probe = None;
             }
 
-            if let Some(probe_udp_payload_size) = state.next_mtu_to_probe(last_probe_succeeded) {
+            let probe = state.next_mtu_to_probe(last_probe_succeeded).or_else(|| {
+                self.config.extra_probe.filter(|&size| {
+                    state.lower_bound == self.config.upper_bound
+                        && size > state.lower_bound
+                        && size <= self.peer_max_udp_payload_size
+                })
+            });
+            if let Some(probe_udp_payload_size) = probe {
                 state.in_flight_probe = Some(next_pn);
                 state.last_probed_mtu = probe_udp_payload_size;
                 return Some(probe_udp_payload_size);
@@ -570,6 +584,28 @@ mod tests {
             }
         }
         probed_sizes
+    }
+
+    #[test]
+    fn mtud_extra_probe_requires_confirmed_ceiling_and_peer_capacity() {
+        let now = Instant::now();
+        for (peer, limit, expected, extra) in [
+            (2048, 1400, 1389, false),
+            (1472, 2048, 1452, false),
+            (2048, 1452, 1452, true),
+            (2048, 2048, 2048, true),
+        ] {
+            let mut config = MtuDiscoveryConfig::default();
+            config.extra_probe(2048);
+            let mut mtud = MtuDiscovery::new(1200, 1200, Some(peer), config);
+            let mut probes = drive_to_completion(&mut mtud, now, limit);
+            assert!(completed(&mtud));
+            if extra {
+                assert_eq!(probes.pop(), Some(2048));
+            }
+            assert_eq!(probes, drive_to_completion(&mut default_mtud(), now, limit));
+            assert_eq!(mtud.current_mtu(), expected);
+        }
     }
 
     #[test]

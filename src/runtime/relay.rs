@@ -21,6 +21,8 @@ use batch::{Batch, Receiver};
 use budget::Budget;
 pub(crate) use budget::HostBudget;
 
+pub(super) const MAX_DATAGRAM_BYTES: u16 = 2048;
+
 pub struct Options {
     pub listen: SocketAddr,
     pub target: SocketAddr,
@@ -58,7 +60,7 @@ fn admit<'a>(
     let (mut oversize, mut dropped, mut limited) = (0, 0, 0);
     let admitted = budget.with_credit(|take| {
         batch.retain(|len| {
-            if len > 2048 {
+            if len > usize::from(MAX_DATAGRAM_BYTES) {
                 oversize += 1;
             } else if impaired() {
                 dropped += 1;
@@ -157,6 +159,18 @@ impl Drop for Sending<'_> {
         }
     }
 }
+
+// A path MTU probe may exceed the outgoing interface MTU. Drop just
+// that datagram, keeping the peer mapping and its source port alive.
+fn message_too_large(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    return error.raw_os_error() == Some(rustix::io::Errno::MSGSIZE.raw_os_error());
+    #[cfg(windows)]
+    return error.raw_os_error() == Some(10040); // WSAEMSGSIZE
+    #[cfg(not(any(unix, windows)))]
+    false
+}
+
 async fn send(
     socket: &UdpSocket,
     batches: [Option<Batch<'_>>; 2],
@@ -187,7 +201,11 @@ async fn send(
                 }
                 Err(_) => d.socket_send_dropped += 1,
             });
-            result?;
+            if let Err(error) = result {
+                if !message_too_large(&error) {
+                    return Err(error);
+                }
+            }
         }
     }
     Ok(())
@@ -244,6 +262,7 @@ async fn open_mapping(
             };
             match result {
                 Ok(Ok(())) => {}
+                Ok(Err(error)) if message_too_large(&error) => {}
                 Err(_) if activity.lock().expect("relay activity").elapsed() < IDLE => {}
                 _ => break,
             }
@@ -328,6 +347,7 @@ async fn run_with_budget(
             },
             received = ingress.recv(&front) => match received {
                 Ok(data) => data,
+                Err(error) if message_too_large(&error) => continue,
                 Err(error) => break Err(error.into()),
             },
             _ = tasks.join_next(), if !tasks.is_empty() => continue,
@@ -403,6 +423,41 @@ async fn run_with_budget(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn oversized_return_probe_does_not_cancel_the_next_packet() {
+        let front = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let metrics = Metrics::new("relay-test");
+        // Force EMSGSIZE on loopback without changing the host interface MTU.
+        let mut probe = vec![0; 65_508];
+        let mut data = *b"ok";
+        send(
+            &front,
+            [
+                Some(Batch::single(&mut probe)),
+                Some(Batch::single(&mut data)),
+            ],
+            Some(peer.local_addr().unwrap()),
+            &metrics,
+            stats::RETURN,
+        )
+        .await
+        .unwrap();
+        let mut buf = [0; 8];
+        let (len, source) = timeout(Duration::from_secs(1), peer.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(source, front.local_addr().unwrap());
+        assert_eq!(&buf[..len], b"ok");
+        metrics.state(|state| {
+            let counters = &state.relay[stats::RETURN];
+            assert_eq!(counters.forwarded, 1);
+            assert_eq!(counters.socket_send_dropped, 1);
+            assert_eq!(counters.socket_send_cancelled_dropped, 0);
+        });
+    }
 
     #[test]
     fn queue_overload_and_closed_mapping_preserve_drop_accounting() {

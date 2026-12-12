@@ -2911,6 +2911,34 @@ fn connect_detects_mtu() {
 }
 
 #[test]
+fn mtud_extra_probe_on_both_directions() {
+    let _guard = subscribe();
+    for (limit, expected, lost) in [(1452, 1452, 1), (2048, 2048, 0)] {
+        let mut endpoint = EndpointConfig::default();
+        endpoint.max_udp_payload_size(2048).unwrap();
+        let mut transport = TransportConfig::default();
+        let mut discovery = crate::MtuDiscoveryConfig::default();
+        discovery.extra_probe(2048);
+        transport.mtu_discovery_config(Some(discovery));
+        let mut server = server_config();
+        let mut client = client_config();
+        server.transport = Arc::new(transport);
+        client.transport = server.transport.clone();
+        let mut pair = Pair::new(Arc::new(endpoint), server);
+        pair.mtu = limit;
+        let (c, s) = pair.connect_with(client);
+        pair.drive();
+        for conn in [
+            pair.client_conn_mut(c).stats(),
+            pair.server_conn_mut(s).stats(),
+        ] {
+            assert_eq!(conn.path.current_mtu, expected);
+            assert_eq!(conn.path.lost_plpmtud_probes, lost);
+        }
+    }
+}
+
+#[test]
 fn migrate_detects_new_mtu_and_respects_original_peer_max_udp_payload_size() {
     let _guard = subscribe();
 
