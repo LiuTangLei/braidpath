@@ -13,6 +13,59 @@ pub(super) struct Pair {
     incoming: quinn::Connection,
 }
 
+#[tokio::test]
+async fn h3_batches_resume_partial_writes_and_pending_reads_without_losing_bytes() {
+    use bytes::Buf;
+    use h3::{
+        proto::frame::Frame,
+        quic::{Connection, OpenStreams, RecvStream, SendStream, WriteBuf},
+    };
+    use std::{future::poll_fn, task::Context};
+
+    let pair = Pair::connect().await;
+    let mut client = h3_quinn::Connection::new(pair.outgoing.clone());
+    let mut server = h3_quinn::Connection::new(pair.incoming.clone());
+    timeout(Duration::from_secs(3), async {
+        let mut send = poll_fn(|cx| OpenStreams::<Bytes>::poll_open_send(&mut client, cx))
+            .await
+            .unwrap();
+        let body = Bytes::from((0..131_087).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        let mut frame = WriteBuf::from(Frame::Data(body.clone()));
+        let expected = frame.copy_to_bytes(frame.remaining());
+        send.send_data(Frame::Data(body)).unwrap();
+        // The frame exceeds the peer's initial stream window. The next poll
+        // must resume at the unsent suffix, even with a different waker.
+        assert!(
+            send.poll_ready(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let mut recv = poll_fn(|cx| Connection::<Bytes>::poll_accept_recv(&mut server, cx))
+            .await
+            .unwrap();
+        let ((), received) = tokio::join!(
+            async { poll_fn(|cx| send.poll_ready(cx)).await.unwrap() },
+            async {
+                let mut received = Vec::new();
+                while received.len() < expected.len() {
+                    let chunk = poll_fn(|cx| recv.poll_data(cx)).await.unwrap().unwrap();
+                    received.extend_from_slice(&chunk);
+                }
+                received
+            }
+        );
+        assert_eq!(received, expected);
+        assert!(
+            recv.poll_data(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(recv.recv_id(), send.send_id());
+        poll_fn(|cx| send.poll_finish(cx)).await.unwrap();
+        assert!(poll_fn(|cx| recv.poll_data(cx)).await.unwrap().is_none());
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn native_body_backpressure_keeps_reading_datagrams() {
     use bytes::BufMut;
