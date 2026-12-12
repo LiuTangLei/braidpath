@@ -39,6 +39,7 @@ pub struct Bbr {
     last_cycle_start: Option<Instant>,
     current_cycle_offset: u8,
     small_probe: bool,
+    drain_sample: Option<DrainSample>,
     init_cwnd: u64,
     min_cwnd: u64,
     exit_probe_rtt_at: Option<Instant>,
@@ -62,6 +63,15 @@ pub struct Bbr {
     random_number_generator: Pcg32,
 }
 
+/// Evidence from the current low-gain phase, never from the preceding probe.
+#[derive(Debug, Clone, Copy)]
+struct DrainSample {
+    start: Instant,
+    acked: u64,
+    rtt: Duration,
+    latest: Instant,
+}
+
 impl Bbr {
     /// Construct a state using the given `config` and current time `now`
     pub fn new(config: Arc<BbrConfig>, current_mtu: u16) -> Self {
@@ -82,6 +92,7 @@ impl Bbr {
             last_cycle_start: None,
             current_cycle_offset: 0,
             small_probe: false,
+            drain_sample: None,
             init_cwnd: initial_window,
             min_cwnd: calculate_min_window(current_mtu as u64),
             exit_probe_rtt_at: None,
@@ -111,6 +122,7 @@ impl Bbr {
     }
 
     fn enter_probe_bandwidth_mode(&mut self, now: Instant) {
+        self.drain_sample = None;
         self.mode = Mode::ProbeBw;
         self.last_cycle_start = Some(now);
         // Pick a random offset for the gain cycle out of {0, 2..7} range. 1 is
@@ -168,6 +180,56 @@ impl Bbr {
         }
     }
 
+    fn observe_drain(&mut self, now: Instant, sent: Instant, rtt: Duration) {
+        let srtt = self.smoothed_rtt;
+        // Ignore the flight that preceded drain and the first RTT at low
+        // gain. Only sustained increases above the old BDP can strand us.
+        if self.small_probe
+            || self.recovery_state.in_recovery()
+            || self.loss_state.has_losses()
+            || self
+                .last_cycle_start
+                .is_none_or(|at| sent.saturating_duration_since(at) < srtt)
+            || rtt.saturating_sub(self.min_rtt) < (self.min_rtt / 3).max(Duration::from_millis(10))
+        {
+            self.drain_sample = None;
+            return;
+        }
+        if let Some(sample) = &mut self.drain_sample {
+            if now.saturating_duration_since(sample.start) <= srtt * 3
+                && now.saturating_duration_since(sample.latest) <= srtt
+                && rtt.abs_diff(sample.rtt) <= sample.rtt / 8
+            {
+                sample.latest = now;
+                return;
+            }
+        }
+        self.drain_sample = Some(DrainSample {
+            start: now,
+            acked: self.max_bandwidth.delivered_bytes(),
+            rtt,
+            latest: now,
+        });
+    }
+
+    fn drain_rate_confirmed(&self, now: Instant) -> bool {
+        let Some(sample) = self.drain_sample else {
+            return false;
+        };
+        let elapsed = now.saturating_duration_since(sample.start);
+        if sample.latest != now || elapsed < self.smoothed_rtt {
+            return false;
+        }
+        // A persistent queue draining faster than our reduced send rate,
+        // or a bottleneck delivering less, is not evidence of a new floor.
+        let delivered = self
+            .max_bandwidth
+            .delivered_bytes()
+            .saturating_sub(sample.acked);
+        let expected = (self.pacing_rate as f64 * elapsed.as_secs_f64()) as u64;
+        delivered >= self.current_mtu * 8 && delivered.abs_diff(expected) <= expected / 8
+    }
+
     fn update_gain_cycle_phase(&mut self, now: Instant, in_flight: u64, bytes_acked: u64) {
         // After a delay increase a reduced rate can still leave more than
         // the old BDP in flight, even on an empty link. Give a small flight
@@ -216,7 +278,15 @@ impl Bbr {
                     && !self.loss_state.has_losses()
                     && elapsed >= self.smoothed_rtt * 4
                 {
-                    target.saturating_add(bytes_acked.min(self.current_mtu))
+                    // If the reduced flight itself persistently exceeds the
+                    // old BDP, a ten-round filter can otherwise keep aging
+                    // down at 0.75x. Only matching fresh delivery and stable
+                    // RTT allow more than the usual one-packet tolerance.
+                    if bytes_acked > 0 && self.drain_rate_confirmed(now) {
+                        u64::MAX
+                    } else {
+                        target.saturating_add(bytes_acked.min(self.current_mtu))
+                    }
                 } else {
                     return;
                 };
@@ -231,6 +301,7 @@ impl Bbr {
 
         if should_advance_gain_cycling {
             let next_offset = (self.current_cycle_offset + 1) % K_PACING_GAIN.len() as u8;
+            self.drain_sample = None;
             self.current_cycle_offset = next_offset;
             self.last_cycle_start = Some(now);
             self.pacing_gain = self.cycle_gain();
@@ -264,6 +335,7 @@ impl Bbr {
     ) {
         let min_rtt_expired = self.is_min_rtt_expired(now, app_limited);
         if min_rtt_expired && self.mode != Mode::ProbeRtt {
+            self.drain_sample = None;
             self.mode = Mode::ProbeRtt;
             self.small_probe = false;
             self.startup_queued = false;
@@ -485,6 +557,9 @@ impl Controller for Bbr {
         if sample.is_zero() || sent >= now {
             return;
         }
+        if self.mode == Mode::ProbeBw && self.pacing_gain < 1.0 {
+            self.observe_drain(now, sent, sample);
+        }
         // The connection updates its RTT estimator *after* on_end_acks.
         // Seed startup with the first measured flight instead of the
         // estimator's initial guess, at most one initial window per tick.
@@ -508,6 +583,7 @@ impl Controller for Bbr {
     }
 
     fn on_path_change(&mut self) {
+        self.drain_sample = None;
         self.loss_state.reset();
         self.small_probe = false;
         self.idle_restart = None;
@@ -623,6 +699,7 @@ impl Controller for Bbr {
         _is_persistent_congestion: bool,
         lost_bytes: u64,
     ) {
+        self.drain_sample = None;
         self.loss_state.lost_bytes += lost_bytes;
     }
 
@@ -1373,6 +1450,94 @@ mod regression_tests {
             bbr.update_gain_cycle_phase(start + Duration::from_millis(ms), flight, 1452);
             assert_eq!(bbr.current_cycle_offset, phase, "at {ms} ms");
         }
+    }
+
+    fn stale_low_gain_controller() -> (Bbr, Instant) {
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1452);
+        let sent = Instant::now();
+        let state = bbr.on_packet_sent(sent, 0);
+        let start = sent + Duration::from_millis(10);
+        bbr.on_packet_acked(start, sent, 100_000, state);
+        bbr.max_bandwidth.end_acks(1);
+        bbr.mode = Mode::ProbeBw;
+        bbr.min_rtt = Duration::from_millis(30);
+        bbr.smoothed_rtt = Duration::from_millis(52);
+        bbr.cwnd = 600_000;
+        bbr.last_cycle_start = Some(start);
+        bbr.current_cycle_offset = 1;
+        bbr.pacing_gain = K_PACING_GAIN[1];
+        bbr.is_at_full_bandwidth = true;
+        bbr.calculate_pacing_rate();
+        bbr.probe_rtt_last_started_at = Some(start);
+        assert_eq!(bbr.pacing_rate, 7_500_000);
+        (bbr, start)
+    }
+
+    #[test]
+    fn prior_path_acks_cannot_confirm_low_gain_delivery() {
+        let (mut bbr, start) = stale_low_gain_controller();
+        let delay = bbr.smoothed_rtt;
+        let rtt = RttEstimator::new(delay);
+        for ms in (110..=210).step_by(10) {
+            let now = start + Duration::from_millis(ms);
+            // Recovery reports old-generation packets to on_ack but not
+            // to on_packet_acked. Only current delivery (5 MB/s) counts,
+            // even if the combined rate exactly matches pacing (7.5 MB/s).
+            bbr.on_ack(now, start - Duration::from_millis(1), 25_000, false, &rtt);
+            bbr.on_packet_acked(now, now - delay, 50_000, None);
+            bbr.on_ack(now, now - delay, 50_000, false, &rtt);
+            bbr.on_rtt_sample(now, now - delay, delay);
+            bbr.on_end_acks(now, 385_000, false, Some(ms));
+            assert_eq!(bbr.current_cycle_offset, 1, "at {ms} ms");
+        }
+    }
+
+    #[test]
+    fn clean_sustained_delivery_recovers_a_stale_low_gain_target() {
+        let (mut bbr, start) = stale_low_gain_controller();
+        // At 7.5 MB/s the new propagation time alone sustains 390 kB,
+        // while the all-time minimum estimates only 300 kB at neutral.
+        let observe = |bbr: &mut Bbr, ms, rtt_ms, acked, flight| {
+            let now = start + Duration::from_millis(ms);
+            let sample = Duration::from_millis(rtt_ms);
+            bbr.on_packet_acked(now, now - sample, acked, None);
+            bbr.acked_bytes += acked;
+            bbr.on_rtt_sample(now, now - sample, sample);
+            bbr.update_gain_cycle_phase(now, flight, acked);
+        };
+        for ms in (110..=200).step_by(10) {
+            observe(&mut bbr, ms, 52, 75_000, 385_000);
+            assert_eq!(bbr.current_cycle_offset, 1);
+        }
+        for case in [
+            "rising",
+            "loss",
+            "inflight",
+            "path",
+            "stalled",
+            "compressed",
+        ] {
+            let mut rejected = bbr.clone();
+            match case {
+                "loss" => rejected.loss_state.lost_bytes = 1452,
+                "path" => rejected.on_path_change(),
+                _ => (),
+            }
+            let (ms, rtt, bytes, flight) = match case {
+                "rising" => (210, 65, 75_000, 385_000),
+                "stalled" => (270, 52, 1452, 385_000),
+                "compressed" => (210, 52, 225_000, 385_000),
+                "inflight" => (210, 52, 75_000, 390_001),
+                _ => (210, 52, 75_000, 385_000),
+            };
+            observe(&mut rejected, ms, rtt, bytes, flight);
+            assert_eq!(rejected.current_cycle_offset, 1, "{case}");
+        }
+        observe(&mut bbr, 210, 52, 75_000, 385_000);
+        assert_eq!(bbr.current_cycle_offset, 2);
+        assert_eq!(bbr.pacing_gain, 1.0);
+        assert_eq!(bbr.cwnd, 600_000);
+        assert_eq!(bbr.min_rtt, Duration::from_millis(30));
     }
 
     #[test]
