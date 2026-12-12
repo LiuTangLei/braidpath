@@ -38,6 +38,7 @@ pub struct Bbr {
     drain_gain: f32,
     last_cycle_start: Option<Instant>,
     current_cycle_offset: u8,
+    small_probe: bool,
     init_cwnd: u64,
     min_cwnd: u64,
     exit_probe_rtt_at: Option<Instant>,
@@ -79,6 +80,7 @@ impl Bbr {
             drain_gain: 1.0 / K_DEFAULT_HIGH_GAIN,
             last_cycle_start: None,
             current_cycle_offset: 0,
+            small_probe: false,
             init_cwnd: initial_window,
             min_cwnd: calculate_min_window(current_mtu as u64),
             exit_probe_rtt_at: None,
@@ -119,7 +121,18 @@ impl Bbr {
             rand_index += 1;
         }
         self.current_cycle_offset = rand_index;
-        self.pacing_gain = K_PACING_GAIN[rand_index as usize];
+        self.pacing_gain = self.cycle_gain();
+    }
+
+    fn cycle_gain(&self) -> f32 {
+        let gain = K_PACING_GAIN[self.current_cycle_offset as usize];
+        // A short queue may overflow on every high-gain round. Halve both
+        // excursions until the path or its minimum RTT is probed again.
+        if self.small_probe {
+            (1.0 + gain) * 0.5
+        } else {
+            gain
+        }
     }
 
     fn update_recovery_state(&mut self, is_round_start: bool) {
@@ -195,7 +208,7 @@ impl Bbr {
             }
             self.current_cycle_offset = next_offset;
             self.last_cycle_start = Some(now);
-            self.pacing_gain = K_PACING_GAIN[self.current_cycle_offset as usize];
+            self.pacing_gain = self.cycle_gain();
         }
     }
 
@@ -227,6 +240,7 @@ impl Bbr {
         let min_rtt_expired = self.is_min_rtt_expired(now, app_limited);
         if min_rtt_expired && self.mode != Mode::ProbeRtt {
             self.mode = Mode::ProbeRtt;
+            self.small_probe = false;
             self.startup_queued = false;
             self.queued_flight_peak = 0;
             self.pacing_gain = 1.0;
@@ -463,6 +477,8 @@ impl Controller for Bbr {
     }
 
     fn on_path_change(&mut self) {
+        self.loss_state.reset();
+        self.small_probe = false;
         self.idle_restart = None;
         self.startup_queued = false;
         self.queued_flight_peak = 0;
@@ -525,6 +541,16 @@ impl Controller for Bbr {
 
         self.update_recovery_state(is_round_start);
 
+        // Require at least 2% of the window and four full packets' worth
+        // of loss between ACK batches, after measuring the initial flight.
+        let burst_loss = self.loss_state.lost_bytes >= self.min_cwnd
+            && self.loss_state.lost_bytes >= self.cwnd.div_ceil(50)
+            && self.acked_bytes >= self.init_cwnd
+            && self.max_bandwidth.get_estimate() > 0;
+        if burst_loss && self.mode != Mode::ProbeRtt {
+            self.small_probe = true;
+        }
+
         if self.mode == Mode::ProbeBw {
             self.update_gain_cycle_phase(now, in_flight, bytes_acked);
         }
@@ -535,7 +561,11 @@ impl Controller for Bbr {
             if self.startup_queued && bytes_acked > 0 {
                 self.queued_flight_peak = self.queued_flight_peak.max(in_flight);
             }
-            if is_round_start {
+            // A burst can fall between round boundaries while a striped
+            // sender is app-limited. Drain without waiting for a new round.
+            if burst_loss {
+                self.is_at_full_bandwidth = true;
+            } else if is_round_start {
                 self.check_if_full_bw_reached(sample_app_limited);
             }
         }
@@ -811,11 +841,63 @@ mod regression_tests {
     }
 
     #[test]
+    fn a_large_loss_batch_drains_startup_between_writer_bursts() {
+        let mut controller = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let start = Instant::now();
+        let mut rtt = RttEstimator::new(Duration::from_millis(80));
+        rtt.update(Duration::ZERO, Duration::from_millis(80));
+        let bytes = controller.init_cwnd;
+        let state = controller.on_packet_sent(start, 0);
+        controller.on_sent(start, bytes, 1);
+        let now = start + rtt.get();
+        controller.on_packet_acked(now, start, bytes, state);
+        controller.on_ack(now, start, bytes, false, &rtt);
+        controller.on_end_acks(now, bytes, false, Some(1));
+        assert_eq!(controller.mode, Mode::Startup);
+
+        // Loss detection runs after ACK processing. The following ACK can
+        // be app-limited and need not mark the beginning of another round.
+        controller.cwnd = 1_200_000;
+        let after_loss = |mut bbr: Bbr, lost| {
+            bbr.on_congestion_event(now, start, false, lost);
+            bbr.on_end_acks(now, bytes * 2, true, None);
+            bbr
+        };
+        assert_eq!(after_loss(controller.clone(), 1200).mode, Mode::Startup);
+        assert_eq!(after_loss(controller.clone(), 23_999).mode, Mode::Startup);
+        let mut drained = after_loss(controller.clone(), 24_000);
+        assert_eq!(drained.mode, Mode::Drain);
+        assert!(drained.pacing_rate() < controller.pacing_rate());
+        drained.enter_probe_bandwidth_mode(now);
+        drained.current_cycle_offset = 7;
+        drained.pacing_gain = 1.0;
+        drained.update_gain_cycle_phase(now + rtt.get() * 2, bytes * 2, 0);
+        assert_eq!(drained.pacing_gain, 1.125);
+        drained.update_gain_cycle_phase(now + rtt.get() * 4, bytes * 2, 0);
+        assert_eq!(drained.pacing_gain, 0.875);
+        drained.on_path_change();
+        assert_eq!(drained.cycle_gain(), 0.75);
+
+        let mut moved = controller.clone();
+        moved.on_congestion_event(now, start, false, 24_000);
+        moved.on_path_change();
+        moved.on_end_acks(now, bytes * 2, true, None);
+        assert_eq!(moved.mode, Mode::Startup);
+
+        controller.cwnd = 48_000;
+        assert_eq!(after_loss(controller.clone(), 1200).mode, Mode::Startup);
+        assert_eq!(after_loss(controller, 4800).mode, Mode::Drain);
+        let cold = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        assert_eq!(after_loss(cold, 24_000).mode, Mode::Startup);
+    }
+
+    #[test]
     fn startup_queue_evidence_does_not_cross_a_probe_or_path_change() {
         let mut controller = Bbr::new(Arc::new(BbrConfig::default()), 1200);
         let start = Instant::now();
         controller.probe_rtt_last_started_at = Some(start);
         controller.startup_queued = true;
+        controller.small_probe = true;
         controller.queued_flight_peak = controller.init_cwnd;
         let mut moved = controller.clone();
         moved.on_path_change();
@@ -824,6 +906,7 @@ mod regression_tests {
         controller.maybe_enter_or_exit_probe_rtt(start + Duration::from_secs(11), false, 0, false);
         assert_eq!(controller.mode, Mode::ProbeRtt);
         assert!(!controller.startup_queued);
+        assert!(!controller.small_probe);
         assert_eq!(controller.queued_flight_peak, 0);
     }
 

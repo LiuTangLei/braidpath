@@ -110,6 +110,15 @@ was application-limited. If bandwidth misses the existing 25% growth target
 in such a round, BBR enters drain. A path change or RTT probe clears both
 queue observations. The delivery-rate filter keeps its original sampling rules.
 
+Once the initial window has been acknowledged and a bandwidth estimate
+exists, BBR checks loss reported between ACK batches. If the lost bytes
+reach both 2% of the current congestion window and four current MTUs,
+startup enters drain even between packet rounds. On that path, subsequent
+ProbeBW cycles use gains of 1.125 and 0.875 for the high and low phases
+instead of 1.25 and 0.75. Neutral phases are unchanged. A path change or
+entry into ProbeRTT restores the ordinary probe cycle. Path changes also
+discard pending loss from the previous path.
+
 Once BBR reaches full bandwidth, a minimum RTT below the transport timer
 granularity can leave too little data in flight between pacing wakeups. For
 these paths the normal congestion window target includes a floor of one timer
