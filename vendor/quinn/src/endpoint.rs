@@ -737,11 +737,88 @@ impl std::ops::Deref for EndpointRef {
     }
 }
 
+/// Empty tails of large receive buffers, kept in arrival order. A GRO
+/// burst is split into independently owned datagrams before dispatch.
+#[derive(Default)]
+struct BurstBuffers(VecDeque<BytesMut>);
+
+impl BurstBuffers {
+    // At most 512 KiB of backing storage per endpoint.
+    const SLOTS: usize = 8;
+
+    fn copy(&mut self, src: &[u8], stride: usize) -> BytesMut {
+        if src.len() <= stride || !(16 * 1024..=64 * 1024).contains(&src.len()) {
+            return BytesMut::from(src);
+        }
+
+        let mut tail = if self.0.len() == Self::SLOTS {
+            self.0.pop_front().unwrap()
+        } else {
+            BytesMut::new()
+        };
+        // A stream can still retain slices of the oldest burst. Never
+        // wait for it or grow a shared buffer to accommodate the next one.
+        if tail.try_reclaim(src.len()) {
+            tail.extend_from_slice(src);
+        } else {
+            tail = BytesMut::from(src);
+        }
+        let data = tail.split();
+        self.0.push_back(tail);
+        data
+    }
+}
+
+#[cfg(test)]
+mod burst_tests {
+    use super::*;
+
+    #[test]
+    fn retained_datagrams_survive_reuse_and_short_tails() {
+        let mut pool = BurstBuffers::default();
+        let burst = vec![42; 29 * 1452];
+        let mut first = pool.copy(&burst, 1452);
+        let pinned = first.split_to(1452).freeze();
+        drop(first);
+        let second = pool.copy(&burst, 1452);
+        let address = second.as_ptr();
+        drop(second);
+        for _ in 2..BurstBuffers::SLOTS {
+            drop(pool.copy(&burst, 1452));
+        }
+        let next = vec![7; burst.len() - 1];
+        let third = pool.copy(&next, 1452);
+        assert_eq!(&pinned[..], &burst[..1452]);
+        assert_eq!(&third[..], &next);
+        let reused = pool.copy(&next, 1452);
+        assert_eq!(reused.as_ptr(), address);
+        assert_eq!(&reused[..], &next);
+        assert_eq!(pool.0.len(), BurstBuffers::SLOTS);
+    }
+
+    #[test]
+    fn individual_datagrams_and_out_of_class_bursts_are_not_cached() {
+        let mut pool = BurstBuffers::default();
+        for (len, stride) in [
+            (0, 0),
+            (1452, 1452),
+            (30000, 30000),
+            (2904, 1452),
+            (65537, 1452),
+        ] {
+            let bytes = vec![17; len];
+            assert_eq!(&pool.copy(&bytes, stride)[..], &bytes);
+            assert!(pool.0.is_empty());
+        }
+    }
+}
+
 /// State directly involved in handling incoming packets
 struct RecvState {
     incoming: VecDeque<proto::Incoming>,
     connections: ConnectionSet,
     recv_buf: Box<[u8]>,
+    bursts: BurstBuffers,
     recv_limiter: WorkLimiter,
 }
 
@@ -765,6 +842,7 @@ impl RecvState {
             },
             incoming: VecDeque::new(),
             recv_buf: recv_buf.into(),
+            bursts: BurstBuffers::default(),
             recv_limiter: WorkLimiter::new(RECV_TIME_BOUND),
         }
     }
@@ -795,7 +873,7 @@ impl RecvState {
                 Poll::Ready(Ok(msgs)) => {
                     self.recv_limiter.record_work(msgs);
                     for (meta, buf) in metas.iter().zip(iovs.iter()).take(msgs) {
-                        let mut data: BytesMut = buf[0..meta.len].into();
+                        let mut data = self.bursts.copy(&buf[..meta.len], meta.stride);
                         while !data.is_empty() {
                             // The last (often only) datagram can take the buffer
                             // without creating another shared owner for an empty tail.

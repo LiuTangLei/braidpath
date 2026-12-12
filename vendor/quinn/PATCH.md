@@ -24,10 +24,14 @@ transport-error queue is not enabled. `tests/udp_backend.rs` exercises the real
 Tokio adapter's error policy and IPv4/IPv6 receive boundaries, including GSO when
 the socket advertises it.
 
-When the endpoint separates a GRO receive into datagrams, it moves the
-remaining buffer into the last datagram. This avoids creating a shared
-owner for an empty tail. A single datagram takes this path directly. UDP
-boundaries, connection routing and event delivery order are unchanged.
+Each endpoint keeps the empty tails of up to eight GRO buffers for
+receives containing multiple datagrams and totaling 16 to 64 KiB. These
+tails can retain up to 512 KiB of payload storage per endpoint. Before
+copying another burst, the endpoint asks `BytesMut::try_reclaim` for
+writable space in the oldest buffer. If outstanding slices or the original
+capacity prevent reuse, it allocates a fresh buffer without waiting.
+Single datagrams bypass the cache. The last datagram takes the remaining
+buffer. UDP boundaries, per-datagram routing and event order are unchanged.
 
 The new receive interface index and kernel timestamp fields remain available in
 `RecvMeta`; the protocol driver continues to use its existing receive clock and
