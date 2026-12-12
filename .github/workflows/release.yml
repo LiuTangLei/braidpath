@@ -64,7 +64,8 @@ jobs:
           case "$TARGET" in arm*) arch=arm ;; *) arch=${TARGET%%-*} ;; esac
           docker run --rm --network none --entrypoint /qemu-runner \
             -v "$PWD/target/$TARGET/release:/app:ro" \
-            "ghcr.io/cross-rs/$TARGET:0.2.5" "$arch" /app/braidpath --version
+            "ghcr.io/cross-rs/$TARGET:0.2.5" "$arch" /app/braidpath --version > binary-version.txt
+          python3 scripts/release.py check-version < binary-version.txt
           python3 scripts/release.py package --target "$TARGET"
       - uses: actions/upload-artifact@v4
         with:
@@ -91,7 +92,8 @@ jobs:
           rustup toolchain install 1.88.0 --profile minimal --target "$TARGET"
           if [[ "$TARGET" = *windows* ]]; then export RUSTFLAGS='-C target-feature=+crt-static'; fi
           cargo +1.88.0 build --release --locked --bin braidpath --target "$TARGET"
-          cargo +1.88.0 run --release --locked --bin braidpath --target "$TARGET" -- --version
+          cargo +1.88.0 run --release --locked --bin braidpath --target "$TARGET" -- --version > binary-version.txt
+          python scripts/release.py check-version < binary-version.txt
           python scripts/release.py package --target "$TARGET"
       - uses: actions/upload-artifact@v4
         with:
@@ -126,7 +128,8 @@ jobs:
             set -eu
             export PATH="$HOME/.cargo/bin:$PATH"
             cargo +1.88.0 build --release --locked --bin braidpath
-            ./target/release/braidpath --version
+            ./target/release/braidpath --version > binary-version.txt
+            python3.12 scripts/release.py check-version < binary-version.txt
             python3.12 scripts/release.py package --target '${{ matrix.target }}' --source target/release/braidpath
             sh install.sh --local ./target/release/braidpath --prefix /tmp/braidpath-smoke --service none
             sh install.sh --remove --prefix /tmp/braidpath-smoke --service none

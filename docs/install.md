@@ -160,8 +160,12 @@ dedicated Game job managed by the installer before loading it.
 
 `scripts/release-targets.json` is the asset/matrix source. The release workflow
 runs the existing CI, builds 11 targets, runs their `--version` smoke checks
-(natively, in a FreeBSD VM, or under cross/QEMU), verifies executable headers,
-and produces `SHA256SUMS`. Builds and CI run concurrently; assembly requires
+(natively, in a FreeBSD VM, or under cross/QEMU), checks the reported version
+against `Cargo.toml`, verifies executable headers and produces `SHA256SUMS`.
+After downloading the complete release bundle into a clean directory, run
+`python3 scripts/release.py verify-bundle dist` to check the exact file set and
+digests without rewriting the manifest. This checks integrity, not provenance.
+Builds and CI run concurrently; assembly requires
 both to pass. Tag versions must match `Cargo.toml`. A manual workflow run or a
 push to `codex/build-*` only uploads artifacts; a tag run creates a reviewable draft, never an
 automatically published release. See the workflow logs before publishing.

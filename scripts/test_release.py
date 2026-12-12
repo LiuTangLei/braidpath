@@ -56,6 +56,18 @@ class ReleaseBoundaryTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Release tag must match', result.stderr)
 
+    def test_smoke_output_must_match_exact_package_version(self):
+        expected = 'braidpath ' + release.package_version()
+        for line, valid in [(expected + '\n', True), (expected + '\r\n', True),
+                            ('braidpath 0.0.0', False), (expected + '-rc', False),
+                            ('', False), (expected + '\n' + expected, False)]:
+            with self.subTest(line=line):
+                result = subprocess.run(
+                    [sys.executable, '-O', str(release.ROOT / 'scripts/release.py'), 'check-version'],
+                    input=line.encode('ascii'), capture_output=True,
+                )
+                self.assertEqual(result.returncode == 0, valid, result.stderr)
+
     def test_complete_manifest_matches_all_platform_assets(self):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
@@ -66,11 +78,27 @@ class ReleaseBoundaryTests(unittest.TestCase):
                 names.append(name)
                 (directory / name).write_bytes(name.encode('ascii'))
             release.checksums(directory)
-            lines = (directory / 'SHA256SUMS').read_text().splitlines()
+            manifest = directory / 'SHA256SUMS'
+            original = manifest.read_bytes()
+            release.checksums(directory, verify=True)
+            lines = manifest.read_text().splitlines()
             self.assertEqual(lines, [
                 hashlib.sha256((directory / name).read_bytes()).hexdigest() + '  ' + name
                 for name in sorted(names)
             ])
+            (directory / 'unused-old-asset').write_bytes(b'old')
+            with self.assertRaisesRegex(ValueError, 'Unexpected release files'):
+                release.checksums(directory)
+            self.assertEqual(manifest.read_bytes(), original)
+            (directory / 'unused-old-asset').unlink()
+            (directory / 'leftovers').mkdir()
+            with self.assertRaisesRegex(ValueError, 'Not a regular release file'):
+                release.checksums(directory, verify=True)
+            (directory / 'leftovers').rmdir()
+            (directory / 'NOTICE').write_text('corrupted')
+            with self.assertRaisesRegex(ValueError, 'does not match'):
+                release.checksums(directory, verify=True)
+            self.assertEqual(manifest.read_bytes(), original)
 
 
 if __name__ == '__main__':

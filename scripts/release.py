@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import struct
 import re
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = json.loads((ROOT / 'scripts/release-targets.json').read_text())
@@ -16,6 +17,11 @@ def require(condition, message):
     # Release validation must also run when Python optimization is enabled.
     if not condition:
         raise ValueError(message)
+
+
+def package_version():
+    package = (ROOT / 'Cargo.toml').read_text().split('[package]', 1)[1].split('\n[', 1)[0]
+    return re.search(r'^version = "([^"]+)"$', package, re.MULTILINE).group(1)
 
 
 def validate_binary(path, asset):
@@ -47,17 +53,28 @@ def package(target, output, source=None):
     shutil.copy2(source, output / item['asset'])
 
 
-def checksums(directory):
+def checksums(directory, *, verify=False):
     directory = Path(directory)
     # An incomplete matrix must never be presented as a complete release.
+    names = sorted([item['asset'] for item in TARGETS] + ['install.sh', 'install.ps1', 'LICENSE', 'NOTICE'])
+    manifest = directory / 'SHA256SUMS'
+    # The workflow uploads dist/*, not just the files in the manifest.
+    files = list(directory.iterdir())
+    for file in files:
+        require(not file.is_symlink() and file.is_file(), f'Not a regular release file: {file.name}')
     for item in TARGETS:
         validate_binary(directory / item['asset'], item['asset'])
-    names = sorted([item['asset'] for item in TARGETS] + ['install.sh', 'install.ps1', 'LICENSE', 'NOTICE'])
+    extras = {file.name for file in files} - set(names) - {manifest.name}
+    require(not extras, f'Unexpected release files: {sorted(extras)}')
     lines = []
     for name in names:
         digest = hashlib.sha256((directory / name).read_bytes()).hexdigest()
         lines.append(f'{digest}  {name}\n')
-    (directory / 'SHA256SUMS').write_text(''.join(lines), encoding='ascii')
+    expected = ''.join(lines).encode('ascii')
+    if verify:
+        require(manifest.read_bytes() == expected, 'SHA256SUMS does not match release files')
+    else:
+        manifest.write_bytes(expected)
 
 
 def main():
@@ -71,6 +88,9 @@ def main():
     stage.add_argument('--source')
     sums = commands.add_parser('checksums')
     sums.add_argument('directory')
+    verify = commands.add_parser('verify-bundle')
+    verify.add_argument('directory')
+    commands.add_parser('check-version', help='read the smoke-tested binary version from stdin')
     tag = commands.add_parser('check-tag')
     tag.add_argument('tag')
     args = parser.parse_args()
@@ -80,10 +100,14 @@ def main():
         package(args.target, args.output, args.source)
     elif args.command == 'checksums':
         checksums(args.directory)
+    elif args.command == 'verify-bundle':
+        checksums(args.directory, verify=True)
+    elif args.command == 'check-version':
+        expected = 'braidpath ' + package_version()
+        require(sys.stdin.read().splitlines() == [expected], f'Expected binary version: {expected}')
+        print(expected)
     else:
-        package_section = (ROOT / 'Cargo.toml').read_text().split('[package]', 1)[1].split('\n[', 1)[0]
-        version = re.search(r'^version = "([^"]+)"$', package_section, re.MULTILINE).group(1)
-        require(args.tag == 'v' + version, 'Release tag must match Cargo.toml version')
+        require(args.tag == 'v' + package_version(), 'Release tag must match Cargo.toml version')
 
 
 if __name__ == '__main__':
