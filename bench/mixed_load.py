@@ -31,8 +31,13 @@ def percentile(values, fraction):
     return sorted(values)[math.ceil(len(values) * fraction) - 1] if values else None
 
 
+def finite_tail(values, fraction):
+    tail = percentile(values, fraction)
+    return tail if tail is not None and math.isfinite(tail) else None
+
+
 def datagram_metrics(sent, replies):
-    """Use planned messages as the denominator and encode an infinite p99 as null."""
+    """Use all sent messages as the denominator and encode infinite tails as null."""
     delays, duplicate, malformed = {}, 0, 0
     for sequence, delay, valid in replies:
         if not valid or sequence not in sent:
@@ -43,10 +48,10 @@ def datagram_metrics(sent, replies):
             delays[sequence] = delay
     count = len(sent)
     missing = count - len(delays)
-    tail = percentile(list(delays.values()) + [math.inf] * missing, .99)
+    population = list(delays.values()) + [math.inf] * missing
     return {"sent": count, "missing": missing, "duplicates": duplicate, "malformed": malformed,
             "on_time": sum(delay <= 200 for delay in delays.values()),
-            "p99_ms": tail if tail is not None and math.isfinite(tail) else None}
+            "p95_ms": finite_tail(population, .95), "p99_ms": finite_tail(population, .99)}
 
 
 def compare(candidate, reference):
@@ -70,23 +75,21 @@ def compare(candidate, reference):
 
 def evaluate(candidate, native, game, unified=False):
     """Evaluate one comparable fixed-load block against predeclared gates."""
+    reference = game if unified else native
     udp = compare(candidate, game)
+    if candidate["reliable_exact"] and any(
+            candidate.get("short_schedule") != other.get("short_schedule")
+            for other in (reference, game)):
+        return {"status": "insufficient", "udp": udp, "reason": "different short request schedules"}
     if udp == "fail":
         return {"status": "fail", "udp": udp}
     if udp == "insufficient" or (not unified and
                                  (not native["generator_valid"] or not native["reliable_exact"])):
         return {"status": "insufficient", "udp": udp}
-    throughput_reference = game if unified else native
-
-    def short_tail(window):
-        sample = percentile([item["elapsed_seconds"] if item["outcome"] == "ok" else math.inf
-                             for item in window["short_requests"]], .95)
-        return sample if sample is not None and math.isfinite(sample) else None
-
-    reference_tail = short_tail(throughput_reference)
-    candidate_tail = short_tail(candidate)
+    reference_tail = short_metrics(reference["short_requests"])["p95_ms"]
+    candidate_tail = short_metrics(candidate["short_requests"])["p95_ms"]
     ratios = {}
-    for direction, values in throughput_reference["directions"].items():
+    for direction, values in reference["directions"].items():
         available = values["goodput_mbps"]
         ratios[direction] = (candidate["directions"][direction]["goodput_mbps"] / available
                              if available else None)
@@ -96,9 +99,64 @@ def evaluate(candidate, native, game, unified=False):
     throughput_ok = all(ratio >= .90 for ratio in ratios.values())
     return {"status": "pass" if short_ok and throughput_ok else "fail",
             "udp": udp, "goodput_ratios": ratios, "short_requests_pass": short_ok,
-            "short_p95_ms": candidate_tail * 1000 if candidate_tail is not None else None,
-            "reference_short_p95_ms": reference_tail * 1000}
+            "short_p95_ms": candidate_tail,
+            "reference_short_p95_ms": reference_tail}
 
+
+def short_metrics(requests):
+    """Include failures and skipped open-loop slots as infinite latency."""
+    delays, lags = [], []
+    for item in requests:
+        if item["outcome"] == "ok":
+            delays.append(item.get("scheduled_elapsed_seconds", item["elapsed_seconds"]) * 1000)
+        else:
+            delays.append(math.inf)
+        if item.get("start_lag_seconds") is not None:
+            lags.append(item["start_lag_seconds"] * 1000)
+    return {"slots": len(requests), "ok": sum(map(math.isfinite, delays)),
+            "missed": sum(item["outcome"] == "missed" for item in requests),
+            "p95_ms": finite_tail(delays, .95), "p99_ms": finite_tail(delays, .99),
+            "start_lag_p99_ms": finite_tail(lags, .99)}
+
+
+MAX_FRESH_IN_FLIGHT = 8
+
+
+def scheduled_requests(probe, start, seconds):
+    """Open-loop, bounded; never put expired work into an executor backlog."""
+    def missed(sequence, due, reason):
+        return {"sequence": sequence, "scheduled_monotonic": due, "started_monotonic": None,
+                "finished_monotonic": None, "elapsed_seconds": None,
+                "outcome": "missed", "error": reason}
+
+    def one(sequence, due, latest):
+        if time.monotonic() >= latest:
+            return missed(sequence, due, "expired slot")
+        attempt = probe.attempt(sequence, scheduled=due)
+        attempt.update(scheduled_monotonic=due,
+                       start_lag_seconds=attempt["started_monotonic"] - due,
+                       scheduled_elapsed_seconds=attempt["finished_monotonic"] - due)
+        return attempt
+
+    entries, active = [], set()
+    with ThreadPoolExecutor(max_workers=MAX_FRESH_IN_FLIGHT) as workers:
+        for sequence in range(math.ceil(seconds / probe.interval)):
+            due = start + sequence * probe.interval
+            if due >= start + seconds:
+                break
+            if probe.stop.wait(max(0, due - time.monotonic())):
+                raise RuntimeError("short request schedule interrupted")
+            latest = min(start + seconds, due + probe.interval)
+            active = {job for job in active if not job.done()}
+            if time.monotonic() >= latest:
+                entries.append(missed(sequence, due, "expired slot"))
+            elif len(active) >= MAX_FRESH_IN_FLIGHT:
+                entries.append(missed(sequence, due, "in-flight cap"))
+            else:
+                job = workers.submit(one, sequence, due, latest)
+                active.add(job)
+                entries.append(job)
+    return [entry if isinstance(entry, dict) else entry.result() for entry in entries]
 
 
 def udp_echo(sock, stop):
@@ -147,7 +205,15 @@ def udp_window(sock, header, start, seconds):
     lateness = [max(0, at - (start + seq / 50)) for seq, at in sent.items()]
     valid = (len(sent) == total and max(lateness, default=0) <= .04
              and sum(delay > .02 for delay in lateness) * 100 <= total)
-    return datagram_metrics(sent, replies), valid, sent, replies
+    metrics = datagram_metrics(sent, replies)
+    # Report schedule-to-reply separately; the existing gate is send-to-reply.
+    adjusted = [(seq, delay + lateness[seq] * 1000, True)
+                for seq, delay, ok in replies if ok and seq in sent]
+    scheduled = datagram_metrics(range(total), adjusted)
+    metrics.update(planned=total, start_lag_p99_ms=finite_tail([lag * 1000 for lag in lateness], .99),
+                   scheduled_p95_ms=scheduled["p95_ms"], scheduled_p99_ms=scheduled["p99_ms"],
+                   scheduled_on_time=scheduled["on_time"])
+    return metrics, valid, sent, replies
 
 
 def udp_worker(report, sock, header, start_wall, start_parent, seconds):
@@ -219,7 +285,7 @@ def receive_until(sock, start, stop, deadline, cap, delivery):
     return received, digest.hexdigest(), exact, progress
 
 
-def run(proxy, connect, seconds, data, probe, connections):
+def run(proxy, connect, seconds, data, probe, connections, fixed_schedule=False):
     """Run one fixed window against a ready SOCKS5 endpoint."""
     stop_echo = threading.Event()
     with ExitStack() as stack:
@@ -250,7 +316,11 @@ def run(proxy, connect, seconds, data, probe, connections):
         sender.close()
         echo = threading.Thread(target=udp_echo, args=(udp_target, stop_echo), daemon=True)
         echo.start()
-        probe.start()
+        if fixed_schedule:
+            scheduler = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+            scheduled = scheduler.submit(scheduled_requests, probe, start, seconds)
+        else:
+            probe.start()
         try:
             with ThreadPoolExecutor(max_workers=4 * connections) as workers:
                 traffic = {"up": [], "down": []}
@@ -288,6 +358,8 @@ def run(proxy, connect, seconds, data, probe, connections):
                 if not report.poll(max(0, stop + 12 - time.monotonic())):
                     raise RuntimeError("UDP worker missed its report deadline")
                 udp_summary, on_schedule, sent, replies = report.recv()
+                if fixed_schedule:
+                    requests = scheduled.result(timeout=6)
         finally:
             report.close()
             if datagrams.is_alive():
@@ -298,9 +370,13 @@ def run(proxy, connect, seconds, data, probe, connections):
             stop_echo.set()
             echo.join(1)
             probe.stop.set()
-            probe.join(10)
+            if not fixed_schedule:
+                probe.join(10)
+                requests = [item for item in probe.attempts if start <= item["started_monotonic"] < stop]
+    schedule = ({"seconds": seconds, "interval_ms": probe.interval * 1000,
+                 "max_in_flight": MAX_FRESH_IN_FLIGHT} if fixed_schedule else None)
     return {"reliable_exact": complete, "generator_valid": generators and on_schedule,
             "directions": directions, "udp": udp_summary, "udp_sent_monotonic": sent,
             "udp_replies": replies, "start_monotonic": start, "stop_monotonic": stop,
-            "short_requests": [item for item in probe.attempts
-                               if start <= item["started_monotonic"] < stop]}
+            "short_requests": requests, "short_schedule": schedule,
+            "short_metrics": short_metrics(requests)}

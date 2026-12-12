@@ -13,7 +13,8 @@ after the transfer starts, for example a path outage. `--tail-seconds` keeps
 the probe running after the transfer and reports those round trips separately,
 so events can impair interactive-only traffic. `--fresh-probe-interval-ms` opens
 a new SOCKS5 connection per attempt and times connect, CONNECT and one 64-byte
-echo, as a new request beside the load would. Loopback shares one CPU
+echo. With --mixed-seconds, this explicitly schedules fresh 1024-byte echoes
+from the start of the fixed window, including misses in tail metrics. Loopback shares one CPU
 and kernel: this is a controlled diagnostic, not a WAN or independent-bandwidth
 acceptance result.
 """
@@ -98,6 +99,8 @@ def parse_args(argv=None):
     if args.mixed_seconds and (not 1 <= args.mixed_seconds <= 120 or args.entrance != "socks5"
                                or args.direction != "both" or args.chunk_bytes or args.tail_seconds or args.event):
         parser.error("mixed-seconds requires SOCKS5 in both directions without chunks, tail or events")
+    if args.mixed_seconds and args.probe_interval_ms:
+        parser.error("mixed windows support fresh probes, not --probe-interval-ms")
     if args.unified_game and (not args.mixed_seconds or len(args.path) != 1 or args.client_arg):
         parser.error("unified-game needs a single-path mixed window with default client options")
     if args.chunk_bytes and (not 1 <= args.chunk_bytes <= args.bytes or args.direction != "up"):
@@ -329,45 +332,48 @@ class FreshProbe(threading.Thread):
         self.payload_bytes = payload_bytes
         self.attempts = []
 
-    def run(self):
+    def attempt(self, sequence, scheduled=None):
         host, port = self.proxy.rsplit(":", 1)
+        sent = time.monotonic()
+        deadline = (sent if scheduled is None else scheduled) + self.limit
+        outcome, error = "ok", None
+        connected = proxied = None
+        try:
+            with socket.create_connection((host, int(port)), timeout=max(.001, deadline - sent)) as conn:
+                connected = time.monotonic()
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                socks_connect(conn, self.echo, deadline)
+                proxied = time.monotonic()
+                message = struct.pack("!Q", sequence) + bytes(self.payload_bytes - 8)
+                conn.sendall(message)
+                reply = b""
+                while len(reply) < len(message):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise socket.timeout("fresh probe deadline")
+                    conn.settimeout(remaining)
+                    chunk = conn.recv(len(message) - len(reply))
+                    if not chunk:
+                        raise RuntimeError("echo closed")
+                    reply += chunk
+                if reply != message:
+                    raise RuntimeError("echo mismatch")
+        except (OSError, RuntimeError) as failure:
+            outcome = "timeout" if isinstance(failure, socket.timeout) else "error"
+            error = repr(failure)
+        finished = time.monotonic()
+        return {"sequence": sequence, "started_monotonic": sent,
+                "finished_monotonic": finished, "elapsed_seconds": finished - sent,
+                "tcp_connect_seconds": connected - sent if connected is not None else None,
+                "socks_seconds": proxied - connected if proxied is not None else None,
+                "echo_seconds": finished - proxied if proxied is not None else None,
+                "outcome": outcome, "error": error}
+
+    def run(self):
         sequence = 0
         while not self.stop.is_set():
             sent = time.monotonic()
-            deadline = sent + self.limit
-            outcome, error = "ok", None
-            connected = proxied = None
-            try:
-                with socket.create_connection((host, int(port)), timeout=self.limit) as conn:
-                    connected = time.monotonic()
-                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                    socks_connect(conn, self.echo, deadline)
-                    proxied = time.monotonic()
-                    message = struct.pack("!Q", sequence) + bytes(self.payload_bytes - 8)
-                    conn.sendall(message)
-                    reply = b""
-                    while len(reply) < len(message):
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise socket.timeout("fresh probe deadline")
-                        conn.settimeout(remaining)
-                        chunk = conn.recv(len(message) - len(reply))
-                        if not chunk:
-                            raise RuntimeError("echo closed")
-                        reply += chunk
-                    if reply != message:
-                        raise RuntimeError("echo mismatch")
-            except (OSError, RuntimeError) as failure:
-                outcome = "timeout" if isinstance(failure, socket.timeout) else "error"
-                error = repr(failure)
-            finished = time.monotonic()
-            self.attempts.append({"sequence": sequence, "started_monotonic": sent,
-                                  "finished_monotonic": finished,
-                                  "elapsed_seconds": finished - sent,
-                                  "tcp_connect_seconds": connected - sent if connected is not None else None,
-                                  "socks_seconds": proxied - connected if proxied is not None else None,
-                                  "echo_seconds": finished - proxied if proxied is not None else None,
-                                  "outcome": outcome, "error": error})
+            self.attempts.append(self.attempt(sequence))
             sequence += 1
             self.stop.wait(max(0.0, self.interval - (time.monotonic() - sent)))
 
@@ -512,6 +518,10 @@ def run(args):
         "mixed_seconds": args.mixed_seconds,
         "unified_game": args.unified_game,
         "mixed_probe_bytes": 1024 if args.mixed_seconds else None,
+        "fresh_probe_interval_ms": args.fresh_probe_interval_ms,
+        "loss_percent_each_direction": args.loss_percent,
+        "loss_max_datagram_bytes": args.loss_max_datagram_bytes,
+        "queue_packets": args.queue_packets,
         "shared_forward_mbps": args.shared_forward_mbps,
         "shared_forward_burst_bytes": args.shared_forward_burst_bytes,
     })
@@ -614,9 +624,10 @@ def run(args):
         time.sleep(0.5)
         stop = threading.Event()
         if args.mixed_seconds:
-            probe = FreshProbe(tcp_listen, echo.address, 1.0, stop, payload_bytes=1024)
+            interval = args.fresh_probe_interval_ms / 1000
+            probe = FreshProbe(tcp_listen, echo.address, interval or 1.0, stop, payload_bytes=1024)
             result = mixed_load.run(tcp_listen, socks_connect, args.mixed_seconds,
-                                    data, probe, args.connections)
+                                    data, probe, args.connections, fixed_schedule=bool(interval))
             result["short_request_target"] = echo.requests
             save(args.output / "summary.json", result)
             for process in (client, server):

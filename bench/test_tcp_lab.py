@@ -40,6 +40,12 @@ class Arguments(unittest.TestCase):
         mixed = args("--direction", "both", "--entrance", "socks5", "--connections", "8",
                      "--mixed-seconds", "15")
         self.assertEqual((mixed.connections, mixed.mixed_seconds), (8, 15))
+        schedule = args("--direction", "both", "--entrance", "socks5", "--mixed-seconds", "6",
+                        "--fresh-probe-interval-ms", "50")
+        self.assertEqual(schedule.fresh_probe_interval_ms, 50)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            args("--direction", "both", "--entrance", "socks5", "--mixed-seconds", "6",
+                 "--probe-interval-ms", "50")
         for extra in [("--direction", "both"),
                       ("--direction", "both", "--entrance", "socks5", "--connections", "17"),
                       ("--timeout-seconds", "0"), ("--timeout-seconds", "nan"),

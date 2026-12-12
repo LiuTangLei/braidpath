@@ -6,6 +6,18 @@ limits each TCP sender. Add `--connections N` to start N TCP transfers in
 each direction in the same window. The fixture verifies each transfer and
 records aggregate progress, whole UDP echoes, their scheduling timestamps,
 and short requests.
+Without a fresh-probe interval, mixed windows retain the legacy serial probe.
+For fixed-cadence mixed probes, add `--fresh-probe-interval-ms 50` (50–5000).
+This schedules a new 1 KiB SOCKS5 echo from the window start at each interval,
+with at most eight concurrently active requests. Count busy or expired slots
+as missed rather than retrying them in a burst. Compare only matching schedules.
+`short_metrics` reports P95/P99 from the scheduled time through completion,
+including any generator lag. Failed and missed probes count as infinite delays
+(JSON `null` for infinite or empty tails). Raw attempts retain actual timestamps.
+UDP P95/P99 include unanswered messages; `scheduled_p95_ms` and
+`scheduled_p99_ms` additionally cover generator lag and all planned slots.
+The UDP acceptance gate still uses send-to-reply P99 and requires a valid generator.
+
 Add `--unified-game on` or `--unified-game off` with one emulated path to run the
 actual unified proxy against an isolated mesh server. This mode uses distinct
 upstream sockets for concurrent QUIC connections on the same shaped path.
