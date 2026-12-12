@@ -138,3 +138,8 @@ connection ID and packet number. Advancing the payload cursor avoids a
 shared buffer split for these headers. Larger headers and Initial headers
 with token slices retain shared storage. The decoder passes the exact
 original unprotected bytes to packet authentication in both cases.
+
+`Connection::can_batch_streams` lets the driver distinguish queued STREAM
+data from low-latency mode or pending DATAGRAMs when choosing a UDP
+segmentation limit. Protocol packetization still applies pacing, flow
+control and congestion control to each packet.

@@ -1281,10 +1281,17 @@ impl State {
         let now = self.runtime.now();
         let mut transmits = 0;
 
-        let max_datagrams = self
-            .socket
-            .max_transmit_segments()
-            .min(MAX_TRANSMIT_SEGMENTS);
+        let max_segments = self.socket.max_transmit_segments();
+        let mtu = usize::from(self.inner.current_mtu());
+        let max_segments = max_segments.min((MAX_GSO_BYTES / mtu).max(1));
+        let regular = max_segments.min(MAX_TRANSMIT_SEGMENTS);
+        // The first STREAM transmit can use the whole existing poll envelope.
+        // Subsequent transmits keep the normal batch limit, even after a retry.
+        let mut max_datagrams = if max_segments > regular && self.inner.can_batch_streams() {
+            max_segments.min(MAX_TRANSMIT_DATAGRAMS + MAX_TRANSMIT_SEGMENTS - 1)
+        } else {
+            regular
+        };
 
         loop {
             // Retry the last transmit, or get a new one.
@@ -1297,13 +1304,7 @@ impl State {
                         .inner
                         .poll_transmit(now, max_datagrams, &mut self.send_buffer)
                     {
-                        Some(t) => {
-                            transmits += match t.segment_size {
-                                None => 1,
-                                Some(s) => t.size.div_ceil(s), // round up
-                            };
-                            t
-                        }
+                        Some(t) => t,
                         None => break,
                     }
                 }
@@ -1333,6 +1334,9 @@ impl State {
                 continue;
             }
 
+            // Charge exactly once, including a previously buffered transmit.
+            transmits += t.segment_size.map_or(1, |size| len.div_ceil(size));
+            max_datagrams = regular;
             if transmits >= MAX_TRANSMIT_DATAGRAMS {
                 // TODO: What isn't ideal here yet is that if we don't poll all
                 // datagrams that could be sent we don't go into the `app_limited`
@@ -1657,15 +1661,14 @@ pub enum SendDatagramError {
     ConnectionLost(#[from] ConnectionError),
 }
 
-/// The maximum amount of datagrams which will be produced in a single `drive_transmit` call
+/// Yield after this many datagrams, finishing the current transmit first.
 ///
 /// This limits the amount of CPU resources consumed by datagram generation,
 /// and allows other tasks (like receiving ACKs) to run in between.
 const MAX_TRANSMIT_DATAGRAMS: usize = 20;
 
-/// The maximum amount of datagrams that are sent in a single transmit
-///
-/// This can be lower than the maximum platform capabilities, to avoid excessive
-/// memory allocations when calling `poll_transmit()`. Benchmarks have shown
-/// that numbers around 10 are a good compromise.
+/// Regular transmit limit, including DATAGRAM and low-latency traffic.
 const MAX_TRANSMIT_SEGMENTS: usize = 10;
+
+/// Conservative IPv4 UDP payload bound for a segmented send.
+const MAX_GSO_BYTES: usize = 65_507;

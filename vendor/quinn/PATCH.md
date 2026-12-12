@@ -35,6 +35,21 @@ address metadata. This dependency change does not claim timestamp-driven RTT
 sampling or modify the patched BBR controller. Apple's private fast datapath
 remains opt-in and is not enabled by this integration.
 
+## UDP segmentation for STREAM data
+
+The driver normally yields after 20 datagrams, completing a transmit of up
+to 10 segments first. That allows up to 29 datagrams in a poll. For ready
+STREAM data with neither pending DATAGRAMs nor low-latency pacing, the
+first transmit can use that same upper bound. Further sends in the poll
+retain the 10-segment limit. The socket's segment limit and a 65,507-byte
+bound divided by the current path MTU further restrict segmented sends.
+The driver never waits for a batch to fill.
+
+The driver counts a transmit once the socket accepts it, including a
+buffered transmit retried after backpressure. On Linux with UDP segmentation
+support, `tests/stream_gso.rs` observes loopback sends, forces a retry and
+checks both low-latency mode and a queued DATAGRAM.
+
 ## Connection hints
 
 The connection driver holds the connection lock for its whole poll, including

@@ -1355,6 +1355,14 @@ impl Connection {
         self.streams.send_buffer_empty()
     }
 
+    /// Whether a STREAM burst can use a larger UDP segmentation batch
+    /// without delaying queued DATAGRAMs or low-latency traffic.
+    pub fn can_batch_streams(&self) -> bool {
+        !self.low_latency_datagram_pacing
+            && self.datagrams.outgoing.is_empty()
+            && self.streams.can_send_stream_data()
+    }
+
     /// Ping the remote endpoint
     ///
     /// Causes an ACK-eliciting packet to be transmitted.
