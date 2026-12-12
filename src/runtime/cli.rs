@@ -16,6 +16,46 @@ pub struct Cli {
     command: Command,
 }
 
+impl Cli {
+    /// Keep a single aggregate session's path readers and writers on the
+    /// same worker. Shared endpoints can run independent sessions in parallel.
+    pub fn worker_limit(&self) -> Option<usize> {
+        match &self.command {
+            Command::Client {
+                tcp_listen,
+                proxy_listen,
+                ..
+            } if tcp_listen.is_some() || proxy_listen.is_some() => Some(1),
+            Command::MeshClient {
+                tcp_listen: Some(_),
+                ..
+            } => Some(1),
+            Command::ProxyClient {
+                exit,
+                socks5,
+                game_exit,
+                game_socks5,
+                tcp_forward,
+                ..
+            } => {
+                let listeners = exit.len()
+                    + socks5.len()
+                    + game_exit.len()
+                    + game_socks5.len()
+                    + tcp_forward.len();
+                Some(listeners.clamp(1, 2))
+            }
+            Command::Server {
+                tcp_target, proxy, ..
+            }
+            | Command::MeshServer {
+                tcp_target, proxy, ..
+            } if tcp_target.is_some() || *proxy => Some(2),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod proxy_cli_tests {
     use super::*;
@@ -34,10 +74,11 @@ mod proxy_cli_tests {
             "127.0.0.1:4433",
         ];
         assert!(Cli::try_parse_from(base).is_err());
-        assert!(Cli::try_parse_from(base.into_iter().chain(["--proxy"])).is_ok());
-        assert!(
-            Cli::try_parse_from(base.into_iter().chain(["--target", "127.0.0.1:9000"])).is_ok()
-        );
+        let proxy = Cli::try_parse_from(base.into_iter().chain(["--proxy"])).unwrap();
+        assert_eq!(proxy.worker_limit(), Some(2));
+        let udp =
+            Cli::try_parse_from(base.into_iter().chain(["--target", "127.0.0.1:9000"])).unwrap();
+        assert_eq!(udp.worker_limit(), None);
         assert!(
             Cli::try_parse_from(
                 base.into_iter()
@@ -69,9 +110,12 @@ mod proxy_cli_tests {
             "--socks5",
             "a=127.0.0.1:2080",
         ];
+        let single = Cli::try_parse_from(&client[..10]).unwrap();
+        assert_eq!(single.worker_limit(), Some(1));
         for (args, wait) in [(&[][..], false), (&["--socks5-wait-for-connect"][..], true)] {
             let parsed =
                 Cli::try_parse_from(client.into_iter().chain(args.iter().copied())).unwrap();
+            assert_eq!(parsed.worker_limit(), Some(2));
             assert!(matches!(
                 parsed.command,
                 Command::ProxyClient { socks5_wait_for_connect, .. } if socks5_wait_for_connect == wait
@@ -168,6 +212,7 @@ mod proxy_cli_tests {
             "127.0.0.1:8443",
         ];
         let parsed = Cli::try_parse_from(server).unwrap();
+        assert_eq!(parsed.worker_limit(), Some(2));
         assert!(matches!(
             parsed.command,
             Command::MeshServer {
@@ -195,6 +240,7 @@ mod proxy_cli_tests {
             "--adaptive",
         ])
         .unwrap();
+        assert_eq!(parsed.worker_limit(), Some(1));
         assert!(matches!(
             parsed.command,
             Command::MeshClient {
@@ -538,6 +584,10 @@ mod dual_cli_tests {
             "token",
         ];
         let parsed = Cli::try_parse_from(base).unwrap();
+        assert_eq!(parsed.worker_limit(), None);
+        let tcp = Cli::try_parse_from(base.into_iter().chain(["--proxy-listen", "127.0.0.1:2080"]))
+            .unwrap();
+        assert_eq!(tcp.worker_limit(), Some(1));
         let Command::Client { policy, .. } = parsed.command else {
             panic!("client")
         };
@@ -622,9 +672,9 @@ struct PolicyArgs {
     #[arg(long, default_value_t = 100)]
     queue_ms: u64,
 }
-pub async fn run() -> Result<()> {
+pub async fn run(cli: Cli) -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    match Cli::parse().command {
+    match cli.command {
         Command::Init { dir, name } => {
             transport::initialize(&dir, &name)?;
             println!(

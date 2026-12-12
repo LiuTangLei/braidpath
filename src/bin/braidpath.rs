@@ -1,5 +1,20 @@
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+use braidpath::runtime::cli::Cli;
+use clap::Parser;
+
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    // Leave explicit process-wide tuning and its validation to Tokio.
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none()
+        && let Some(limit) = cli.worker_limit()
+    {
+        let available = std::thread::available_parallelism().map_or(1, usize::from);
+        runtime.worker_threads(limit.min(available));
+    }
+    runtime.enable_all().build()?.block_on(run(cli))
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
     let (log_writer, _log_guard) = braidpath::runtime::logging::stderr();
     tracing_subscriber::fmt()
         .with_writer(log_writer)
@@ -12,7 +27,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let summary = braidpath::runtime::stats::summary::start();
-    let result = braidpath::runtime::cli::run().await;
+    let result = braidpath::runtime::cli::run(cli).await;
     if let Some(summary) = summary {
         summary.abort();
     }
