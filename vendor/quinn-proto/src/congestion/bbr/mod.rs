@@ -307,10 +307,10 @@ impl Bbr {
         if self.mode == Mode::ProbeRtt {
             return;
         }
-        let mut target_window = self.get_target_cwnd(K_CWND_GAIN);
-        if self.is_at_full_bandwidth {
+        let target_window = if self.is_at_full_bandwidth {
             // Add the max recently measured ack aggregation to CWND.
-            target_window += self.ack_aggregation.max_ack_height.get();
+            let mut target =
+                self.get_target_cwnd(K_CWND_GAIN) + self.ack_aggregation.max_ack_height.get();
             // On sub-tick paths a single very fast ACK can shrink the BDP
             // below a send burst. Waiting for the pacing timer then lowers
             // the delivery estimate on every round, even without packet loss.
@@ -320,22 +320,26 @@ impl Bbr {
                 let per_tick = (u128::from(self.max_bandwidth.get_estimate())
                     * crate::TIMER_GRANULARITY.as_nanos()
                     / 1_000_000_000) as u64;
-                target_window = target_window.max(per_tick.min(self.init_cwnd));
+                target = target.max(per_tick.min(self.init_cwnd));
             }
+            target
         } else {
-            // Add the most recent excess acked.  Because CWND never decreases in
-            // STARTUP, this will automatically create a very localized max filter.
-            target_window += excess_acked;
-        }
+            // Acknowledgements lag the sender's acceleration by a flight.
+            // Allow half a BDP for growth beyond measured delivery, plus
+            // the actual ACK burst. Keep room for the 1.25x queue probe.
+            self.get_target_cwnd(K_STARTUP_CWND_GAIN) + excess_acked
+        };
         // Instead of immediately setting the target CWND as the new one, BBR grows
         // the CWND towards |target_window| by only increasing it |bytes_acked| at a
         // time.
         if self.is_at_full_bandwidth {
             self.cwnd = target_window.min(self.cwnd + bytes_acked);
-        } else if (self.cwnd < target_window) || (self.acked_bytes < self.init_cwnd) {
-            // If the connection is not yet out of startup phase, do not decrease
-            // the window.
+        } else if self.acked_bytes < self.init_cwnd {
             self.cwnd += bytes_acked;
+        } else {
+            // A compressed ACK must neither overshoot the target nor shrink
+            // a window already earned during startup.
+            self.cwnd = self.cwnd.max(target_window.min(self.cwnd + bytes_acked));
         }
 
         // Enforce the limits on the congestion window.
@@ -730,8 +734,7 @@ fn calculate_min_window(current_mtu: u64) -> u64 {
 
 // STARTUP pacing gain, equal to 2/ln(2).
 const K_DEFAULT_HIGH_GAIN: f32 = 2.885;
-// Two BDPs permit a full round of growth. Using the higher startup
-// pacing gain here as well can fill the queue before its first RTT signal.
+const K_STARTUP_CWND_GAIN: f32 = 1.5;
 const K_CWND_GAIN: f32 = 2.0;
 // The cycle of gains used during the ProbeBw stage.
 const K_PACING_GAIN: [f32; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
@@ -836,8 +839,13 @@ mod regression_tests {
         controller.max_bandwidth.end_acks(1);
         controller.min_rtt = rtt;
         controller.acked_bytes = 500_000;
-        // Two measured flights suffice even with the higher startup pacing gain.
-        controller.cwnd = 1_000_000;
+        // A compressed ACK must stop at the startup target, even with more
+        // credit available. Include an actual burst allowance on the next ACK.
+        controller.cwnd = 746_000;
+        controller.calculate_cwnd(32_000, 0);
+        assert_eq!(controller.cwnd, 750_000);
+        controller.calculate_cwnd(32_000, 12_000);
+        assert_eq!(controller.cwnd, 762_000);
         let window = controller.cwnd;
         for _ in 0..100 {
             controller.calculate_cwnd(1200, 0);

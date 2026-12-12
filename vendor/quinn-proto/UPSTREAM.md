@@ -84,10 +84,11 @@ after the target was reached; a bounded-growth regression covers this.
 BBR seeds startup pacing from the first positive RTT sample for the current
 path. The RTT estimator still holds its initial guess at that point in ACK
 processing. The seed is limited to one initial window per timer tick.
-Startup and drain now use the same base congestion window target as ProbeBW,
-twice the estimated bandwidth-delay product. The higher startup pacing gain
-still controls the rate of transmission. ACK aggregation and the initial
-window allowance still apply.
+After the initial allowance, startup growth targets 1.5 times the estimated
+bandwidth-delay product plus the current ACK burst. A single compressed ACK
+cannot grow the window beyond that target. Startup preserves a larger window
+already earned. Drain and ProbeBW use twice the bandwidth-delay product plus
+the recent maximum ACK burst. The pacing gain remains independent.
 
 The local BBR startup controller uses the high ProbeBW pacing gain while
 smoothed RTT exceeds the path minimum by at least the larger of 10 ms and
