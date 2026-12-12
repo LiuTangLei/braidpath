@@ -565,11 +565,17 @@ expiration. Control-plane failure alone does not release a working data path.
   after one second, checked every 100 ms or when activity changes. A busy lease
   cannot spend other active leases' ongoing shares. Releasing a lease returns
   its share without granting extra total tokens.
-- On Linux, mesh and fixed-target relays can receive a kernel-coalesced UDP
-  burst with `UDP_GRO` and forward it with `UDP_SEGMENT`. They never wait to
-  assemble a burst. The 2,048-byte limit, rate charges and counters apply to
-  individual datagrams. If the outgoing route cannot segment a burst, the
-  relay sends its admitted datagrams individually in order.
+- On Linux, mesh and fixed-target relays can forward a kernel-coalesced
+  `UDP_GRO` burst with `UDP_SEGMENT`. On a mapping's connected return socket,
+  a single datagram of 1,000 to 2,048 bytes also triggers a nonblocking
+  read of already queued packets. Up to 16 packets can share one send.
+  Their sizes must match, except that the last packet may be shorter.
+  Empty packets, larger packets and GRO bursts are handled separately.
+  No packet waits for another to arrive. Each return socket reserves an
+  extra 30 KiB so a full GRO burst still fits after the ready packets.
+  The 2,048-byte limit, rate charges and counters apply to individual
+  datagrams. If the outgoing route cannot segment a burst, the relay sends
+  its admitted datagrams individually in order.
 - Leases expire after 45 seconds without renewal *or forwarded client traffic*,
   reaped on the five-second maintenance interval, so a working data path
   survives a control-plane outage. An idle orphaned allocation still expires.

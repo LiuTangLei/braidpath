@@ -159,33 +159,36 @@ impl Drop for Sending<'_> {
 }
 async fn send(
     socket: &UdpSocket,
-    data: Batch<'_>,
+    batches: [Option<Batch<'_>>; 2],
     peer: Option<SocketAddr>,
     metrics: &Metrics,
     direction: &'static str,
 ) -> std::io::Result<()> {
-    if send_segmented(socket, peer, &data, metrics, direction) {
-        return Ok(());
-    }
     let mut guard = Sending {
         metrics,
         direction,
-        remaining: data.count(),
+        remaining: batches.iter().flatten().map(Batch::count).sum(),
     };
-    for packet in data.packets() {
-        let result = match peer {
-            Some(peer) => socket.send_to(packet, peer).await,
-            None => socket.send(packet).await,
-        };
-        guard.remaining -= 1;
-        count(metrics, direction, |d| match &result {
-            Ok(n) => {
-                d.forwarded += 1;
-                d.forwarded_bytes += *n as u64;
-            }
-            Err(_) => d.socket_send_dropped += 1,
-        });
-        result?;
+    for data in batches.into_iter().flatten() {
+        if send_segmented(socket, peer, &data, metrics, direction) {
+            guard.remaining -= data.count();
+            continue;
+        }
+        for packet in data.packets() {
+            let result = match peer {
+                Some(peer) => socket.send_to(packet, peer).await,
+                None => socket.send(packet).await,
+            };
+            guard.remaining -= 1;
+            count(metrics, direction, |d| match &result {
+                Ok(n) => {
+                    d.forwarded += 1;
+                    d.forwarded_bytes += *n as u64;
+                }
+                Err(_) => d.socket_send_dropped += 1,
+            });
+            result?;
+        }
     }
     Ok(())
 }
@@ -207,7 +210,7 @@ async fn open_mapping(
     .await?;
     super::transport::datagram_socket_buffers(socket2::SockRef::from(&back), "relay-back");
     back.connect(target).await?;
-    let mut responses = Receiver::new(&back);
+    let mut inbound = Receiver::connected(&back);
     let back = Arc::new(back);
     let activity = Arc::new(Mutex::new(Instant::now()));
     let (sender, mut rx) = mpsc::channel::<Vec<u8>>(32);
@@ -220,17 +223,20 @@ async fn open_mapping(
         const IDLE: Duration = Duration::from_secs(30);
         loop {
             let action = async {
-                let (_, batch) = tokio::select! {
+                let ready = tokio::select! {
                     data = rx.recv() => {
                         let mut data = data.ok_or(std::io::ErrorKind::BrokenPipe)?;
-                        return send(&back, Batch::single(&mut data), None, &metrics, stats::FORWARD).await;
+                        return send(&back, [Some(Batch::single(&mut data)), None], None, &metrics, stats::FORWARD).await;
                     },
-                    received = responses.recv(&back) => received?,
+                    received = inbound.responses(&back) => received?,
                 };
-                if let Some(data) = admit(batch, &budget, &metrics, stats::RETURN, || false) {
-                    send(&front, data, Some(peer), &metrics, stats::RETURN).await?;
-                }
-                Ok(())
+                let first = admit(ready.first, &budget, &metrics, stats::RETURN, || false);
+                let (next, result) = match ready.next {
+                    Ok(tail) => (tail.and_then(|b| admit(b, &budget, &metrics, stats::RETURN, || false)), Ok(())),
+                    Err(error) => (None, Err(error)),
+                };
+                send(&front, [first, next], Some(peer), &metrics, stats::RETURN).await?;
+                result
             };
             let result = tokio::select! {
                 _ = quit.changed() => break,
