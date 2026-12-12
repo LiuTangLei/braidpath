@@ -3539,23 +3539,19 @@ async fn sender_with_inputs(
             if is_small && !escaping_retry {
                 order.retain(|i| small_mask & (1 << paths[*i].id) != 0);
             }
+            let latency_datagram =
+                native_return::latency_datagram(native_returning, policy.game_mode, front.flow);
             if repair {
                 order.sort_by_key(|i| u8::from(used & (1 << paths[*i].id) != 0));
-            } else if order.len() > 1
-                && !is_small
+            } else if !is_small
+                && !gaming_datagram
+                && !latency_datagram
+                && !escaping_retry
                 && (front.data.len() <= LATENCY_RECORD_BYTES
-                    || front.hold.as_ref().is_some_and(|hold| hold.interactive())
-                    || native_return::latency_datagram(
-                        native_returning,
-                        policy.game_mode,
-                        front.flow,
-                    ))
+                    || front.hold.as_ref().is_some_and(|hold| hold.interactive()))
             {
-                // Small records, latency-bound streams and native-return UDP
-                // fragments take the earliest healthy ready path within the
-                // latency target slack, demoting high-loss timely paths behind
-                // cleaner timely siblings without removing any fallback.
-                order = native_return::udp_order(order, &paths, policy.latency_target_ms);
+                // Game, native UDP and retries rank separately below.
+                native_return::udp_order(&mut order, &paths, policy.latency_target_ms);
             }
             if gaming_datagram {
                 // Prefer the earliest healthy route within the 10 ms Game slack
@@ -3565,13 +3561,13 @@ async fn sender_with_inputs(
                 // chooses the cleanest surviving sibling.
                 let slack_ms = policy.control_latency_target_ms(stats::RETURN).min(10);
                 if repair {
-                    let (unused, already_used): (Vec<_>, Vec<_>) = order
-                        .into_iter()
-                        .partition(|&i| used & (1 << paths[i].id) == 0);
-                    order = native_return::udp_order(unused, &paths, slack_ms);
-                    order.extend(native_return::udp_order(already_used, &paths, slack_ms));
+                    // The stable repair sort above already partitioned the slice.
+                    let split = order.partition_point(|&i| used & (1 << paths[i].id) == 0);
+                    let (unused, already_used) = order.split_at_mut(split);
+                    native_return::udp_order(unused, &paths, slack_ms);
+                    native_return::udp_order(already_used, &paths, slack_ms);
                 } else {
-                    order = native_return::udp_order(order, &paths, slack_ms);
+                    native_return::udp_order(&mut order, &paths, slack_ms);
                 }
             }
             // AUTO originals prefer a ready faster route in the same protection
@@ -3631,15 +3627,13 @@ async fn sender_with_inputs(
                             frontier.small_rank_changes += 1;
                         }
                     }
-                } else if !repair {
-                    order = native_return::udp_order(order, &paths, policy.latency_target_ms);
+                } else if !repair && !latency_datagram {
+                    native_return::udp_order(&mut order, &paths, policy.latency_target_ms);
                 }
             }
             let mut accepted = None;
-            if !repair
-                && native_return::latency_datagram(native_returning, policy.game_mode, front.flow)
-            {
-                order = native_return::udp_order(order, &paths, policy.latency_target_ms);
+            if !repair && latency_datagram && !escaping_retry {
+                native_return::udp_order(&mut order, &paths, policy.latency_target_ms);
             }
             if escaping_retry && order.len() > 1 {
                 // Network retries and probes escape a failing `small_mask` anchor,
@@ -3647,7 +3641,7 @@ async fn sender_with_inputs(
                 // ping-pong between two lossy routes, and keep `avoid_for_retry`
                 // strictly last.
                 let any_untried = order.iter().any(|&i| avoid_mask & (1 << paths[i].id) == 0);
-                order = native_return::udp_order(order, &paths, policy.latency_target_ms);
+                native_return::udp_order(&mut order, &paths, policy.latency_target_ms);
                 order.sort_by_key(|&i| {
                     let id = paths[i].id;
                     (

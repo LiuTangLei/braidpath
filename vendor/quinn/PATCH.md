@@ -63,3 +63,9 @@ senders. Accepted stream writes, resets, and changes to the retransmission
 reserve or pacing cap also publish. Until a poll completes, the hint can
 still describe the previous poll. Use `Connection::stream_send_backlog`
 when a decision requires synchronous inspection.
+
+`Connection::path_delivery_hint` exposes sent and lost packet counts plus
+current bytes in flight. The driver publishes these alongside RTT and
+congestion window updates. Route ranking can read them without taking the
+connection lock. These relaxed atomic loads may span different publications.
+Use synchronous statistics for accounting.

@@ -627,6 +627,19 @@ impl Connection {
         (acks, eliciting)
     }
 
+    /// Sent packets, lost packets and bytes in flight from the driver.
+    ///
+    /// These independent samples can lag or straddle a publication. Use only
+    /// for relative scheduling, never for accounting or admission.
+    pub fn path_delivery_hint(&self) -> (u64, u64, u64) {
+        let hints = &self.0.shared.hints;
+        (
+            hints.sent_packets.load(Ordering::Relaxed),
+            hints.lost_packets.load(Ordering::Relaxed),
+            hints.in_flight.load(Ordering::Relaxed),
+        )
+    }
+
     /// Resolves when published datagram buffer space grows or the connection
     /// closes. Enable it before reading the space to not miss a wakeup.
     pub fn datagrams_drained(&self) -> Notified<'_> {
@@ -1206,6 +1219,9 @@ struct Hints {
     rtt_us: AtomicU64,
     min_rtt_us: AtomicU64,
     cwnd: AtomicU64,
+    sent_packets: AtomicU64,
+    lost_packets: AtomicU64,
+    in_flight: AtomicU64,
     /// Zero means unavailable. Otherwise this holds the pacing rate plus one.
     pacing_rate_bps: AtomicU64,
     drained_stream_ack: AtomicU64,
@@ -1486,6 +1502,15 @@ impl State {
             .min_rtt_us
             .store(micros(stats.path.min_rtt), Ordering::Relaxed);
         hints.cwnd.store(stats.path.cwnd, Ordering::Relaxed);
+        hints
+            .sent_packets
+            .store(stats.path.sent_packets, Ordering::Relaxed);
+        hints
+            .lost_packets
+            .store(stats.path.lost_packets, Ordering::Relaxed);
+        hints
+            .in_flight
+            .store(self.inner.bytes_in_flight(), Ordering::Relaxed);
         let congestion = self.inner.congestion_state();
         hints
             .probing_rtt

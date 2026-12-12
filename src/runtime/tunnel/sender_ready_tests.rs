@@ -23,6 +23,10 @@ async fn native_backlog_tracks_writes_before_the_driver_runs_and_drains_after_ac
         assert_eq!(hint.retained, actual.retained);
         assert_eq!(hint.unsent, actual.unsent);
         assert_eq!(hint.in_flight, actual.in_flight);
+        let (sent, lost, flight) = conn.path_delivery_hint();
+        let stats = conn.stats().path;
+        assert_eq!((sent, lost), (stats.sent_packets, stats.lost_packets));
+        assert_eq!(flight, actual.in_flight);
         assert_eq!(hint.ack_gap_span, actual.ack_gap_span);
         assert_eq!(hint.pacing_cap, actual.pacing_cap);
         assert_eq!(hint.reserved_retransmit, actual.reserved_retransmit);

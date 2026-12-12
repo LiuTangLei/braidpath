@@ -24,7 +24,7 @@ pub(super) fn latency_datagram(native_returning: bool, game_mode: bool, flow: Op
         && flow.is_some_and(|flow| super::associate::is_flow(flow & !super::messages::FLAG))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct UdpRoute {
     index: usize,
     delay_ms: f64,
@@ -79,52 +79,45 @@ fn rank_udp(routes: &mut [UdpRoute], slack_ms: f64) {
             .then_with(|| a.delay_ms.total_cmp(&b.delay_ms))
     });
 }
-fn observed_path_loss(path: &OutPath) -> Option<f64> {
-    let stats = path.conn.stats();
-    let quic_loss = (stats.path.sent_packets >= 64
-        || (stats.path.sent_packets >= 16 && stats.path.lost_packets >= 4))
-        .then(|| (stats.path.lost_packets as f64 / stats.path.sent_packets as f64).min(1.0));
-    let feedback_loss = {
-        let now_us = super::quality_time(path);
-        let q = path.quality.lock().expect("quality lock");
-        let est = &q.snapshot.sender_estimate;
-        (est.expected >= 16
-            && est
-                .updated_us
-                .is_some_and(|at| now_us.saturating_sub(at) <= 3_000_000)
-            && est.loss_rate.is_finite())
-        .then(|| est.loss_rate.clamp(0.0, 1.0))
-    };
+fn udp_route(index: usize, path: &OutPath) -> UdpRoute {
+    let (sent, lost, flight) = path.conn.path_delivery_hint();
+    let quic_loss =
+        (sent >= 64 || (sent >= 16 && lost >= 4)).then(|| (lost as f64 / sent as f64).min(1.0));
+    let (delay_ms, feedback_loss) = super::small_delivery::route_estimate(path, flight);
     let writer_loss = path
         .native_return
         .as_ref()
         .map(Writer::loss_permille)
         .filter(|&p| p > 0)
         .map(|p| (p as f64 / 1_000.0).clamp(0.0, 1.0));
-    [quic_loss, feedback_loss, writer_loss]
+    let loss = [quic_loss, feedback_loss, writer_loss]
         .into_iter()
         .flatten()
-        .reduce(f64::max)
+        .reduce(f64::max);
+    UdpRoute {
+        index,
+        delay_ms,
+        loss,
+    }
 }
 
 /// A near-equal, demonstrably healthier route is worth a few milliseconds for
 /// an unreliable fragment or interactive segment. QUIC loss and fresh receiver
 /// feedback are transport/session evidence; this is only ordering and never
 /// removes a fallback.
-pub(super) fn udp_order(order: Vec<usize>, paths: &[OutPath], target_ms: u64) -> Vec<usize> {
-    let mut routes: Vec<_> = order
-        .into_iter()
-        .map(|index| {
-            let path = &paths[index];
-            UdpRoute {
-                index,
-                delay_ms: super::small_delivery::delay_ms(path),
-                loss: observed_path_loss(path),
-            }
-        })
-        .collect();
-    rank_udp(&mut routes, target_ms.min(20) as f64);
-    routes.into_iter().map(|p| p.index).collect()
+pub(super) fn udp_order(order: &mut [usize], paths: &[OutPath], target_ms: u64) {
+    if order.len() < 2 {
+        return;
+    }
+    let mut routes = [UdpRoute::default(); super::MAX_PATHS];
+    let routes = &mut routes[..order.len()];
+    for (route, &index) in routes.iter_mut().zip(order.iter()) {
+        *route = udp_route(index, &paths[index]);
+    }
+    rank_udp(routes, target_ms.min(20) as f64);
+    for (index, route) in order.iter_mut().zip(routes) {
+        *index = route.index;
+    }
 }
 
 pub(super) const PAYLOAD: usize = stream::RELIABLE_PAYLOAD;

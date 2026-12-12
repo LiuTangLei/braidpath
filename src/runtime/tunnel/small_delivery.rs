@@ -22,10 +22,14 @@ fn delay_estimate(min_rtt_ms: f64, rtt_ms: f64, transit_ms: f64, queued: usize, 
     baseline * 0.5 + network + local
 }
 
-/// Relative delivery estimate for ranking paths: half the base RTT plus
-/// network and local queueing.
-pub(super) fn delay_ms(path: &OutPath) -> f64 {
-    estimate(path).delay_ms
+/// Approximate the part of the current flight beyond one base RTT. A
+/// pacing rate is a scheduling hint, not measured capacity. Do not count
+/// these bytes again as local writer backlog.
+fn flight_excess_ms(bytes: u64, bps: Option<u64>, base_ms: f64) -> f64 {
+    match bps {
+        Some(rate) if rate > 0 => (bytes as f64 * 8000.0 / rate as f64 - base_ms).max(0.0),
+        _ => 0.0,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -57,30 +61,63 @@ pub(super) fn receiver_delay_us(path: &OutPath) -> u64 {
     }
 }
 
-fn estimate(path: &OutPath) -> Estimate {
+fn measurements<T>(
+    path: &OutPath,
+    flight: u64,
+    sample: impl FnOnce(&super::quality::Estimate, u64, f64) -> T,
+) -> (f64, Option<T>) {
     let rtt_ms = path.conn.rtt_hint().as_secs_f64() * 1000.0;
-    let feedback = path.quality.lock().expect("quality lock");
-    let received = &feedback.snapshot.sender_estimate;
-    let now_us = super::quality_time(path);
-    let fresh = fresh_delivery(received, now_us);
-    let transit_ms = if fresh {
-        received.delay_variation_ms
+    let min_rtt_ms = path.conn.min_rtt_hint().as_secs_f64() * 1000.0;
+    let (transit_ms, quality) = {
+        let feedback = path.quality.lock().expect("quality lock");
+        let received = &feedback.snapshot.sender_estimate;
+        let now_us = super::quality_time(path);
+        if fresh_delivery(received, now_us) {
+            (
+                received.delay_variation_ms,
+                (received.expected >= 16).then(|| sample(received, now_us, rtt_ms)),
+            )
+        } else {
+            (0.0, None)
+        }
+    };
+    let excess = if flight > 0 {
+        flight_excess_ms(
+            flight,
+            path.conn.pacing_rate_bps_hint(),
+            min_rtt_ms.min(rtt_ms),
+        )
     } else {
         0.0
     };
+    let delay = delay_estimate(
+        min_rtt_ms,
+        rtt_ms,
+        transit_ms.max(excess),
+        path.writer.held(),
+        path.conn.cwnd_hint(),
+    );
+    (delay, quality)
+}
+
+pub(super) fn route_estimate(path: &OutPath, flight: u64) -> (f64, Option<f64>) {
+    let (delay, loss) = measurements(path, flight, |received, _, _| received.loss_rate);
+    (
+        delay,
+        loss.filter(|loss| loss.is_finite())
+            .map(|loss| loss.clamp(0.0, 1.0)),
+    )
+}
+
+fn estimate(path: &OutPath) -> Estimate {
+    let (delay_ms, quality) = measurements(path, 0, |received, now_us, rtt_ms| Quality {
+        loss_rate: received.loss_rate,
+        weight: super::scheduler::weight(received, now_us, rtt_ms),
+    });
     Estimate {
         id: path.id,
-        delay_ms: delay_estimate(
-            path.conn.min_rtt_hint().as_secs_f64() * 1000.0,
-            rtt_ms,
-            transit_ms,
-            path.writer.held(),
-            path.conn.cwnd_hint(),
-        ),
-        quality: (fresh && received.expected >= 16).then(|| Quality {
-            loss_rate: received.loss_rate,
-            weight: super::scheduler::weight(received, now_us, rtt_ms),
-        }),
+        delay_ms,
+        quality,
     }
 }
 
@@ -255,6 +292,18 @@ pub(super) fn copy_ready(path: &OutPath, used: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flight_only_charges_excess_and_does_not_stack_with_rtt_or_receiver_queue() {
+        let rate = Some(80_000_000);
+        assert_eq!(flight_excess_ms(150_000, None, 12.0), 0.0);
+        assert_eq!(flight_excess_ms(150_000, Some(0), 12.0), 0.0);
+        assert_eq!(flight_excess_ms(100_000, rate, 12.0), 0.0);
+        let excess = flight_excess_ms(200_000, rate, 12.0);
+        assert_eq!(excess, 8.0);
+        assert_eq!(delay_estimate(12.0, 14.0, excess, 0, 240_000), 14.0);
+        assert_eq!(delay_estimate(12.0, 22.0, excess, 0, 240_000), 16.0);
+    }
 
     #[test]
     fn later_copies_can_hedge_on_unused_routes_before_another_fast_round_trip() {
