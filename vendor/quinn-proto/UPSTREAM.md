@@ -127,11 +127,23 @@ instead of 1.25 and 0.75. Neutral phases are unchanged. A path change or
 entry into ProbeRTT restores the ordinary probe cycle. Path changes also
 discard pending loss from the previous path.
 
-Once BBR reaches full bandwidth, a minimum RTT below the transport timer
-granularity can leave too little data in flight between pacing wakeups. For
-these paths the normal congestion window target includes a floor of one timer
-tick of measured delivery, capped at the initial window. The actual RTT,
-ACK-clocked growth, pacing rate, recovery limit and ProbeRTT window are unchanged.
+A minimum RTT measured before a delay increase can leave too little data
+in flight to cover an ACK interval. In ProbeBW, when the normal target is
+below the initial window, BBR allows up to 1.25 smoothed RTTs of measured
+delivery as a window floor. Only this allowance is capped at the initial
+window. The one-tick minimum remains in place. Drain, loss recovery and
+the reduced probe cycle after burst loss skip the extra allowance. The RTT
+filter, ACK-clocked growth, pacing calculation and ProbeRTT window are
+unchanged.
+
+During ProbeBW, a smoothed RTT over twice the minimum can also leave a
+low-gain flight above the old bandwidth-delay product even after the queue
+has drained. If the congestion window is at most the initial window, time
+each phase using the smoothed RTT. In the low-gain phase, always allow
+an early exit at the original target. After a full smoothed RTT, also
+allow exit when the remaining flight fits the reduced rate over that RTT,
+capped at the initial window. Recovery and reduced probes after burst loss
+keep the original phase timing and drain threshold.
 
 The controller interface also exposes whether BBR is currently in its native
 RTT-probe phase. Other controllers return false. This is phase telemetry only;

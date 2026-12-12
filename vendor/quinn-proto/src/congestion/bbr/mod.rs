@@ -44,6 +44,7 @@ pub struct Bbr {
     exit_probe_rtt_at: Option<Instant>,
     probe_rtt_last_started_at: Option<Instant>,
     min_rtt: Duration,
+    smoothed_rtt: Duration,
     startup_queued: bool,
     queued_flight_peak: u64,
     /// An empty, app-limited flight awaiting a fresh RTT after resuming.
@@ -86,6 +87,7 @@ impl Bbr {
             exit_probe_rtt_at: None,
             probe_rtt_last_started_at: None,
             min_rtt: Default::default(),
+            smoothed_rtt: Duration::ZERO,
             startup_queued: false,
             queued_flight_peak: 0,
             idle_restart: None,
@@ -167,11 +169,22 @@ impl Bbr {
     }
 
     fn update_gain_cycle_phase(&mut self, now: Instant, in_flight: u64, bytes_acked: u64) {
-        // In most cases, the cycle is advanced after an RTT passes.
+        // After a delay increase a reduced rate can still leave more than
+        // the old BDP in flight, even on an empty link. Give a small flight
+        // one current RTT to probe and one to drain before using the amount
+        // the low rate itself sustains as the drain threshold.
+        let delayed = self.cwnd <= self.init_cwnd
+            && self.smoothed_rtt > self.min_rtt * 2
+            && !self.small_probe
+            && !self.recovery_state.in_recovery();
+        let cycle_rtt = if delayed {
+            self.smoothed_rtt
+        } else {
+            self.min_rtt
+        };
         let mut should_advance_gain_cycling = self
             .last_cycle_start
-            .map(|last_cycle_start| now.duration_since(last_cycle_start) > self.min_rtt)
-            .unwrap_or(false);
+            .is_some_and(|last| now.duration_since(last) > cycle_rtt);
         // If the pacing gain is above 1.0, the connection is trying to probe the
         // bandwidth by increasing the number of bytes in flight to at least
         // pacing_gain * BDP.  Make sure that it actually reaches the target, as
@@ -186,26 +199,24 @@ impl Bbr {
             should_advance_gain_cycling = false;
         }
 
-        // If pacing gain is below 1.0, the connection is trying to drain the extra
-        // queue which could have been incurred by probing prior to it.  If the
-        // number of bytes in flight falls down to the estimated BDP value earlier,
-        // conclude that the queue has been successfully drained and exit this cycle
-        // early.
-        if self.pacing_gain < 1.0 && in_flight <= self.get_target_cwnd(1.0) {
-            should_advance_gain_cycling = true;
+        if self.pacing_gain < 1.0 {
+            if in_flight <= self.get_target_cwnd(1.0) {
+                should_advance_gain_cycling = true;
+            } else if should_advance_gain_cycling {
+                if !delayed {
+                    return;
+                }
+                let low_flight = (self.max_bandwidth.get_estimate() as f64
+                    * self.smoothed_rtt.as_secs_f64()
+                    * f64::from(self.pacing_gain)) as u64;
+                if in_flight > low_flight.min(self.init_cwnd) {
+                    return;
+                }
+            }
         }
 
         if should_advance_gain_cycling {
             let next_offset = (self.current_cycle_offset + 1) % K_PACING_GAIN.len() as u8;
-            // Stay in low gain mode until the target BDP is hit.  Low gain mode
-            // will be exited immediately when the target BDP is achieved.
-            if DRAIN_TO_TARGET
-                && self.pacing_gain < 1.0
-                && (K_PACING_GAIN[next_offset as usize] - 1.0).abs() < f32::EPSILON
-                && in_flight > self.get_target_cwnd(1.0)
-            {
-                return;
-            }
             self.current_cycle_offset = next_offset;
             self.last_cycle_start = Some(now);
             self.pacing_gain = self.cycle_gain();
@@ -325,16 +336,22 @@ impl Bbr {
             // Add the max recently measured ack aggregation to CWND.
             let mut target =
                 self.get_target_cwnd(K_CWND_GAIN) + self.ack_aggregation.max_ack_height.get();
-            // On sub-tick paths a single very fast ACK can shrink the BDP
-            // below a send burst. Waiting for the pacing timer then lowers
-            // the delivery estimate on every round, even without packet loss.
-            // Allow one timer tick of measured delivery, capped at the initial
-            // window. Keep pacing, recovery and the actual RTT sample intact.
-            if self.min_rtt < crate::TIMER_GRANULARITY {
-                let per_tick = (u128::from(self.max_bandwidth.get_estimate())
-                    * crate::TIMER_GRANULARITY.as_nanos()
-                    / 1_000_000_000) as u64;
-                target = target.max(per_tick.min(self.init_cwnd));
+            // A minimum RTT measured before a delay increase can leave
+            // less than one ACK interval in flight. That limits delivery
+            // and shrinks the next bandwidth estimate even without loss.
+            // Allow one probe over the smoothed RTT, capped at the initial
+            // window. On loss or during drain keep only the timer floor.
+            if target < self.init_cwnd {
+                let mut interval = crate::TIMER_GRANULARITY.as_secs_f64();
+                if self.mode == Mode::ProbeBw
+                    && !self.small_probe
+                    && !self.recovery_state.in_recovery()
+                {
+                    interval =
+                        interval.max(self.smoothed_rtt.as_secs_f64() * f64::from(K_PACING_GAIN[0]));
+                }
+                let flight = (self.max_bandwidth.get_estimate() as f64 * interval) as u64;
+                target = target.max(flight.min(self.init_cwnd));
             }
             target
         } else {
@@ -493,9 +510,10 @@ impl Controller for Bbr {
         rtt: &RttEstimator,
     ) {
         self.acked_bytes += bytes;
+        self.smoothed_rtt = rtt.get();
         if self.mode == Mode::Startup {
             self.startup_queued = self.acked_bytes >= self.init_cwnd
-                && rtt.get().saturating_sub(rtt.min())
+                && self.smoothed_rtt.saturating_sub(rtt.min())
                     >= (rtt.min() / 4).max(Duration::from_millis(10));
         }
         if self.min_rtt.is_zero() {
@@ -774,11 +792,79 @@ const K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP: u8 = 3;
 const K_MAX_INITIAL_CONGESTION_WINDOW: u64 = 200;
 
 const PROBE_RTT_BASED_ON_BDP: bool = true;
-const DRAIN_TO_TARGET: bool = true;
 
 #[cfg(test)]
 mod regression_tests {
     use super::*;
+
+    #[test]
+    fn delayed_ack_batches_do_not_collapse_a_busy_path() {
+        delayed_ack_batches(100, 1, 5, 240_000);
+        delayed_ack_batches(1500, 3, 11, 12_500);
+    }
+
+    fn delayed_ack_batches(min_us: u64, first_ms: u64, delayed_ms: u64, bytes_per_ms: u64) {
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1452);
+        let mut now = Instant::now();
+        let mut rtt = RttEstimator::new(Duration::from_micros(min_us));
+        rtt.update(Duration::ZERO, Duration::from_micros(min_us));
+        bbr.mode = Mode::ProbeBw;
+        bbr.is_at_full_bandwidth = true;
+        bbr.current_cycle_offset = 2;
+        bbr.pacing_gain = 1.0;
+        bbr.last_cycle_start = Some(now);
+
+        // A busy sender drains a window per ACK batch. Scheduling delays
+        // grow after eight rounds without any congestion signal.
+        for n in 1..=128 {
+            let sent = now;
+            let bytes = bbr.window();
+            let delay = Duration::from_millis(if n <= 8 { first_ms } else { delayed_ms })
+                .max(Duration::from_micros((bytes * 1000).div_ceil(bytes_per_ms)));
+            let state = bbr.on_packet_sent(sent, 0);
+            bbr.on_sent(sent, bytes, n);
+            now += delay;
+            bbr.on_packet_acked(now, sent, bytes, state);
+            bbr.on_ack(now, sent, bytes, false, &rtt);
+            bbr.on_end_acks(now, 0, false, Some(n));
+            rtt.update(Duration::ZERO, delay);
+        }
+        assert_eq!(rtt.min(), Duration::from_micros(min_us));
+        let required = (bytes_per_ms * delayed_ms).min(bbr.init_cwnd);
+        assert!(
+            bbr.window() >= required,
+            "window {} below {required}",
+            bbr.window()
+        );
+    }
+
+    #[test]
+    fn delayed_ack_allowance_respects_drain_loss_and_recovery() {
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let sent = Instant::now();
+        let state = bbr.on_packet_sent(sent, 0);
+        bbr.on_packet_acked(sent + Duration::from_millis(10), sent, 100_000, state);
+        bbr.max_bandwidth.end_acks(1);
+        bbr.is_at_full_bandwidth = true;
+        bbr.min_rtt = Duration::from_millis(2);
+        bbr.smoothed_rtt = Duration::from_millis(12);
+        for (mode, burst, recovery) in [
+            (Mode::Drain, false, RecoveryState::NotInRecovery),
+            (Mode::ProbeBw, true, RecoveryState::NotInRecovery),
+            (Mode::ProbeBw, false, RecoveryState::Growth),
+        ] {
+            bbr.mode = mode;
+            bbr.small_probe = burst;
+            bbr.recovery_state = recovery;
+            bbr.calculate_cwnd(100_000, 0);
+            assert_eq!(bbr.cwnd, 40_000);
+        }
+        bbr.recovery_state = RecoveryState::NotInRecovery;
+        bbr.calculate_cwnd(10_000, 0);
+        assert_eq!(bbr.window(), 50_000);
+        bbr.calculate_cwnd(100_000, 0);
+        assert_eq!(bbr.window(), 150_000);
+    }
 
     #[test]
     fn sub_tick_rtt_retains_one_tick_of_delivery_without_enlarging_probes() {
@@ -1242,6 +1328,35 @@ mod regression_tests {
             assert_eq!(controller.current_cycle_offset, (n - 1) as u8);
         }
         assert_eq!(controller.pacing_gain, K_PACING_GAIN[1]);
+    }
+
+    #[test]
+    fn delay_increase_does_not_trap_a_busy_path_in_low_gain() {
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1452);
+        let sent = Instant::now();
+        let state = bbr.on_packet_sent(sent, 0);
+        let start = sent + Duration::from_millis(10);
+        bbr.on_packet_acked(start, sent, 100_000, state);
+        bbr.max_bandwidth.end_acks(1);
+        bbr.mode = Mode::ProbeBw;
+        bbr.min_rtt = Duration::from_millis(2);
+        bbr.smoothed_rtt = Duration::from_millis(12);
+        bbr.last_cycle_start = Some(start);
+        bbr.current_cycle_offset = 0;
+        bbr.pacing_gain = K_PACING_GAIN[0];
+
+        // The old BDP is 20 kB. The lower gain still leaves 90 kB in
+        // flight even with no queue at the current RTT.
+        for (ms, flight, phase) in [
+            (3, 100_000, 0),
+            (13, 100_000, 1),
+            (17, 90_000, 1),
+            (27, 110_000, 1),
+            (28, 90_000, 2),
+        ] {
+            bbr.update_gain_cycle_phase(start + Duration::from_millis(ms), flight, 1452);
+            assert_eq!(bbr.current_cycle_offset, phase, "at {ms} ms");
+        }
     }
 
     #[test]
