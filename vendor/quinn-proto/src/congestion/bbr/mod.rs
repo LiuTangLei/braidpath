@@ -206,7 +206,7 @@ impl Bbr {
         }
         self.drain_sample = Some(DrainSample {
             start: now,
-            acked: self.acked_bytes,
+            acked: self.max_bandwidth.delivered_bytes(),
             rtt,
             latest: now,
         });
@@ -222,7 +222,10 @@ impl Bbr {
         }
         // A persistent queue draining faster than our reduced send rate,
         // or a bottleneck delivering less, is not evidence of a new floor.
-        let delivered = self.acked_bytes.saturating_sub(sample.acked);
+        let delivered = self
+            .max_bandwidth
+            .delivered_bytes()
+            .saturating_sub(sample.acked);
         let expected = (self.pacing_rate as f64 * elapsed.as_secs_f64()) as u64;
         delivered >= self.current_mtu * 8 && delivered.abs_diff(expected) <= expected / 8
     }
@@ -1449,8 +1452,7 @@ mod regression_tests {
         }
     }
 
-    #[test]
-    fn clean_sustained_delivery_recovers_a_stale_low_gain_target() {
+    fn stale_low_gain_controller() -> (Bbr, Instant) {
         let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1452);
         let sent = Instant::now();
         let state = bbr.on_packet_sent(sent, 0);
@@ -1466,13 +1468,39 @@ mod regression_tests {
         bbr.pacing_gain = K_PACING_GAIN[1];
         bbr.is_at_full_bandwidth = true;
         bbr.calculate_pacing_rate();
+        bbr.probe_rtt_last_started_at = Some(start);
         assert_eq!(bbr.pacing_rate, 7_500_000);
+        (bbr, start)
+    }
 
+    #[test]
+    fn prior_path_acks_cannot_confirm_low_gain_delivery() {
+        let (mut bbr, start) = stale_low_gain_controller();
+        let delay = bbr.smoothed_rtt;
+        let rtt = RttEstimator::new(delay);
+        for ms in (110..=210).step_by(10) {
+            let now = start + Duration::from_millis(ms);
+            // Recovery reports old-generation packets to on_ack but not
+            // to on_packet_acked. Only current delivery (5 MB/s) counts,
+            // even if the combined rate exactly matches pacing (7.5 MB/s).
+            bbr.on_ack(now, start - Duration::from_millis(1), 25_000, false, &rtt);
+            bbr.on_packet_acked(now, now - delay, 50_000, None);
+            bbr.on_ack(now, now - delay, 50_000, false, &rtt);
+            bbr.on_rtt_sample(now, now - delay, delay);
+            bbr.on_end_acks(now, 385_000, false, Some(ms));
+            assert_eq!(bbr.current_cycle_offset, 1, "at {ms} ms");
+        }
+    }
+
+    #[test]
+    fn clean_sustained_delivery_recovers_a_stale_low_gain_target() {
+        let (mut bbr, start) = stale_low_gain_controller();
         // At 7.5 MB/s the new propagation time alone sustains 390 kB,
         // while the all-time minimum estimates only 300 kB at neutral.
         let observe = |bbr: &mut Bbr, ms, rtt_ms, acked, flight| {
             let now = start + Duration::from_millis(ms);
             let sample = Duration::from_millis(rtt_ms);
+            bbr.on_packet_acked(now, now - sample, acked, None);
             bbr.acked_bytes += acked;
             bbr.on_rtt_sample(now, now - sample, sample);
             bbr.update_gain_cycle_phase(now, flight, acked);

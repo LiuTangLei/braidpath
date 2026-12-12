@@ -163,9 +163,11 @@ rate (within 1/8, at least eight MTUs) for one to three smoothed RTTs.
 Samples must come from packets sent at least one smoothed RTT into the
 phase. RTT must exceed the minimum by at least max(10 ms, one third of
 that minimum), stay within 1/8 of the first observation, and have no
-sample gap over one smoothed RTT. The reduced-rate flight bound still
-applies. This is a heuristic, not a classification of propagation versus
-queue delay. It does not raise the window or replace the RTT minimum.
+sample gap over one smoothed RTT. A path change discards the observations;
+the rate check counts only delivery from the current path generation.
+The reduced-rate flight bound still applies. This is a heuristic, not a
+classification of propagation versus queue delay. It does not raise the
+window or replace the RTT minimum.
 
 The controller interface also exposes whether BBR is currently in its native
 RTT-probe phase. Other controllers return false. This is phase telemetry only;

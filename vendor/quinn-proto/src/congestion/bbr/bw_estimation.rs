@@ -98,6 +98,11 @@ impl BandwidthEstimation {
             .min(u64::MAX as u128) as u64
     }
 
+    /// Recovery passes only current-generation delivery to this sampler.
+    pub(super) fn delivered_bytes(&self) -> u64 {
+        self.total_acked
+    }
+
     pub(crate) fn bytes_acked_this_window(&self) -> u64 {
         self.total_acked - self.acked_at_last_window
     }
