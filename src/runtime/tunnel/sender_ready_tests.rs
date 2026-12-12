@@ -2668,6 +2668,15 @@ async fn ready_poll_rechecks_current_group_budget_before_entering_quinn() {
     pair.assert_quiet().await;
 }
 
+fn notified(notify: &Notify) -> bool {
+    let waker = Waker::from(Arc::new(Wakes::default()));
+    let mut future = Box::pin(notify.notified());
+    future
+        .as_mut()
+        .poll(&mut TaskContext::from_waker(&waker))
+        .is_ready()
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn sender_feedback_stats_publish_on_tick_and_final_not_each_input() {
     let pair = Pair::connect().await;
@@ -2693,7 +2702,17 @@ async fn sender_feedback_stats_publish_on_tick_and_final_not_each_input() {
     let (stop, stopped) = watch::channel(false);
     tokio::time::pause();
     QUALITY_STATS_PUBLICATIONS.with(|count| count.set(0));
-    let task = tokio::spawn(sender(rx, paths, policy, stopped, scope, None));
+    let writable = Arc::new(Notify::new());
+    let task = tokio::spawn(sender_with_inputs(
+        rx,
+        None,
+        paths,
+        policy,
+        stopped,
+        scope,
+        None,
+        Some(writable.clone()),
+    ));
     tokio::task::yield_now().await;
     // Drive only setup timer-wheel readiness; the measured Input batch stays frozen.
     tokio::time::advance(Duration::from_millis(1)).await;
@@ -2705,6 +2724,16 @@ async fn sender_feedback_stats_publish_on_tick_and_final_not_each_input() {
     }
     let initial = QUALITY_STATS_PUBLICATIONS.with(|count| count.get());
     assert!(initial > 0, "setup tick must publish before the batch");
+    // There is no data, partial block or pending feedback. A writer becoming
+    // available cannot create work, and the next millisecond can stay idle.
+    writable.notify_one();
+    tokio::time::advance(Duration::from_millis(2)).await;
+    tokio::task::yield_now().await;
+    assert!(notified(&writable));
+    assert_eq!(
+        QUALITY_STATS_PUBLICATIONS.with(|count| count.get()),
+        initial
+    );
     let frozen_time = tokio::time::Instant::now();
     for id in 0..100 {
         tx.try_send(QueuedRecord {
@@ -2894,21 +2923,13 @@ async fn automatic_blocked_copy_cannot_starve_later_originals() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn event_observation_036_notifies_only_the_owner_on_accepted_wire_evidence() {
-    fn notified(notify: &Notify) -> bool {
-        let waker = Waker::from(Arc::new(Wakes::default()));
-        let mut future = Box::pin(notify.notified());
-        future
-            .as_mut()
-            .poll(&mut TaskContext::from_waker(&waker))
-            .is_ready()
-    }
     let pair = Pair::connect().await;
     let path0 = pair.path();
     let mut path1 = pair.path();
     path1.id = 1;
     let paths = Arc::new(Mutex::new(vec![path0.clone(), path1.clone()]));
     let scope = stats::Metrics::new("client").scope("event-observation", stats::FORWARD);
-    let owner = Notify::new();
+    let owner = ControlNotify::default();
     let other_sender = Notify::new();
     let mut peer0 = quality::State::new(7);
     let mut peer1 = quality::State::new(7);
@@ -2918,8 +2939,11 @@ async fn event_observation_036_notifies_only_the_owner_on_accepted_wire_evidence
             .unwrap()
             .is_none()
     );
-    assert!(notified(&owner));
-    assert!(!notified(&owner), "one frame is one coalesced notification");
+    assert!(notified(&owner.evidence));
+    assert!(
+        !notified(&owner.evidence),
+        "one frame is one coalesced notification"
+    );
     assert!(!notified(&other_sender));
     assert!(paths.try_lock().is_ok());
     assert!(path0.quality.try_lock().is_ok());
@@ -2930,9 +2954,12 @@ async fn event_observation_036_notifies_only_the_owner_on_accepted_wire_evidence
             .unwrap()
             .is_none()
     );
-    assert!(!notified(&owner), "replayed reports are not new evidence");
+    assert!(
+        !notified(&owner.evidence),
+        "replayed reports are not new evidence"
+    );
     assert!(measured_payload(&paths, 0, b"BQ2C", true, &scope, Some(&owner)).is_err());
-    assert!(!notified(&owner));
+    assert!(!notified(&owner.evidence));
 
     // Generate positive delivery feedback from actual admitted symbol bytes.
     let data = wire::plain(&record(1)).unwrap();
@@ -2945,8 +2972,8 @@ async fn event_observation_036_notifies_only_the_owner_on_accepted_wire_evidence
     peer0.receive(&sent, 1500).unwrap();
     let delivery = quality::control(&[peer0.delivery_report(0, 2000)]);
     measured_payload(&paths, 0, &delivery, true, &scope, Some(&owner)).unwrap();
-    assert!(notified(&owner));
-    assert!(!notified(&owner));
+    assert!(notified(&owner.evidence));
+    assert!(!notified(&owner.evidence));
     let mut stale = peer0.delivery_report(0, 3000);
     stale.generation += 1;
     measured_payload(
@@ -2959,10 +2986,11 @@ async fn event_observation_036_notifies_only_the_owner_on_accepted_wire_evidence
     )
     .unwrap();
     assert!(
-        !notified(&owner),
+        !notified(&owner.evidence),
         "wrong-generation feedback does not notify"
     );
 
+    assert!(!notified(&owner.probe_request));
     let request = quality::Probe {
         generation: 7,
         nonce: 77,
@@ -2977,7 +3005,11 @@ async fn event_observation_036_notifies_only_the_owner_on_accepted_wire_evidence
         Some(&owner),
     )
     .unwrap();
-    assert!(!notified(&owner), "a peer request is not a measured reply");
+    assert!(notified(&owner.probe_request));
+    assert!(
+        !notified(&owner.evidence),
+        "a peer request is not a measured reply"
+    );
     assert_eq!(
         path0.probe_reply.lock().unwrap().as_ref().unwrap().nonce,
         77
@@ -2997,7 +3029,10 @@ async fn event_observation_036_notifies_only_the_owner_on_accepted_wire_evidence
         )
         .is_err()
     );
-    assert!(!notified(&owner), "an unsolicited reply is rejected");
+    assert!(
+        !notified(&owner.evidence),
+        "an unsolicited reply is rejected"
+    );
     path0
         .quality
         .lock()
@@ -3012,8 +3047,8 @@ async fn event_observation_036_notifies_only_the_owner_on_accepted_wire_evidence
         Some(&owner),
     )
     .unwrap();
-    assert!(notified(&owner));
-    assert!(!notified(&owner));
+    assert!(notified(&owner.evidence));
+    assert!(!notified(&owner.evidence));
     assert_eq!(path0.quality.lock().unwrap().snapshot.replies_received, 1);
     assert!(
         measured_payload(
@@ -3026,7 +3061,10 @@ async fn event_observation_036_notifies_only_the_owner_on_accepted_wire_evidence
         )
         .is_err()
     );
-    assert!(!notified(&owner), "the valid nonce can notify only once");
+    assert!(
+        !notified(&owner.evidence),
+        "the valid nonce can notify only once"
+    );
 
     let incoming = peer1.wrap(&data, 0);
     peer1.admitted(data.len());
@@ -3036,12 +3074,12 @@ async fn event_observation_036_notifies_only_the_owner_on_accepted_wire_evidence
             .is_some()
     );
     assert!(
-        !notified(&owner),
+        !notified(&owner.evidence),
         "business reception does not notify this sender"
     );
     let fixed = quality::control(&[peer1.report(1, 4000)]);
     measured_payload(&paths, 1, &fixed, true, &scope, None).unwrap();
-    assert!(!notified(&owner));
+    assert!(!notified(&owner.evidence));
     assert!(
         !notified(&other_sender),
         "quality-only mode has no observation owner"

@@ -131,6 +131,10 @@ impl Encoder {
         Ok(out)
     }
 
+    pub(crate) fn has_pending_repair(&self) -> bool {
+        self.started.is_some()
+    }
+
     pub fn flush_due(&mut self, now: Instant) -> Option<Shard> {
         if self
             .started

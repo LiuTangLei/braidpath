@@ -345,6 +345,16 @@ impl RecordEncoder {
         Ok(symbols)
     }
 
+    pub(super) fn has_pending_repair(&self) -> bool {
+        match &self.mode {
+            Mode::Automatic { lane, small, .. }
+            | Mode::Mixed {
+                bulk: lane, small, ..
+            } => lane.active.is_some() || small.active.is_some(),
+            Mode::Legacy { encoder, .. } => encoder.has_pending_repair(),
+        }
+    }
+
     pub(super) fn flush_due(&mut self, now: Instant) -> Result<Vec<EncodedSymbol>> {
         let mut symbols = match &mut self.mode {
             Mode::Automatic {
@@ -576,7 +586,9 @@ mod tests {
             .unwrap();
         assert_eq!(encoded.len(), 1);
         assert_eq!(encoded[0].oldest_ingress, Some(ingress));
+        assert!(encoder.has_pending_repair());
         let repairs = encoder.set_fec(8).unwrap();
+        assert!(!encoder.has_pending_repair());
         assert_eq!(repairs.len(), 1);
         assert_eq!(block(&repairs[0]), block(&encoded[0]));
         assert_eq!(
@@ -1083,9 +1095,11 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        assert!(encoder.has_pending_repair());
         let due = encoder
             .encode(&record(3, 128), start + Duration::from_millis(10))
             .unwrap();
+        assert!(!encoder.has_pending_repair());
         assert_eq!(due.len(), 3);
         assert!(!due[0].small);
         assert_eq!(block(&due[0]), 0);

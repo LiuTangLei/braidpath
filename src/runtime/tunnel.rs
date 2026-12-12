@@ -608,13 +608,22 @@ fn control_priority(path: &OutPath) -> (bool, u64) {
         .is_some_and(|at| quality_time(path).saturating_sub(at) < 3_000_000);
     (!fresh, (q.snapshot.probe_rtt_ms.max(0.0) * 1000.0) as u64)
 }
+
+// A peer probe needs prompt service even when the data queues are idle.
+// Only accepted feedback or a verified reply is controller evidence.
+#[derive(Default)]
+struct ControlNotify {
+    evidence: Notify,
+    probe_request: Notify,
+}
+
 fn measured_payload(
     paths: &Paths,
     pid: u8,
     payload: &[u8],
     enabled: bool,
     scope: &Scope,
-    observation_notify: Option<&Notify>,
+    control_notify: Option<&ControlNotify>,
 ) -> Result<Option<Bytes>> {
     if !enabled {
         return Ok(Some(Bytes::copy_from_slice(payload)));
@@ -656,8 +665,8 @@ fn measured_payload(
             }
         }
         drop(paths);
-        if accepted && let Some(notify) = observation_notify {
-            notify.notify_one();
+        if accepted && let Some(notify) = control_notify {
+            notify.evidence.notify_one();
         }
         return Ok(None);
     }
@@ -696,8 +705,12 @@ fn measured_payload(
         drop(q);
         scope.path(pid, |p| p.receiver_feedback = Some(feedback));
         drop(paths);
-        if accepted_reply && let Some(notify) = observation_notify {
-            notify.notify_one();
+        if let Some(notify) = control_notify {
+            if accepted_reply {
+                notify.evidence.notify_one();
+            } else {
+                notify.probe_request.notify_one();
+            }
         }
         return Ok(None);
     }
@@ -1485,6 +1498,7 @@ enum SenderEvent {
     Stop,
     Evidence,
     Tick,
+    Service,
     Input(Option<QueuedRecord>),
     GameInput(Option<QueuedRecord>),
     Ready(SendReadiness),
@@ -1939,7 +1953,7 @@ async fn sender(
     policy: Policy,
     stop: watch::Receiver<bool>,
     metrics: Scope,
-    observation_notify: Option<Arc<Notify>>,
+    control_notify: Option<Arc<ControlNotify>>,
 ) {
     sender_with_game_input(
         input,
@@ -1948,7 +1962,7 @@ async fn sender(
         policy,
         stop,
         metrics,
-        observation_notify,
+        control_notify,
     )
     .await;
 }
@@ -1979,7 +1993,7 @@ async fn sender_with_game_input(
     policy: Policy,
     stop: watch::Receiver<bool>,
     metrics: Scope,
-    observation_notify: Option<Arc<Notify>>,
+    control_notify: Option<Arc<ControlNotify>>,
 ) {
     sender_with_inputs(
         input,
@@ -1988,7 +2002,7 @@ async fn sender_with_game_input(
         policy,
         stop,
         metrics,
-        observation_notify,
+        control_notify,
         None,
     )
     .await;
@@ -2002,7 +2016,7 @@ async fn sender_with_inputs(
     policy: Policy,
     mut stop: watch::Receiver<bool>,
     metrics: Scope,
-    observation_notify: Option<Arc<Notify>>,
+    control_notify: Option<Arc<ControlNotify>>,
     native_writable_notify: Option<Arc<Notify>>,
 ) {
     let mut encoder = coding::RecordEncoder::new(&policy).expect("validated policy");
@@ -2110,6 +2124,7 @@ async fn sender_with_inputs(
     let mut repair_turn = false;
     let mut tick = interval(Duration::from_millis(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut idle = false;
     let lifetime = policy.stream_lifetime();
     let mut profile = profile::Sender::new(metrics.direction);
     let mut waiting: Option<WaitingSend> = None;
@@ -2175,11 +2190,13 @@ async fn sender_with_inputs(
             tokio::select! {
                 biased;
                 _=stop.changed()=>SenderEvent::Stop,
-                _=async { observation_notify.as_ref().expect("adaptive observation notify").notified().await },
-                    if policy.adaptive && observation_notify.is_some()=>SenderEvent::Evidence,
-                _=async { native_writable.as_ref().expect("native writer notification").notified().await },
-                    if native_writable.is_some()=>SenderEvent::Tick,
+                _=async { control_notify.as_ref().expect("adaptive sender").evidence.notified().await },
+                    if control_notify.is_some()=>SenderEvent::Evidence,
                 _=tick.tick()=>SenderEvent::Tick,
+                _=async { control_notify.as_ref().expect("adaptive sender").probe_request.notified().await },
+                    if control_notify.is_some()=>SenderEvent::Service,
+                _=async { native_writable.as_ref().expect("native writer notification").notified().await },
+                    if native_writable.is_some() && (!native_queue.is_empty() || mixed_writes.is_some())=>SenderEvent::Service,
                 ready=poll_fn(|cx| {
                     let Some(wait) = waiting.as_mut() else {
                         return Poll::Pending;
@@ -2217,7 +2234,10 @@ async fn sender_with_inputs(
         };
         match &event {
             SenderEvent::Input(_) => normal_input_due = false,
-            SenderEvent::Tick | SenderEvent::Evidence | SenderEvent::Ready(_) => {
+            SenderEvent::Tick
+            | SenderEvent::Service
+            | SenderEvent::Evidence
+            | SenderEvent::Ready(_) => {
                 normal_input_due = true;
             }
             _ => {}
@@ -2249,7 +2269,7 @@ async fn sender_with_inputs(
                 }
                 SenderEvent::Tick => profile.counters.tick_turns += 1,
                 SenderEvent::Evidence => profile.counters.evidence_turns += 1,
-                SenderEvent::Ready(_) => profile.counters.ready_turns += 1,
+                SenderEvent::Service | SenderEvent::Ready(_) => profile.counters.ready_turns += 1,
                 SenderEvent::Stop => {}
             }
         }
@@ -2262,8 +2282,10 @@ async fn sender_with_inputs(
         // Counters live in path.quality; these clones are only JSON observability.
         // Publish on the existing timer/evidence events, not every packet event.
         let publish_feedback_stats = matches!(&event, SenderEvent::Tick | SenderEvent::Evidence);
+        let timer_turn = matches!(&event, SenderEvent::Tick);
         match event {
             SenderEvent::Stop => break,
+            SenderEvent::Service => {}
             SenderEvent::Evidence => {
                 observation_schedule
                     .as_mut()
@@ -3118,6 +3140,7 @@ async fn sender_with_inputs(
         } else {
             None
         };
+        let mut reply_pending = false;
         if policy.adaptive {
             for path in paths.iter().filter(|p| p.open()) {
                 let id = usize::from(path.id);
@@ -3175,6 +3198,8 @@ async fn sender_with_inputs(
                         }
                     }
                     metrics.update(|d| d.symbols.probes_admitted += 1);
+                } else if probe.response {
+                    reply_pending = true;
                 }
             }
         }
@@ -3909,6 +3934,24 @@ async fn sender_with_inputs(
         }
         drop(paths);
         waiting = next_wait.map(WaitingSend::new);
+        // Leave the timer at the liveness cadence only between idle ticks.
+        // The first input or control event restores 1 ms pacing. Further
+        // arrivals must not postpone that deadline.
+        let can_idle = timer_turn
+            && !policy.game_mode
+            && policy.capacity_probe_bps == 0
+            && queue.is_empty()
+            && native_queue.is_empty()
+            && waiting.is_none()
+            && pending_feedback.is_none()
+            && !reply_pending
+            && !encoder.has_pending_repair();
+        if can_idle {
+            tick.reset_after(liveness::CHECK_EVERY);
+        } else if idle {
+            tick.reset();
+        }
+        idle = can_idle;
         if let Some(profile) = &mut profile {
             profile.finish_turn();
         }
@@ -4297,7 +4340,7 @@ struct Session {
     paths: Paths,
     stop: watch::Sender<bool>,
     policy: Policy,
-    observation_notify: Option<Arc<Notify>>,
+    control_notify: Option<Arc<ControlNotify>>,
     native_writable: Option<Arc<Notify>>,
     ingress_drops: Arc<AtomicU64>,
     forward: Scope,
@@ -4362,7 +4405,7 @@ async fn session_loop(
         session.policy.clone(),
         session.stop.subscribe(),
         session.returning.clone(),
-        session.observation_notify.clone(),
+        session.control_notify.clone(),
         session.native_writable.clone(),
     ));
     let mut stop = session.stop.subscribe();
@@ -4950,7 +4993,7 @@ async fn server_connection(
                         payload,
                         session.policy.receiver_feedback,
                         &session.returning,
-                        session.observation_notify.as_deref(),
+                        session.control_notify.as_deref(),
                     ) {
                         Ok(Some(payload)) => {
                             if let Err(error) = session.events.try_send(Event::Wire(*pid, payload))
@@ -5214,9 +5257,9 @@ async fn server_connection(
                                             let (tx,rx)=session_events(policy.streams,policy.proxy);let (stop,_)=watch::channel(false);
                                             let (native_tx, native_rx) = mpsc::channel(MAX_PATHS * native_return::RX_PATH_RECORDS);
                                             let native_ingress: [_; MAX_PATHS] = std::array::from_fn(|_| native_return::Ingress::new(native_tx.clone()));
-                                            let observation_notify=policy.adaptive.then(||Arc::new(Notify::new()));
+                                            let control_notify=policy.adaptive.then(||Arc::new(ControlNotify::default()));
                                             let native_writable=(policy.native_return && !policy.game_mode).then(||Arc::new(Notify::new()));
-                                            let session=Arc::new(Session{adaptive_fec_retention,generations:Mutex::new([None;MAX_PATHS]),empty_since:Mutex::new(Some(Instant::now())),events:tx,native_ingress,paths:Arc::new(Mutex::new(Vec::new())),stop,policy,observation_notify,native_writable,ingress_drops:Arc::new(AtomicU64::new(0)),forward:metrics.scope(&sid,stats::FORWARD),returning:metrics.scope(&sid,stats::RETURN),finished:tokio::sync::Notify::new(),done:std::sync::atomic::AtomicBool::new(false)});
+                                            let session=Arc::new(Session{adaptive_fec_retention,generations:Mutex::new([None;MAX_PATHS]),empty_since:Mutex::new(Some(Instant::now())),events:tx,native_ingress,paths:Arc::new(Mutex::new(Vec::new())),stop,policy,control_notify,native_writable,ingress_drops:Arc::new(AtomicU64::new(0)),forward:metrics.scope(&sid,stats::FORWARD),returning:metrics.scope(&sid,stats::RETURN),finished:tokio::sync::Notify::new(),done:std::sync::atomic::AtomicBool::new(false)});
                                             map.insert(sid.clone(),session.clone());
                                             tokio::spawn(session_loop(session.clone(),rx,native_rx,target,tcp.clone(),tcp_budget.clone()));
                                             session
@@ -5981,7 +6024,10 @@ async fn client_session(
         game_rx,
     } = ingress::channels(options.policy.game_mode);
     let (stop, stop_rx) = watch::channel(false);
-    let observation_notify = options.policy.adaptive.then(|| Arc::new(Notify::new()));
+    let control_notify = options
+        .policy
+        .adaptive
+        .then(|| Arc::new(ControlNotify::default()));
     let native_writable = (options.policy.native_return && !options.policy.game_mode)
         .then(|| Arc::new(Notify::new()));
     tasks.spawn(sender_with_inputs(
@@ -5991,7 +6037,7 @@ async fn client_session(
         options.policy.clone(),
         stop_rx,
         forward.clone(),
-        observation_notify.clone(),
+        control_notify.clone(),
         native_writable.clone(),
     ));
     if let Some(connector) = &options.stream_connector {
@@ -6367,7 +6413,7 @@ async fn client_session(
                         }
                         if let Some(old)=endpoints[id].replace(value.endpoint) {old.close(0u32.into(),b"path replaced");}
                         tasks.spawn(drive_client_path(value.conn,value.stream,value.driver,value.request,value.send,diagnostic,pid,generation,
-                            wire_tx.clone(),native_ingress[id].clone(),upload_reader,udp_body,options.policy.native_return,ingress_drops.clone(),returning.clone(),forward.clone(),paths.clone(),options.policy.receiver_feedback,value.stream_payload,observation_notify.clone()));
+                            wire_tx.clone(),native_ingress[id].clone(),upload_reader,udp_body,options.policy.native_return,ingress_drops.clone(),returning.clone(),forward.clone(),paths.clone(),options.policy.receiver_feedback,value.stream_payload,control_notify.clone()));
                         configs[id].rejected=false;
                         has_session=true;
                         if let Some(connector)=&options.stream_connector {
@@ -6511,7 +6557,7 @@ async fn drive_client_path(
     path_view: Paths,
     feedback: bool,
     stream_payload: usize,
-    observation_notify: Option<Arc<Notify>>,
+    control_notify: Option<Arc<ControlNotify>>,
 ) {
     // Dropping the last SendRequest closes the HTTP/3 connection.
     let _send = send;
@@ -6585,7 +6631,7 @@ async fn drive_client_path(
                 p,
                 feedback,
                 &measurement_scope,
-                observation_notify.as_deref(),
+                control_notify.as_deref(),
             ) {
                 Ok(Some(p)) => {
                     if let Err(error) = tx.try_send((pid, p)) {

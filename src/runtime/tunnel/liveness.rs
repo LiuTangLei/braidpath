@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 const MIN_SILENCE: Duration = Duration::from_millis(100);
 /// Quinn's default maximum ACK delay.
 const ACK_DELAY: Duration = Duration::from_millis(25);
-const CHECK_EVERY: Duration = Duration::from_millis(5);
+pub(super) const CHECK_EVERY: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Counters {
