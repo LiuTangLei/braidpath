@@ -38,7 +38,7 @@ struct Quality {
     weight: i32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Estimate {
     id: u8,
     delay_ms: f64,
@@ -128,12 +128,14 @@ pub(super) fn frontier_sample(
     frame_bytes: usize,
     used: u8,
 ) -> Option<super::super::sender_frontier::Sample> {
-    let e = estimate(path);
-    let quality = e.quality?;
+    // Match UDP ranking under bulk load. Flight is a scheduling hint only,
+    // so leave the admission masks and their loss weights independent of it.
+    let (_, _, flight) = path.conn.path_delivery_hint();
+    let (finish_ms, loss) = measurements(path, flight, |received, _, _| received.loss_rate);
     Some(super::super::sender_frontier::Sample {
         id: path.id,
-        finish_ms: e.delay_ms,
-        loss: quality.loss_rate,
+        finish_ms,
+        loss: loss?,
         immediately_ready: path.open()
             && path.writer.admits(frame_bytes)
             && path
@@ -151,16 +153,13 @@ pub(super) fn mask(
     target_ms: u64,
     used: u8,
 ) -> u8 {
-    let estimates: Vec<_> = paths
-        .iter()
-        .filter(|path| eligible & (1 << path.id) != 0 && path.open())
-        .map(estimate)
-        .collect();
+    let mut scratch = [Estimate::default(); super::MAX_PATHS];
+    let estimates = timing_estimates(paths, eligible, &[0.0; super::MAX_PATHS], &mut scratch);
     // Small records trade bulk shares for timeliness. Keep diversity among
     // near-equal paths, but never spend more than 20ms (or the smaller remaining
     // admission budget) solely to move a copy onto another path.
     let slack = (target_ms.min(20) as f64).min(remaining.as_secs_f64() * 1000.0);
-    select_copy_mask(&estimates, slack, used)
+    select_copy_mask(estimates, slack, used)
 }
 
 /// Ordinary interactive traffic chooses timing before transient pacing credit.
@@ -187,20 +186,30 @@ pub(super) fn latency_mask_with_wait(
     target_ms: u64,
     waits_ms: &[f64; super::MAX_PATHS],
 ) -> u8 {
-    let estimates: Vec<_> = paths
-        .iter()
-        .filter(|path| eligible & (1 << path.id) != 0 && path.open())
-        .filter_map(|path| {
-            let wait = waits_ms[usize::from(path.id)];
-            wait.is_finite().then(|| {
-                let mut estimate = estimate(path);
-                estimate.delay_ms += wait;
-                estimate
-            })
-        })
-        .collect();
+    let mut scratch = [Estimate::default(); super::MAX_PATHS];
+    let estimates = timing_estimates(paths, eligible, waits_ms, &mut scratch);
     let slack = (target_ms.min(20) as f64).min(remaining.as_secs_f64() * 1000.0);
-    timing_mask(&estimates, slack)
+    timing_mask(estimates, slack)
+}
+
+fn timing_estimates<'a>(
+    paths: &[OutPath],
+    eligible: u8,
+    waits_ms: &[f64; super::MAX_PATHS],
+    scratch: &'a mut [Estimate; super::MAX_PATHS],
+) -> &'a [Estimate] {
+    let mut len = 0;
+    for path in paths {
+        let wait = waits_ms[usize::from(path.id)];
+        if eligible & (1 << path.id) == 0 || !wait.is_finite() || !path.open() {
+            continue;
+        }
+        let mut sample = estimate(path);
+        sample.delay_ms += wait;
+        scratch[len] = sample;
+        len += 1;
+    }
+    &scratch[..len]
 }
 
 fn timing_mask(estimates: &[Estimate], slack: f64) -> u8 {

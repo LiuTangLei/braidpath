@@ -143,3 +143,13 @@ original unprotected bytes to packet authentication in both cases.
 data from low-latency mode or pending DATAGRAMs when choosing a UDP
 segmentation limit. Protocol packetization still applies pacing, flow
 control and congestion control to each packet.
+
+Each packet number space now tracks outstanding transmissions in a deque
+ordered by packet number. Inserts append, and an ACK of the oldest packet
+pops the front. Range queries start at the first matching number and skip
+removed entries. A selective ACK releases packet state immediately. Once
+empty slots reach half the queue, the remaining entries are compacted in
+order. When occupancy drops below a quarter, a large allocation shrinks to
+twice the queue length with a floor of 64 slots. Only actual transmissions
+reserve entries. ACK validation, loss detection, packet numbering and
+congestion callbacks are unchanged.

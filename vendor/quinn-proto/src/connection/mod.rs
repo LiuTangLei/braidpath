@@ -66,6 +66,7 @@ use paths::{PathData, PathResponses};
 pub(crate) mod qlog;
 
 mod send_buffer;
+mod sent_packets;
 
 mod spaces;
 #[cfg(fuzzing)]
@@ -4330,7 +4331,8 @@ mod tests {
             assert!(conn.poll_transmit(now, 1, &mut buffer).is_some());
             *conn.spaces[SpaceId::Initial]
                 .sent_packets
-                .last_key_value()
+                .range(..)
+                .last()
                 .unwrap()
                 .0
         }
