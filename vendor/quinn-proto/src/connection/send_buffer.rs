@@ -2,13 +2,17 @@ use std::{collections::VecDeque, ops::Range};
 
 use bytes::{Buf, Bytes};
 
-use crate::{VarInt, range_set::RangeSet};
+use crate::{range_set::RangeSet, VarInt};
 
 /// Buffer of outgoing retransmittable stream data
 #[derive(Default, Debug)]
 pub(super) struct SendBuffer {
     /// Data queued by the application but not yet acknowledged. May or may not have been sent.
     unacked_segments: VecDeque<Bytes>,
+    /// Last segment used to assemble a STREAM frame, relative to the queue
+    /// head. Its absolute start is clamped to the current prefix on lookup.
+    read_index: usize,
+    read_start: u64,
     /// Total size of `unacked_segments`
     unacked_len: usize,
     /// Acknowledged bytes removed from the first segment's view but still held by its allocation
@@ -53,35 +57,40 @@ impl SendBuffer {
             return 0;
         }
         let len = range.end - range.start;
+        // A contiguous delivery with no outstanding holes needs no interval
+        // insertion. Keep selective and overlapping ACKs in the range set.
+        if range.start == base_offset && self.acks.is_empty() {
+            self.advance(len as usize);
+            return len;
+        }
         let overlap: u64 = self.acks.replace(range).map(|r| r.end - r.start).sum();
-
         while self.acks.min() == Some(self.offset - self.unacked_len as u64) {
             let prefix = self.acks.pop_min().unwrap();
-            let mut to_advance = (prefix.end - prefix.start) as usize;
-
-            self.unacked_len -= to_advance;
-            while to_advance > 0 {
-                let front = self
-                    .unacked_segments
-                    .front_mut()
-                    .expect("Expected buffered data");
-
-                if front.len() <= to_advance {
-                    to_advance -= front.len();
-                    self.unacked_segments.pop_front();
-                    self.front_trimmed = 0;
-
-                    if self.unacked_segments.len() * 4 < self.unacked_segments.capacity() {
-                        self.unacked_segments.shrink_to_fit();
-                    }
-                } else {
-                    front.advance(to_advance);
-                    self.front_trimmed += to_advance;
-                    to_advance = 0;
-                }
-            }
+            self.advance((prefix.end - prefix.start) as usize);
         }
         len - overlap
+    }
+
+    fn advance(&mut self, mut bytes: usize) {
+        self.unacked_len -= bytes;
+        while bytes > 0 {
+            let front = self
+                .unacked_segments
+                .front_mut()
+                .expect("Expected buffered data");
+            if front.len() > bytes {
+                front.advance(bytes);
+                self.front_trimmed += bytes;
+                return;
+            }
+            bytes -= front.len();
+            self.unacked_segments.pop_front();
+            self.read_index = self.read_index.saturating_sub(1);
+            self.front_trimmed = 0;
+            if self.unacked_segments.len() * 4 < self.unacked_segments.capacity() {
+                self.unacked_segments.shrink_to_fit();
+            }
+        }
     }
 
     /// Compute the next range to transmit on this stream and update state to account for that
@@ -148,23 +157,30 @@ impl SendBuffer {
     /// in noncontiguous fashion in the send buffer. In this case callers
     /// should call the function again with an incremented start offset to
     /// retrieve more data.
-    pub(super) fn get(&self, offsets: Range<u64>) -> &[u8] {
-        let base_offset = self.offset - self.unacked_len as u64;
-
-        let mut segment_offset = base_offset;
-        for segment in self.unacked_segments.iter() {
-            if offsets.start >= segment_offset
-                && offsets.start < segment_offset + segment.len() as u64
-            {
-                let start = (offsets.start - segment_offset) as usize;
-                let end = (offsets.end - segment_offset) as usize;
-
-                return &segment[start..end.min(segment.len())];
-            }
-            segment_offset += segment.len() as u64;
+    pub(super) fn get(&mut self, offsets: Range<u64>) -> &[u8] {
+        let base = self.offset - self.unacked_len as u64;
+        if offsets.start < base || offsets.start >= self.offset {
+            return &[];
         }
-
-        &[]
+        // Only a repair or a replay can move backwards. Normal packetization
+        // continues from the last segment instead of scanning the flight.
+        let (mut index, mut start) = if offsets.start < self.read_start {
+            (0, base)
+        } else {
+            (self.read_index, self.read_start.max(base))
+        };
+        loop {
+            let segment = &self.unacked_segments[index];
+            let end = start + segment.len() as u64;
+            if offsets.start < end {
+                self.read_index = index;
+                self.read_start = start;
+                return &segment
+                    [(offsets.start - start) as usize..(offsets.end.min(end) - start) as usize];
+            }
+            start = end;
+            index += 1;
+        }
     }
 
     /// Release abandoned data while preserving the final offset for RESET_STREAM
@@ -238,6 +254,45 @@ impl SendBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookup_after_partial_ack_repair_and_prefix_release() {
+        let mut buf = SendBuffer::new();
+        for block in [b"abc".as_slice(), b"defg", b"hi", b"jklm"] {
+            buf.write(Bytes::from_static(block));
+        }
+        assert_eq!(buf.poll_transmit(32).0, 0..13);
+        assert_eq!(buf.get(10..13), b"klm");
+        assert_eq!(buf.ack(0..4), 4);
+        assert_eq!(buf.get(9..13), b"jklm");
+        buf.retransmit(4..9);
+        let repair = buf.poll_transmit(32).0;
+        assert_eq!(buf.get(repair), b"efg");
+        assert_eq!(buf.get(7..9), b"hi");
+        assert_eq!(buf.ack(7..11), 4);
+        assert_eq!(buf.ack(6..9), 1);
+        assert_eq!(buf.ack(3..8), 2);
+        assert_eq!(buf.get(10..13), b"");
+        assert_eq!(buf.get(11..13), b"lm");
+        assert_eq!(buf.ack(11..13), 2);
+        assert_eq!(buf.buffered(), 0);
+        buf.write(Bytes::from_static(b"nop"));
+        assert_eq!(buf.get(13..16), b"nop");
+        assert_eq!(buf.ack(0..13), 0);
+    }
+
+    #[test]
+    fn replay_restarts_at_the_first_segment() {
+        let mut buf = SendBuffer::new();
+        for n in 0..128 {
+            buf.write(Bytes::from(vec![n; 64]));
+        }
+        assert_eq!(buf.poll_transmit(8192).0, 0..8192);
+        assert_eq!(buf.get(8189..8192), &[127; 3]);
+        buf.retransmit_all_for_0rtt();
+        assert_eq!(buf.poll_transmit(32).0, 0..32);
+        assert_eq!(buf.get(0..32), &[0; 32]);
+    }
 
     #[test]
     fn retransmit_work_counts_overlapping_ranges_only_once() {

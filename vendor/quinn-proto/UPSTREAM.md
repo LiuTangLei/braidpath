@@ -114,3 +114,12 @@ it does not change BBR's probe timing, pacing, loss response or flight window.
 Quinn publishes the flag with its existing lock-free connection hints.
 
 The maximum DATAGRAM size also respects the configured send-buffer payload capacity, including metadata overhead. This keeps PMTU-sized records sendable with small local buffers; the existing too-large regression checks the advertised limit.
+
+STREAM packetization keeps the index and absolute start of the last send
+buffer segment it read. Advancing the acknowledged prefix adjusts the index.
+An earlier lookup for retransmission or 0-RTT replay starts at the retained
+prefix. This avoids rescanning the entire flight for each fresh packet.
+When there are no selective ACK ranges, acknowledging a contiguous prefix
+advances it directly. Overlapping ACKs still count each byte once. Local
+send-buffer tests cover partial trimming, reordered ACKs, retransmission,
+reuse after draining the queue and replay from the first segment.
