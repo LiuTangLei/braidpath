@@ -519,7 +519,9 @@ impl Controller for Bbr {
         if self.min_rtt.is_zero() {
             self.min_rtt = rtt.min();
             self.probe_rtt_last_started_at = Some(now);
-        } else if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
+        } else if self.min_rtt != rtt.min()
+            && (self.min_rtt > rtt.min() || self.is_min_rtt_expired(now, app_limited))
+        {
             self.min_rtt = rtt.min();
         }
     }

@@ -10,9 +10,10 @@ use crate::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug)]
 struct Sample {
-    state: PacketState,
     sent: Instant,
-    acknowledged: Instant,
+    delivered: u64,
+    elapsed_ns: u64,
+    app_limited: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -20,8 +21,10 @@ pub(crate) struct BandwidthEstimation {
     total_acked: u64,
     acked_at_last_window: u64,
     clock_origin: Option<Instant>,
-    delivered_at: Option<Instant>,
-    first_sent_at: Option<Instant>,
+    // Keep the flight reference in the same units as PacketState. Packets
+    // sent between ACKs can reuse both timestamps without converting them.
+    delivered_at_ns: u64,
+    first_sent_at_ns: u64,
     app_limited_until: Option<u64>,
     pending: Option<Sample>,
     sample_app_limited: Option<bool>,
@@ -30,15 +33,15 @@ pub(crate) struct BandwidthEstimation {
 
 impl BandwidthEstimation {
     pub(crate) fn on_sent(&mut self, now: Instant, in_flight: u64) -> PacketState {
-        self.clock_origin.get_or_insert(now);
-        if in_flight == 0 || self.delivered_at.is_none() {
-            self.delivered_at = Some(now);
-            self.first_sent_at = Some(now);
+        if in_flight == 0 || self.clock_origin.is_none() {
+            self.clock_origin.get_or_insert(now);
+            self.delivered_at_ns = self.clock(now);
+            self.first_sent_at_ns = self.delivered_at_ns;
         }
         PacketState {
             delivered: self.total_acked,
-            delivered_at_ns: self.clock(self.delivered_at.unwrap()),
-            first_sent_at_ns: self.clock(self.first_sent_at.unwrap()),
+            delivered_at_ns: self.delivered_at_ns,
+            first_sent_at_ns: self.first_sent_at_ns,
             app_limited: self.app_limited_until.is_some(),
         }
     }
@@ -56,24 +59,27 @@ impl BandwidthEstimation {
         state: Option<PacketState>,
     ) {
         self.total_acked = self.total_acked.saturating_add(bytes);
-        self.delivered_at = Some(now);
+        self.delivered_at_ns = self.clock(now);
         if let Some(state) = state {
+            let sent_ns = self.clock(sent);
             // Select the most recent send-time reference within an ACK batch.
             // Reordered ACKs cannot move the next flight's send clock backwards.
             if state.delivered <= self.total_acked
                 && sent <= now
-                && state.first_sent_at_ns <= self.clock(sent)
-                && state.delivered_at_ns <= self.clock(now)
+                && state.first_sent_at_ns <= sent_ns
+                && state.delivered_at_ns <= self.delivered_at_ns
                 && self
                     .pending
-                    .is_none_or(|old| (state.delivered, sent) >= (old.state.delivered, old.sent))
+                    .is_none_or(|old| (state.delivered, sent) >= (old.delivered, old.sent))
             {
                 self.pending = Some(Sample {
-                    state,
                     sent,
-                    acknowledged: now,
+                    delivered: state.delivered,
+                    elapsed_ns: (sent_ns - state.first_sent_at_ns)
+                        .max(self.delivered_at_ns - state.delivered_at_ns),
+                    app_limited: state.app_limited,
                 });
-                self.first_sent_at = Some(self.first_sent_at.map_or(sent, |old| old.max(sent)));
+                self.first_sent_at_ns = self.first_sent_at_ns.max(sent_ns);
             }
         }
         if self
@@ -99,17 +105,14 @@ impl BandwidthEstimation {
     pub(crate) fn end_acks(&mut self, round: u64) {
         self.sample_app_limited = None;
         if let Some(sample) = self.pending.take() {
-            let elapsed = Duration::from_nanos(
-                (self.clock(sample.sent) - sample.state.first_sent_at_ns)
-                    .max(self.clock(sample.acknowledged) - sample.state.delivered_at_ns),
-            );
-            let delivered = self.total_acked - sample.state.delivered;
+            let elapsed = Duration::from_nanos(sample.elapsed_ns);
+            let delivered = self.total_acked - sample.delivered;
             if delivered > 0 {
                 if let Some(rate) = Self::bw_from_delta(delivered, elapsed) {
-                    self.sample_app_limited = Some(sample.state.app_limited);
+                    self.sample_app_limited = Some(sample.app_limited);
                     // Lower busy samples age the filter; an application-limited
                     // sample may reveal more capacity but cannot lower the model.
-                    if !sample.state.app_limited || rate > self.max_filter.get() {
+                    if !sample.app_limited || rate > self.max_filter.get() {
                         self.max_filter.update_max(round, rate);
                     }
                 }
@@ -230,6 +233,26 @@ mod tests {
     }
 
     #[test]
+    fn reordered_batch_keeps_the_selected_interval_and_counts_every_byte() {
+        let mut estimate = BandwidthEstimation::default();
+        let start = Instant::now();
+        let earlier = estimate.on_sent(start, 0);
+        let sent = start + Duration::from_millis(10);
+        let later = estimate.on_sent(sent, 1200);
+        let ack = start + Duration::from_millis(20);
+        estimate.on_ack(ack, sent, 1200, Some(later));
+        let end = start + Duration::from_millis(30);
+        estimate.on_ack(end, start, 1200, Some(earlier));
+        estimate.end_acks(1);
+        // Both packets contribute bytes, but the later send won selection.
+        assert_eq!(estimate.get_estimate(), 120_000);
+        let next = estimate.on_sent(end, 1200);
+        assert_eq!(next.delivered, 2400);
+        assert_eq!(next.delivered_at_ns, 30_000_000);
+        assert_eq!(next.first_sent_at_ns, 10_000_000);
+    }
+
+    #[test]
     fn reordered_acks_and_idle_restart_keep_the_send_reference_valid() {
         let mut estimate = BandwidthEstimation::default();
         let start = Instant::now();
@@ -245,7 +268,7 @@ mod tests {
         estimate.end_acks(1);
         estimate.on_ack(later + Duration::from_millis(101), start, 1200, Some(first));
         estimate.end_acks(1);
-        assert_eq!(estimate.first_sent_at, Some(later));
+        assert_eq!(estimate.first_sent_at_ns, estimate.clock(later));
         let restart = start + Duration::from_secs(60);
         let state = estimate.on_sent(restart, 0);
         assert_eq!(state.delivered_at_ns, estimate.clock(restart));

@@ -71,6 +71,9 @@ individual ACK-eliciting packets, using the flight-sampling model described in
 <https://datatracker.ietf.org/doc/html/draft-cheng-iccrg-delivery-rate-estimation-02>.
 It measures the entire acknowledged delivery interval divided by the larger of
 its send and ACK spans, and retains the send-time application-limited marker.
+Packets sent between ACKs reuse the flight's relative nanosecond timestamps.
+The selected sample retains its interval even if a later ACK in the batch
+belongs to an older packet. All acknowledged bytes count towards delivery.
 This is an independently written local sampling correction, not a BBRv3 upgrade
 or an assertion that the expired experimental draft is a published standard.
 An inline snapshot uses at most 32 bytes, with no per-packet heap allocation or
