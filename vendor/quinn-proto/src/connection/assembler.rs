@@ -1,6 +1,6 @@
 use std::{
     cmp::{max, Ordering},
-    collections::{binary_heap::PeekMut, BinaryHeap},
+    collections::{BinaryHeap, VecDeque},
     mem,
 };
 
@@ -8,11 +8,91 @@ use bytes::{Buf, Bytes, BytesMut};
 
 use crate::range_set::RangeSet;
 
+/// Most STREAM frames arrive in offset order. Keep those runs in a FIFO,
+/// sharing its allocation with the heap used for reordering and overlaps.
+#[derive(Debug)]
+enum Chunks {
+    Sorted(VecDeque<Buffer>),
+    Reordered(BinaryHeap<Buffer>),
+}
+
+impl Default for Chunks {
+    fn default() -> Self {
+        Self::Sorted(VecDeque::new())
+    }
+}
+
+impl Chunks {
+    fn len(&self) -> usize {
+        match self {
+            Self::Sorted(q) => q.len(),
+            Self::Reordered(heap) => heap.len(),
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::Sorted(q) => q.clear(),
+            Self::Reordered(heap) => {
+                heap.clear();
+                *self = Self::Sorted(mem::take(heap).into_vec().into());
+            }
+        }
+    }
+
+    fn push(&mut self, chunk: Buffer) {
+        if let Self::Sorted(q) = self {
+            if q.back()
+                .is_none_or(|last| last.offset + last.bytes.len() as u64 <= chunk.offset)
+            {
+                q.push_back(chunk);
+                return;
+            }
+            let buffers: Vec<_> = mem::take(q).into();
+            *self = Self::Reordered(BinaryHeap::from(buffers));
+        }
+        if let Self::Reordered(heap) = self {
+            heap.push(chunk);
+        }
+    }
+
+    fn peek(&self) -> Option<&Buffer> {
+        match self {
+            Self::Sorted(q) => q.front(),
+            Self::Reordered(heap) => heap.peek(),
+        }
+    }
+
+    fn pop(&mut self) -> Option<Buffer> {
+        match self {
+            Self::Sorted(q) => q.pop_front(),
+            Self::Reordered(heap) => {
+                let first = heap.pop();
+                if heap.is_empty() {
+                    *self = Self::Sorted(mem::take(heap).into_vec().into());
+                }
+                first
+            }
+        }
+    }
+
+    fn into_ordered(self) -> Vec<Buffer> {
+        match self {
+            Self::Sorted(q) => q.into(),
+            Self::Reordered(heap) => {
+                let mut chunks = heap.into_sorted_vec();
+                chunks.reverse();
+                chunks
+            }
+        }
+    }
+}
+
 /// Helper to assemble unordered stream frames into an ordered stream
 #[derive(Debug, Default)]
 pub(super) struct Assembler {
     state: State,
-    data: BinaryHeap<Buffer>,
+    data: Chunks,
     /// Total number of buffered bytes, including duplicates in ordered mode.
     buffered: usize,
     /// Estimated number of allocated bytes, will never be less than `buffered`.
@@ -42,13 +122,17 @@ impl Assembler {
             return Err(IllegalOrderedRead);
         } else if !ordered && self.state.is_ordered() {
             // Enter unordered mode
-            if !self.data.is_empty() {
+            if self.data.len() != 0 {
                 // Get rid of possible duplicates
                 self.defragment();
             }
             let mut recvd = RangeSet::new();
             recvd.insert(0..self.bytes_read);
-            for chunk in &self.data {
+            let (first, second) = match &self.data {
+                Chunks::Sorted(q) => q.as_slices(),
+                Chunks::Reordered(heap) => (heap.as_slice(), &[][..]),
+            };
+            for chunk in first.iter().chain(second) {
                 recvd.insert(chunk.offset..chunk.offset + chunk.bytes.len() as u64);
             }
             self.state = State::Unordered { recvd };
@@ -56,20 +140,18 @@ impl Assembler {
         Ok(())
     }
 
-    /// Get the the next chunk
+    /// Get the next chunk
     pub(super) fn read(&mut self, max_length: usize, ordered: bool) -> Option<Chunk> {
         loop {
-            let mut chunk = self.data.peek_mut()?;
-
+            if ordered && self.data.peek()?.offset > self.bytes_read {
+                return None;
+            }
+            let mut chunk = self.data.pop()?;
             if ordered {
-                if chunk.offset > self.bytes_read {
-                    // Next chunk is after current read index
-                    return None;
-                } else if (chunk.offset + chunk.bytes.len() as u64) <= self.bytes_read {
+                if chunk.offset + chunk.bytes.len() as u64 <= self.bytes_read {
                     // Next chunk is useless as the read index is beyond its end
                     self.buffered -= chunk.bytes.len();
                     self.allocated -= chunk.allocation_size;
-                    PeekMut::pop(chunk);
                     continue;
                 }
 
@@ -87,12 +169,16 @@ impl Assembler {
                 let offset = chunk.offset;
                 chunk.offset += max_length as u64;
                 self.buffered -= max_length;
-                Chunk::new(offset, chunk.bytes.split_to(max_length))
+                let bytes = chunk.bytes.split_to(max_length);
+                match &mut self.data {
+                    Chunks::Sorted(q) => q.push_front(chunk),
+                    Chunks::Reordered(heap) => heap.push(chunk),
+                }
+                Chunk::new(offset, bytes)
             } else {
                 self.bytes_read += chunk.bytes.len() as u64;
                 self.buffered -= chunk.bytes.len();
                 self.allocated -= chunk.allocation_size;
-                let chunk = PeekMut::pop(chunk);
                 Chunk::new(chunk.offset, chunk.bytes)
             });
         }
@@ -123,9 +209,8 @@ impl Assembler {
             self.buffered.div_ceil(self.max_chunks()),
             MIN_RETAINED_CHUNK_SIZE,
         );
-        let new = BinaryHeap::with_capacity(self.data.len());
-        let old = mem::replace(&mut self.data, new);
-        let mut buffers = old.into_sorted_vec();
+        let new = Chunks::Sorted(VecDeque::with_capacity(self.data.len()));
+        let mut buffers = mem::replace(&mut self.data, new).into_ordered();
         self.buffered = 0;
         let mut fragmented_buffered = 0;
         // Ordered reads may leave overlapping retransmissions behind the read
@@ -136,7 +221,7 @@ impl Assembler {
         } else {
             0
         };
-        for chunk in buffers.iter_mut().rev() {
+        for chunk in &mut buffers {
             chunk.try_mark_defragment(offset);
             let size = chunk.bytes.len();
             offset = chunk.offset + size as u64;
@@ -148,24 +233,26 @@ impl Assembler {
         self.allocated = self.buffered;
         let mut buffer = BytesMut::with_capacity(fragmented_buffered);
         let mut offset = 0;
-        for chunk in buffers.into_iter().rev() {
+        for chunk in buffers {
             // bytes might be empty after try_mark_defragment
             if chunk.bytes.is_empty() {
                 continue;
             }
-            if retain_large && chunk.defragmented && chunk.bytes.len() >= min_chunk_size {
-                self.data.push(chunk);
-                continue;
-            }
-            // Overlap is resolved by try_mark_defragment
-            if chunk.offset != offset + (buffer.len() as u64) {
+            // Flush copied bytes before retaining a larger chunk so that
+            // compaction also restores FIFO order after reordering.
+            let keep = retain_large && chunk.defragmented && chunk.bytes.len() >= min_chunk_size;
+            if keep || chunk.offset != offset + buffer.len() as u64 {
                 if !buffer.is_empty() {
                     self.data
                         .push(Buffer::new_defragmented(offset, buffer.split().freeze()));
                 }
                 offset = chunk.offset;
             }
-            buffer.extend_from_slice(&chunk.bytes);
+            if keep {
+                self.data.push(chunk);
+            } else {
+                buffer.extend_from_slice(&chunk.bytes);
+            }
         }
         if !buffer.is_empty() {
             self.data
@@ -699,6 +786,44 @@ mod test {
         assert_eq!(x.read(usize::MAX, true), None);
         x.insert(2, Bytes::from_static(b"cde"), 3).unwrap();
         assert_eq!(x.read(usize::MAX, true), None);
+    }
+
+    #[test]
+    fn unordered_switch_after_mixed_size_reordering_keeps_all_ranges() {
+        let mut x = Assembler::new();
+        x.insert(4, Bytes::from(vec![42; 512]), 512).unwrap();
+        x.insert(0, Bytes::from_static(b"abcd"), 4).unwrap();
+        x.ensure_ordering(false).unwrap();
+        assert!(matches!(x.data, Chunks::Sorted(_)));
+        x.insert(2, Bytes::from(vec![42; 514]), 514).unwrap();
+        assert_eq!(x.read(1024, false).unwrap().bytes, &b"abcd"[..]);
+        assert_eq!(x.read(1024, false).unwrap().bytes.len(), 512);
+        assert!(x.read(1024, false).is_none());
+        assert_eq!((x.buffered, x.allocated), (0, 0));
+    }
+
+    #[test]
+    fn sorted_run_handles_partial_reads_gaps_and_reordering() {
+        let mut x = Assembler::new();
+        for (offset, bytes) in [(0, b"abc"), (3, b"def"), (9, b"jkl")] {
+            x.insert(offset, Bytes::from_static(bytes), 8).unwrap();
+        }
+        assert!(matches!(x.data, Chunks::Sorted(_)));
+        assert_eq!(x.read(2, true).unwrap().bytes, &b"ab"[..]);
+        assert_eq!(x.read(8, true).unwrap().bytes, &b"c"[..]);
+        assert_eq!(x.read(8, true).unwrap().bytes, &b"def"[..]);
+        assert!(x.read(8, true).is_none());
+        x.insert(6, Bytes::from_static(b"ghi"), 8).unwrap();
+        x.insert(6, Bytes::from_static(b"ghij"), 8).unwrap();
+        assert!(matches!(x.data, Chunks::Reordered(_)));
+        assert_eq!(x.read(1, true).unwrap().bytes, &b"g"[..]);
+        let mut rest = Vec::new();
+        while let Some(chunk) = x.read(8, true) {
+            rest.extend_from_slice(&chunk.bytes);
+        }
+        assert_eq!(&rest, b"hijkl");
+        assert_eq!((x.buffered, x.allocated, x.bytes_read()), (0, 0, 12));
+        assert!(matches!(x.data, Chunks::Sorted(_)));
     }
 
     #[test]

@@ -43,6 +43,14 @@ application switched from ordered reads to unordered `read_to_end`, falsely
 reporting trailing stream bytes. A regression covers duplicate-only and partially
 unread overlaps. Aggregate TCP framing additionally checks EOF in ordered mode.
 
+Receive assembly appends non-overlapping STREAM chunks in increasing offset
+order to a deque. Ordered reads stop at gaps. An overlap or an earlier offset
+converts the queued buffers into a heap, retaining the original offset and
+length ordering. A drained heap reuses its storage for the next ordered run.
+Compaction flushes copied fragments before a retained chunk, so the resulting
+ranges are sorted again. Byte accounting, compaction thresholds and the
+disjoint-span limit apply to both representations.
+
 The packet pacer consumes BBR's modeled bytes-per-second pacing rate when it is
 available, rather than deriving its rate from BBR's separately inflated in-flight
 window. Controllers without an explicit rate retain window/RTT pacing. The burst
