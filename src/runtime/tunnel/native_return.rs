@@ -1735,6 +1735,15 @@ pub(super) fn drain(
         let mut best_ect_us = u64::MAX;
         let mut straggler_limit_us = u64::MAX;
         let has_non_avoid = avoid_path.is_some() && active_native >= 2;
+        // A busy path refreshes its RTT on every ACK while an idle sibling
+        // can still have its handshake RTT. Rotate sub-millisecond bulk
+        // completions so every such path can collect fresh samples.
+        // Keep the original estimates for admission and recovery.
+        let tie_us = if !ordered_udp && avoid_path.is_none() && front.data.len() >= PAYLOAD / 2 {
+            1_000
+        } else {
+            0
+        };
         if active_native >= 2 {
             // In-order TCP delivery waits for the oldest record, and interactive
             // responses larger than the DATAGRAM bypass should avoid a deeply
@@ -1817,7 +1826,7 @@ pub(super) fn drain(
                 let full = writer.tx.capacity() == 0;
                 let id = usize::from(path.id);
                 let (probing, ect) = path_ranks[id];
-                (avoided, runway_capped[id], full, probing, ect)
+                (avoided, runway_capped[id], full, probing, ect.max(tie_us))
             });
         }
         let ready = order.iter().copied().find_map(|i| {
@@ -1899,7 +1908,7 @@ pub(super) fn drain(
         pacer.spend(cost);
         groups[usize::from(paths[i].group)].spend(cost);
         local_dispatched[id] = local_dispatched[id].saturating_add(len);
-        written_bytes.fetch_add(len, Ordering::Relaxed);
+        let before = written_bytes.fetch_add(len, Ordering::Relaxed);
         let rtt = paths[i].conn.rtt_hint();
         let expected_rtt = if active_native >= 2 && path_ranks[id].1 < u64::MAX {
             let full_queued = snapshots[id]
@@ -1924,7 +1933,12 @@ pub(super) fn drain(
             last: true,
             reservation: None,
         });
-        *cursor = (i + 1) % paths.len();
+        // Keep consecutive writes together for at most one writer queue
+        // worth of bytes. Recheck completion time and credit on every record.
+        const QUANTUM: u64 = (PATH_QUEUE * PAYLOAD) as u64;
+        let same_batch =
+            tie_us != 0 && path_ranks[id].1 <= tie_us && before % QUANTUM + len < QUANTUM;
+        *cursor = if same_batch { i } else { (i + 1) % paths.len() };
     }
 }
 
