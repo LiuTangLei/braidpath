@@ -1404,7 +1404,7 @@ async fn small_network_probe_keeps_timely_path_preference() {
     sender.on_timeout(deadline);
     let probe = sender.poll_transmit(deadline).unwrap();
     assert!(probe.tail_probe && !probe.local_retry);
-    let data = Bytes::from(probe.frame.encode());
+    let data = Bytes::from(probe.payload);
     let pending = outbound::Pending {
         game_datagram: false,
         hold: Some(gauge.hold(
@@ -1472,7 +1472,7 @@ async fn reliable_small_retry_escapes_repeated_local_expiry() {
             let now = start + lifetime * attempt;
             let now_us = (lifetime * attempt).as_micros() as u64;
             let tx = sender.poll_transmit(now).unwrap();
-            let data = Bytes::from(tx.frame.encode());
+            let data = Bytes::from(tx.payload);
             let size = data.len();
             let pending = outbound::Pending {
                 game_datagram: false,

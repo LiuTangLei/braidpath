@@ -2137,12 +2137,10 @@ impl Mux {
                 continue;
             };
             self.stats.pmtu_splits += s.send.pmtu_splits - before_splits;
-            if let Frame::Data { data, .. } = &t.frame {
-                self.stats.max_data_segment_bytes =
-                    self.stats.max_data_segment_bytes.max(data.len() as u64);
-            }
+            let payload = t.payload;
+            let data_len = (payload.len() - stream::DATA_HEADER) as u64;
+            self.stats.max_data_segment_bytes = self.stats.max_data_segment_bytes.max(data_len);
             idle = 0;
-            let payload = t.frame.encode();
             // A short DATAGRAM's first repair can escape the native writer's
             // in-order backlog, while only near-head repairs use the mux reserve.
             let interactive = interactive
@@ -2186,10 +2184,7 @@ impl Mux {
             self.stats.head_copies_queued += u64::from(t.head_copy);
             if t.retransmission {
                 self.stats.retransmitted_segments += 1;
-                self.stats.retransmitted_bytes += match &t.frame {
-                    Frame::Data { data, .. } => data.len() as u64,
-                    _ => 0,
-                };
+                self.stats.retransmitted_bytes += data_len;
             }
         }
     }
@@ -4034,7 +4029,7 @@ mod tests {
         send.push(b"out");
         send.finish();
         let sent = send.poll_transmit(now).unwrap();
-        assert!(matches!(sent.frame, Frame::Data { fin: true, .. }));
+        assert!(matches!(sent.decoded(), Frame::Data { fin: true, .. }));
         lease.retain_rx(lease.rx.try_take(4, true).unwrap());
         assert_eq!(
             recv.on_data(0, true, b"back".to_vec(), now).unwrap(),

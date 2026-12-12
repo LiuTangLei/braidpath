@@ -5,7 +5,7 @@
 //! credit remain authoritative, including recovery after a path disappears.
 use super::{OutPath, QueuedRecord, outbound, stream};
 use anyhow::{Context, Result, ensure};
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes};
 use std::{
     sync::{
         Arc, OnceLock,
@@ -2770,7 +2770,9 @@ impl Decoded {
 
 #[derive(Default)]
 pub(super) struct Decoder {
-    partial: BytesMut,
+    header: [u8; HEADER_BYTES + stream::DATA_HEADER],
+    filled: usize,
+    body: Vec<u8>,
 }
 impl Decoder {
     pub(super) async fn deliver_udp(
@@ -2792,51 +2794,54 @@ impl Decoder {
 
     /// Reads at most one bounded frame; DATA boundaries are not record boundaries.
     pub fn next(&mut self, input: &mut impl Buf) -> Result<Option<Decoded>> {
-        loop {
-            let need = if self.partial.len() < HEADER_BYTES {
-                HEADER_BYTES
-            } else {
-                let len =
-                    u32::from_be_bytes(self.partial[..4].try_into().expect("header")) as usize;
-                ensure!(
-                    (10..=PAYLOAD).contains(&len),
-                    "invalid return-stream frame length"
-                );
-                HEADER_BYTES + len
-            };
-            let count = (need - self.partial.len()).min(input.remaining());
-            if count > 0 {
-                self.partial.put((&mut *input).take(count));
-            }
-            if self.partial.len() < need {
-                return Ok(None);
-            }
-            if need == HEADER_BYTES {
-                continue;
-            }
-            let header = &self.partial[..HEADER_BYTES];
-            let payload = &self.partial[HEADER_BYTES..];
-            let flow = u32::from_be_bytes(header[4..8].try_into()?);
-            let Some(stream_id) = stream::stream_id(flow).filter(|_| !stream::is_ack_flow(flow))
-            else {
-                anyhow::bail!("invalid return-stream flow");
-            };
-            let Some(frame @ stream::Frame::Data { .. }) = stream::Frame::decode(payload) else {
-                anyhow::bail!("invalid return-stream TCP data frame");
-            };
-            let decoded = Decoded {
-                stream_id,
-                frame,
-                payload_len: payload.len(),
-                #[cfg(test)]
-                record_id: u64::from_be_bytes(header[8..16].try_into()?),
-            };
-            self.partial.clear();
-            return Ok(Some(decoded));
+        let n = (self.header.len() - self.filled).min(input.remaining());
+        input.copy_to_slice(&mut self.header[self.filled..self.filled + n]);
+        self.filled += n;
+        if self.filled < HEADER_BYTES {
+            return Ok(None);
         }
+        let payload_len = u32::from_be_bytes(self.header[..4].try_into()?) as usize;
+        ensure!(
+            (stream::DATA_HEADER..=PAYLOAD).contains(&payload_len),
+            "invalid return-stream frame length"
+        );
+        if self.filled < self.header.len() {
+            return Ok(None);
+        }
+
+        // Accumulate across arbitrary H3 splits in the allocation handed to
+        // the stream receiver. Leave bytes of the following record untouched.
+        let body_len = payload_len - stream::DATA_HEADER;
+        let count = (body_len - self.body.len()).min(input.remaining());
+        if count != 0 {
+            if self.body.is_empty() {
+                self.body.reserve_exact(body_len);
+            }
+            self.body.put(input.take(count));
+        }
+        if self.body.len() < body_len {
+            return Ok(None);
+        }
+        let flow = u32::from_be_bytes(self.header[4..8].try_into()?);
+        let Some(stream_id) = stream::stream_id(flow).filter(|_| !stream::is_ack_flow(flow)) else {
+            anyhow::bail!("invalid return-stream flow");
+        };
+        let frame = stream::Frame::decode_data(
+            &self.header[HEADER_BYTES..],
+            std::mem::take(&mut self.body),
+        )
+        .context("invalid return-stream TCP data frame")?;
+        self.filled = 0;
+        Ok(Some(Decoded {
+            stream_id,
+            frame,
+            payload_len,
+            #[cfg(test)]
+            record_id: u64::from_be_bytes(self.header[8..16].try_into()?),
+        }))
     }
     pub fn finish(&self) -> Result<()> {
-        ensure!(self.partial.is_empty(), "truncated return-stream frame");
+        ensure!(self.filled == 0, "truncated return-stream frame");
         Ok(())
     }
 }
@@ -4732,6 +4737,30 @@ mod tests {
         assert!(!writer.reachable.load(Ordering::Acquire));
         writer.set_reachable(true);
         assert!(!writer.reachable.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn split_body_moves_to_receiver_and_preserves_following_empty_fin() {
+        let mut frame = encoded();
+        let mut decoder = Decoder::default();
+        let mut start = frame.split_to(HEADER_BYTES + stream::DATA_HEADER + 1);
+        assert!(decoder.next(&mut start).unwrap().is_none());
+        let body = decoder.body.as_ptr();
+        let mut fin = encoded()[..HEADER_BYTES + stream::DATA_HEADER].to_vec();
+        fin[..4].copy_from_slice(&(stream::DATA_HEADER as u32).to_be_bytes());
+        let mut rest = frame.chain(Bytes::from(fin));
+        let first = decoder.next(&mut rest).unwrap().unwrap();
+        let stream::Frame::Data { data, .. } = first.frame else {
+            panic!()
+        };
+        assert_eq!(data.as_ptr(), body);
+        assert_eq!(data.len(), stream::RELIABLE_SEGMENT);
+        let last = decoder.next(&mut rest).unwrap().unwrap();
+        assert!(
+            matches!(last.frame, stream::Frame::Data { fin: true, data, .. } if data.is_empty())
+        );
+        assert!(!rest.has_remaining());
+        decoder.finish().unwrap();
     }
 
     #[test]

@@ -25,7 +25,7 @@ pub const ACK_FLAG: u32 = 1 << 29;
 // Bit 28 marks an addressed TCP stream; bit 27 identifies UDP associations.
 // Keep the addressed bit in stream IDs while excluding the association bit.
 pub const MAX_STREAM_ID: u32 = ((1 << 27) - 1) | (1 << 28);
-const DATA_HEADER: usize = 10;
+pub(crate) const DATA_HEADER: usize = 10;
 pub const MAX_SEGMENT: usize = MAX_PAYLOAD - DATA_HEADER;
 /// Negotiated reliable carriers may amortize framing over larger chunks.
 pub(crate) const RELIABLE_SEGMENT: usize = 32 * 1024;
@@ -113,14 +113,21 @@ pub enum Frame {
     Ack(Ack),
     Reset,
 }
+/// Start a DATA frame in its final record buffer. The retransmit ring may
+/// have two disjoint slices, so append the body directly after this prefix.
+fn data_prefix(offset: u64, fin: bool, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(DATA_HEADER + len);
+    out.extend([DATA, if fin { FIN_BIT } else { 0 }]);
+    out.extend(offset.to_be_bytes());
+    out
+}
+
 impl Frame {
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Frame::Data { offset, fin, data } => {
-                let mut out = Vec::with_capacity(DATA_HEADER + data.len());
-                out.extend([DATA, if *fin { FIN_BIT } else { 0 }]);
-                out.extend(offset.to_be_bytes());
-                out.extend(data);
+                let mut out = data_prefix(*offset, *fin, data.len());
+                out.extend_from_slice(data);
                 out
             }
             Frame::Ack(ack) => {
@@ -140,6 +147,20 @@ impl Frame {
         }
     }
 
+    /// Native streams already own the body. Datagram decoding passes a slice.
+    pub(crate) fn decode_data(header: &[u8], body: impl Into<Vec<u8>>) -> Option<Self> {
+        if header.len() != DATA_HEADER || header[0] != DATA || header[1] & !FIN_BIT != 0 {
+            return None;
+        }
+        let offset = u64::from_be_bytes(header[2..].try_into().ok()?);
+        let data = body.into();
+        (offset.checked_add(data.len() as u64)? < MAX_OFFSET).then_some(Frame::Data {
+            offset,
+            fin: header[1] & FIN_BIT != 0,
+            data,
+        })
+    }
+
     pub fn decode(b: &[u8]) -> Option<Self> {
         let u64_at = |i: usize| Some(u64::from_be_bytes(b.get(i..i + 8)?.try_into().ok()?));
         let u32_at = |i: usize| {
@@ -148,14 +169,9 @@ impl Frame {
             )))
         };
         match *b.first()? {
-            DATA if b.len() >= DATA_HEADER && b[1] & !FIN_BIT == 0 => {
-                let offset = u64_at(2)?;
-                let data = b[DATA_HEADER..].to_vec();
-                (offset.checked_add(data.len() as u64)? < MAX_OFFSET).then_some(Frame::Data {
-                    offset,
-                    fin: b[1] & FIN_BIT != 0,
-                    data,
-                })
+            DATA => {
+                let (header, body) = b.split_at_checked(DATA_HEADER)?;
+                Self::decode_data(header, body)
             }
             ACK if b.len() >= ACK_HEADER => {
                 let count = usize::from(b[25]);
@@ -447,7 +463,8 @@ pub struct Sender {
 
 /// A frame chosen for transmission, with the identity a local drop reports.
 pub struct Transmit {
-    pub frame: Frame,
+    /// Encoded DATA frame, ready for the outgoing record queue.
+    pub payload: Vec<u8>,
     pub start: u64,
     pub transmission: u32,
     /// The network send round. Local requeues and extra copies share it.
@@ -463,6 +480,13 @@ pub struct Transmit {
     pub avoid_path: Option<u8>,
     /// Bitmask of paths already tried for this segment across network retries.
     pub avoid_mask: u8,
+}
+
+#[cfg(test)]
+impl Transmit {
+    pub(crate) fn decoded(&self) -> Frame {
+        Frame::decode(&self.payload).expect("valid transmitted frame")
+    }
 }
 
 impl Sender {
@@ -654,12 +678,12 @@ impl Sender {
         let from = (start - self.base) as usize;
         let to = (data_end - self.base) as usize;
         let (head, tail) = self.buffer.as_slices();
-        let mut data = Vec::with_capacity(to - from);
+        let mut payload = data_prefix(start, fin, to - from);
         if from < head.len() {
-            data.extend_from_slice(&head[from..to.min(head.len())]);
+            payload.extend_from_slice(&head[from..to.min(head.len())]);
         }
         if to > head.len() {
-            data.extend_from_slice(&tail[from.saturating_sub(head.len())..to - head.len()]);
+            payload.extend_from_slice(&tail[from.saturating_sub(head.len())..to - head.len()]);
         }
         if self.segments.is_empty() {
             // Failure detection measures from the first send into an empty flight.
@@ -730,11 +754,7 @@ impl Sender {
             (None, 0)
         };
         Transmit {
-            frame: Frame::Data {
-                offset: start,
-                fin,
-                data,
-            },
+            payload,
             start,
             transmission,
             network_attempt: segment.network_transmissions,
@@ -877,11 +897,7 @@ impl Sender {
             self.probe_at = Some(now);
             self.last_progress.get_or_insert(now);
             return Some(Transmit {
-                frame: Frame::Data {
-                    offset: self.next,
-                    fin: false,
-                    data: Vec::new(),
-                },
+                payload: data_prefix(self.next, false, 0),
                 start: self.next,
                 transmission: 0,
                 network_attempt: 0,
@@ -1955,6 +1971,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wrapped_retransmit_ring_encodes_both_slices_and_fin_once() {
+        let mut sender = Sender::new(false);
+        let now = Instant::now();
+        sender.buffer.reserve_exact(16);
+        let prefix = sender.buffer.capacity() - 3;
+        sender.push(&vec![0; prefix]);
+        let sent = sender.poll_transmit(now).unwrap();
+        sender.admitted(sent.start, sent.transmission, 0, INITIAL_RTT, now);
+        sender.push(b"abc");
+        sender
+            .on_ack(
+                &Ack {
+                    cumulative: prefix as u64,
+                    limit: INITIAL_WINDOW,
+                    ..Ack::default()
+                },
+                now,
+            )
+            .unwrap();
+        sender.push(b"def");
+        sender.finish();
+        assert!(!sender.buffer.as_slices().1.is_empty());
+        let packet = sender.poll_transmit(now).unwrap();
+        assert_eq!(
+            packet.decoded(),
+            Frame::Data {
+                offset: prefix as u64,
+                fin: true,
+                data: b"abcdef".to_vec(),
+            }
+        );
+        assert!(sender.locally_dropped(packet.start, packet.transmission));
+        assert_eq!(sender.poll_transmit(now).unwrap().payload, packet.payload);
+    }
+
+    #[test]
     fn reliable_chunks_do_not_raise_the_datagram_segment_bound() {
         let now = Instant::now();
         let mut reliable = Sender::new(false);
@@ -1965,12 +2017,14 @@ mod tests {
         let Frame::Data { data: large, .. } = reliable
             .poll_transmit_reliable(now, usize::MAX)
             .unwrap()
-            .frame
+            .decoded()
         else {
             panic!("expected data")
         };
-        let Frame::Data { data: small, .. } =
-            datagram.poll_transmit_sized(now, usize::MAX).unwrap().frame
+        let Frame::Data { data: small, .. } = datagram
+            .poll_transmit_sized(now, usize::MAX)
+            .unwrap()
+            .decoded()
         else {
             panic!("expected data")
         };
@@ -2102,7 +2156,7 @@ mod tests {
         if let Some(probe) =
             sender.poll_transmit_reliable(later + Duration::from_millis(300), RELIABLE_PAYLOAD)
         {
-            assert!(is_ack_request(&probe.frame.encode()));
+            assert!(is_ack_request(&probe.payload));
             assert!(!probe.retransmission);
         }
         assert!(
@@ -2178,7 +2232,9 @@ mod tests {
         let probe = sender
             .poll_transmit_reliable(later, RELIABLE_PAYLOAD)
             .expect("a native flight still needs end-to-end ACK recovery");
-        assert!(matches!(probe.frame, Frame::Data { fin: false, ref data, .. } if data.is_empty()));
+        assert!(
+            matches!(probe.decoded(), Frame::Data { fin: false, ref data, .. } if data.is_empty())
+        );
         assert!(!probe.retransmission);
         assert_eq!(probe.transmission, 0);
     }
@@ -2260,27 +2316,27 @@ mod tests {
                 sender.admitted(t.start, t.transmission, 0, INITIAL_RTT, now);
                 old.push(t);
             }
-            assert!(old.iter().any(|t| t.frame.encode().len() == 1400));
+            assert!(old.iter().any(|t| t.payload.len() == 1400));
             for t in &old {
                 sender.mark_lost(t.start);
             }
             let later = now + Duration::from_millis(10);
             let mut ready = Vec::new();
             let first = sender.poll_transmit_sized(later, 700).unwrap();
-            assert!(first.frame.encode().len() <= 700);
+            assert!(first.payload.len() <= 700);
             let current = sender.segments[&first.start].transmissions;
             // A send/drop callback for the old large record cannot replace
             // the split child's current timer or declare that child lost.
             sender.admitted(old[0].start, old[0].transmission, 1, INITIAL_RTT, later);
             assert!(!sender.locally_dropped(old[0].start, old[0].transmission));
             assert_eq!(sender.segments[&first.start].transmissions, current);
-            if let Frame::Data { offset, fin, data } = first.frame {
+            if let Frame::Data { offset, fin, data } = first.decoded() {
                 ready.extend(receiver.on_data(offset, fin, data, later).unwrap());
             }
             if deliver_old {
                 // The old large record may arrive after its smaller repair.
                 for t in old.iter().rev() {
-                    if let Frame::Data { offset, fin, data } = &t.frame {
+                    if let Frame::Data { offset, fin, data } = &t.decoded() {
                         ready.extend(
                             receiver
                                 .on_data(*offset, *fin, data.clone(), later)
@@ -2290,9 +2346,9 @@ mod tests {
                 }
             }
             while let Some(t) = sender.poll_transmit_sized(later, 700) {
-                assert!(t.frame.encode().len() <= 700);
+                assert!(t.payload.len() <= 700);
                 sender.admitted(t.start, t.transmission, 1, INITIAL_RTT, later);
-                if let Frame::Data { offset, fin, data } = t.frame {
+                if let Frame::Data { offset, fin, data } = t.decoded() {
                     ready.extend(receiver.on_data(offset, fin, data, later).unwrap());
                 }
             }
@@ -3414,7 +3470,7 @@ mod tests {
                 } else {
                     40
                 };
-                forward.push((now + Duration::from_millis(delay), t.frame.clone()));
+                forward.push((now + Duration::from_millis(delay), t.decoded()));
             }
             if sender.next_deadline(now).is_some_and(|at| now >= at) && sender.on_timeout(now) {
                 stats.probe_timeouts += 1;
@@ -3473,13 +3529,13 @@ mod tests {
         let t0 = Instant::now();
         let mut sender = Sender::new(true);
         let first = sender.poll_transmit(t0).expect("open");
-        assert_eq!(data(&first.frame), (0, false, Vec::new()));
+        assert_eq!(data(&first.decoded()), (0, false, Vec::new()));
         assert!(sender.poll_transmit(t0).is_none());
         // The open was lost; the probe timeout repeats it.
         let deadline = sender.next_deadline(t0).expect("open timer");
         assert!(sender.on_timeout(deadline));
         let again = sender.poll_transmit(deadline).expect("open repeated");
-        assert_eq!(data(&again.frame), (0, false, Vec::new()));
+        assert_eq!(data(&again.decoded()), (0, false, Vec::new()));
         let mut receiver = Receiver::default();
         assert!(
             receiver
@@ -3497,8 +3553,8 @@ mod tests {
         );
         sender.finish();
         let fin = sender.poll_transmit(deadline).unwrap();
-        assert_eq!(data(&fin.frame), (0, true, Vec::new()));
-        let (offset, fin_flag, bytes) = data(&fin.frame);
+        assert_eq!(data(&fin.decoded()), (0, true, Vec::new()));
+        let (offset, fin_flag, bytes) = data(&fin.decoded());
         receiver.on_data(offset, fin_flag, bytes, deadline).unwrap();
         assert!(receiver.fin_received() && receiver.finished());
         let ack = receiver.take_ack(deadline, INITIAL_WINDOW).unwrap();
@@ -3515,7 +3571,7 @@ mod tests {
         let mut receiver = Receiver::default();
         let mut sent = 0;
         while let Some(t) = sender.poll_transmit(t0) {
-            let (offset, fin, bytes) = data(&t.frame);
+            let (offset, fin, bytes) = data(&t.decoded());
             sent += bytes.len() as u64;
             receiver.on_data(offset, fin, bytes, t0).unwrap();
         }
@@ -3533,9 +3589,9 @@ mod tests {
         let deadline = sender.next_deadline(t0).expect("window probe timer");
         assert!(sender.on_timeout(deadline));
         let probe = sender.poll_transmit(deadline).unwrap();
-        assert_eq!(data(&probe.frame), (INITIAL_WINDOW, false, Vec::new()));
+        assert_eq!(data(&probe.decoded()), (INITIAL_WINDOW, false, Vec::new()));
         receiver.consumed(INITIAL_WINDOW, INITIAL_WINDOW);
-        let (offset, fin, bytes) = data(&probe.frame);
+        let (offset, fin, bytes) = data(&probe.decoded());
         receiver.on_data(offset, fin, bytes, deadline).unwrap();
         let ack = receiver.take_ack(deadline, INITIAL_WINDOW).unwrap();
         assert_eq!(ack.limit, 2 * INITIAL_WINDOW);
@@ -3555,7 +3611,7 @@ mod tests {
         let mut receiver = Receiver::default();
         let at = t0 + Duration::from_millis(20);
         for t in segments.iter().skip(1) {
-            let (offset, fin, bytes) = data(&t.frame);
+            let (offset, fin, bytes) = data(&t.decoded());
             receiver.on_data(offset, fin, bytes, at).unwrap();
         }
         let ack = receiver.take_ack(at + ACK_DELAY, INITIAL_WINDOW).unwrap();
@@ -3572,13 +3628,13 @@ mod tests {
         sender.on_timeout(deadline);
         let repair = sender.poll_transmit(deadline).unwrap();
         assert!(repair.retransmission);
-        assert_eq!(data(&repair.frame).0, 0);
+        assert_eq!(data(&repair.decoded()).0, 0);
         assert!(
             sender.poll_transmit(deadline).is_none(),
             "acknowledged ranges stay acknowledged"
         );
         // A duplicate report widens the reorder threshold.
-        let (offset, fin, bytes) = data(&segments[0].frame);
+        let (offset, fin, bytes) = data(&segments[0].decoded());
         receiver
             .on_data(offset, fin, bytes.clone(), deadline)
             .unwrap();
@@ -3705,7 +3761,7 @@ mod tests {
         let at = t0 + Duration::from_millis(20);
         // Every even segment is lost: one hole below each received segment.
         for t in segments.iter().skip(1).step_by(2) {
-            let (offset, fin, bytes) = data(&t.frame);
+            let (offset, fin, bytes) = data(&t.decoded());
             receiver.on_data(offset, fin, bytes, at).unwrap();
         }
         let ack = receiver.take_ack(at + ACK_DELAY, INITIAL_WINDOW).unwrap();
@@ -3724,7 +3780,7 @@ mod tests {
         sender.on_timeout(deadline);
         let mut repaired = Vec::new();
         while let Some(t) = sender.poll_transmit(deadline) {
-            repaired.push(data(&t.frame).0 / MAX_SEGMENT as u64);
+            repaired.push(data(&t.decoded()).0 / MAX_SEGMENT as u64);
         }
         // The oldest received data was carried by earlier acknowledgments in a
         // real flow; here it stays unreported and may repeat. Nothing in the
@@ -3738,7 +3794,7 @@ mod tests {
 
         // A repair of an old hole is the most recent arrival and is described
         // although more than one frame of newer ranges lies above it.
-        let (offset, fin, bytes) = data(&segments[2].frame);
+        let (offset, fin, bytes) = data(&segments[2].decoded());
         receiver.on_data(offset, fin, bytes, deadline).unwrap();
         let ack = receiver
             .take_ack(deadline + ACK_DELAY, INITIAL_WINDOW)
@@ -4027,7 +4083,7 @@ mod tests {
         // Sibling path 2 delivers seg1 while seg0 remains stuck on path 1.
         let ack_at = t0 + Duration::from_millis(110);
         let seg1_end = seg1.start
-            + match &seg1.frame {
+            + match &seg1.decoded() {
                 Frame::Data { data, .. } => data.len() as u64,
                 _ => unreachable!(),
             };
@@ -4064,7 +4120,7 @@ mod tests {
 
         // Admitting the rescue copy registers expected duplicate bytes so the
         // eventual late arrival from path 1 is not misclassified as spurious.
-        let seg0_len = match &seg0.frame {
+        let seg0_len = match &seg0.decoded() {
             Frame::Data { data, .. } => data.len() as u64,
             _ => unreachable!(),
         };
@@ -4117,7 +4173,7 @@ mod tests {
             t0 + Duration::from_millis(1),
             Arc::new(AtomicBool::new(true)),
         );
-        let seg1_end = match &seg1.frame {
+        let seg1_end = match &seg1.decoded() {
             Frame::Data { data, .. } => seg1.start + data.len() as u64,
             _ => unreachable!(),
         };
