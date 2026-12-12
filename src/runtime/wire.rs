@@ -22,10 +22,91 @@ const BLOCK_WINDOW: u64 = 256;
 const MESSAGE_WINDOW: u64 = 8192;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Record {
+pub struct Record<P = Vec<u8>> {
     pub flow: u32,
     pub id: u64,
-    pub payload: Vec<u8>,
+    pub payload: P,
+}
+
+pub(crate) const NATIVE_HEADER: usize = 16;
+
+/// The queue sees the logical payload only. Large DATA frames can only
+/// travel on a reliable stream, so leave space for its envelope at creation.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SendPayload {
+    bytes: Vec<u8>,
+    start: usize,
+}
+
+impl SendPayload {
+    pub(crate) fn data(len: usize, write: impl FnOnce(&mut Vec<u8>)) -> Self {
+        let start = if len > super::MAX_STREAM_PAYLOAD {
+            NATIVE_HEADER
+        } else {
+            0
+        };
+        let mut bytes = Vec::with_capacity(start + len);
+        bytes.resize(start, 0);
+        write(&mut bytes);
+        debug_assert_eq!(bytes.len(), start + len);
+        Self { bytes, start }
+    }
+
+    pub fn into_vec(mut self) -> Vec<u8> {
+        if self.start != 0 {
+            self.bytes.drain(..self.start);
+        }
+        self.bytes
+    }
+}
+
+impl From<Vec<u8>> for SendPayload {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self { bytes, start: 0 }
+    }
+}
+
+impl std::ops::Deref for SendPayload {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes[self.start..]
+    }
+}
+
+impl From<Record> for Record<SendPayload> {
+    fn from(record: Record) -> Self {
+        Self {
+            flow: record.flow,
+            id: record.id,
+            payload: record.payload.into(),
+        }
+    }
+}
+
+impl Record<SendPayload> {
+    pub(crate) fn into_datagram(self) -> Record {
+        Record {
+            flow: self.flow,
+            id: self.id,
+            payload: self.payload.into_vec(),
+        }
+    }
+
+    pub(crate) fn into_native(self) -> Bytes {
+        let len = self.payload.len();
+        let SendPayload { mut bytes, start } = self.payload;
+        // Short tails and FIN can use either carrier. Make space only
+        // when the scheduler actually selects the reliable stream.
+        if start == 0 {
+            bytes.reserve_exact(NATIVE_HEADER);
+            bytes.resize(len + NATIVE_HEADER, 0);
+            bytes.copy_within(..len, NATIVE_HEADER);
+        }
+        bytes[..4].copy_from_slice(&(len as u32).to_be_bytes());
+        bytes[4..8].copy_from_slice(&self.flow.to_be_bytes());
+        bytes[8..NATIVE_HEADER].copy_from_slice(&self.id.to_be_bytes());
+        bytes.into()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

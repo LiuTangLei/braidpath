@@ -3,7 +3,7 @@
 //! Bulk stream DATA (including FIN) can use these lanes in both directions.
 //! Acknowledgments and resets travel as datagrams. Offsets and stream credit
 //! remain authoritative, including recovery after a path disappears.
-use super::{OutPath, QueuedRecord, outbound, stream};
+use super::{OutPath, QueuedRecord, outbound, stream, wire::NATIVE_HEADER as HEADER_BYTES};
 use anyhow::{Context, Result, ensure};
 use bytes::{Buf, BufMut, Bytes};
 use std::{
@@ -128,7 +128,6 @@ pub(super) fn udp_order(order: Vec<usize>, paths: &[OutPath], target_ms: u64) ->
 }
 
 pub(super) const PAYLOAD: usize = stream::RELIABLE_PAYLOAD;
-const HEADER_BYTES: usize = 16;
 // A native record spans multiple QUIC packets. Pay the same conservative
 // per-packet allowance as datagrams, including when operator caps are low.
 const PACKET_ALLOWANCE: usize = 80;
@@ -1538,19 +1537,16 @@ pub(super) fn enqueue(item: QueuedRecord, queue: &mut outbound::Queue) {
         created,
         hold,
     } = item;
-    let mut encoded = Vec::with_capacity(HEADER_BYTES + record.payload.len());
-    encoded.extend((record.payload.len() as u32).to_be_bytes());
-    encoded.extend(record.flow.to_be_bytes());
-    encoded.extend(record.id.to_be_bytes());
-    encoded.extend(record.payload);
+    let flow = record.flow;
+    let id = record.id;
     // Queue rejection drops the unadmitted hold; the stream retains its bytes
     // and retries through the normal bounded producer backpressure.
     let _ = queue.push(outbound::Pending {
         game_datagram: false,
-        data: encoded.into(),
+        data: record.into_native(),
         created,
-        flow: Some(record.flow),
-        record_id: Some(record.id),
+        flow: Some(flow),
+        record_id: Some(id),
         block: None,
         small: false,
         hold,
@@ -4672,27 +4668,52 @@ mod tests {
     }
 
     fn encoded() -> Bytes {
-        let payload = stream::Frame::Data {
-            offset: 345,
-            fin: true,
-            data: vec![7; 32 * 1024],
-        }
-        .encode();
+        let mut sender = stream::Sender::new(false);
+        sender.push(&[0; 345]);
+        sender.poll_transmit(Instant::now()).unwrap();
+        sender.push_owned(vec![7; stream::RELIABLE_SEGMENT]);
+        sender.finish();
+        let sent = sender
+            .poll_transmit_reliable(Instant::now(), PAYLOAD)
+            .unwrap();
+        let ptr = sent.payload.as_ptr();
         let mut queue = outbound::Queue::default();
         enqueue(
             QueuedRecord {
                 record: Record {
                     flow: stream::data_flow(17),
                     id: 42,
-                    payload,
+                    payload: sent.payload,
                 },
                 created: Instant::now(),
                 hold: None,
             },
             &mut queue,
         );
-        queue.pop(false).unwrap().data
+        let data = queue.pop(false).unwrap().data;
+        assert_eq!(ptr, data[HEADER_BYTES..].as_ptr());
+        data
     }
+    #[test]
+    fn native_envelope_keeps_the_bulk_allocation_and_exact_data_offsets() {
+        let mut bulk = encoded();
+        let mut decoder = Decoder::default();
+        let record = decoder.next(&mut bulk).unwrap().unwrap();
+        assert_eq!(record.record_id, 42);
+        assert_eq!(record.stream_id, 17);
+        assert_eq!(record.payload_len, PAYLOAD);
+        assert_eq!(
+            record.frame,
+            stream::Frame::Data {
+                offset: 345,
+                fin: true,
+                data: vec![7; stream::RELIABLE_SEGMENT],
+            }
+        );
+        assert!(bulk.is_empty());
+        decoder.finish().unwrap();
+    }
+
     #[test]
     fn one_native_frame_fits_even_the_minimum_operator_rate() {
         let mut cap = outbound::Pacer::for_sender(64_000, BURST);

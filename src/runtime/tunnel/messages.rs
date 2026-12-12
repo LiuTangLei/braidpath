@@ -14,7 +14,9 @@ const ACTIVE_LIMIT: usize = 64;
 const BYTE_LIMIT: usize = ACTIVE_LIMIT * MAX_MESSAGE;
 const WINDOW: u64 = 8192;
 
-pub(crate) fn metadata(record: &Record) -> Option<trace::MessageKey> {
+pub(crate) fn metadata(
+    record: &Record<impl std::ops::Deref<Target = [u8]>>,
+) -> Option<trace::MessageKey> {
     let b = &record.payload;
     if record.flow & FLAG == 0 || b.len() < HEADER {
         return None;
@@ -500,7 +502,8 @@ mod integration_tests {
                                 flow: 2,
                                 id: id as u64,
                                 payload: vec![0],
-                            },
+                            }
+                            .into(),
                             created: now,
                             hold: None,
                         })
@@ -523,7 +526,7 @@ mod integration_tests {
                         let mut reassembly = Reassembly::new(MAX_MESSAGE, Duration::from_secs(1));
                         let result = fragments
                             .into_iter()
-                            .filter_map(|r| reassembly.receive(r, now))
+                            .filter_map(|r| reassembly.receive(r.into_datagram(), now))
                             .collect::<Vec<_>>();
                         assert_eq!(result.len(), 1);
                         assert_eq!(result[0].0.payload, vec![7; size]);

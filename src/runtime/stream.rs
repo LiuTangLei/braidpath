@@ -9,7 +9,7 @@
 //!
 //! Sequence space equals byte offsets, plus one virtual byte at the final size
 //! for FIN. This module performs no I/O; callers supply the clock.
-use super::{MAX_PATHS, MAX_PAYLOAD};
+use super::{MAX_PATHS, MAX_PAYLOAD, wire::SendPayload};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -115,18 +115,17 @@ pub enum Frame {
 }
 /// Start a DATA frame in its final record buffer. Append the retained
 /// slices directly after this prefix, even for a resegmented repair.
-fn data_prefix(offset: u64, fin: bool, len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(DATA_HEADER + len);
+fn data_prefix(out: &mut Vec<u8>, offset: u64, fin: bool) {
     out.extend([DATA, if fin { FIN_BIT } else { 0 }]);
     out.extend(offset.to_be_bytes());
-    out
 }
 
 impl Frame {
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Frame::Data { offset, fin, data } => {
-                let mut out = data_prefix(*offset, *fin, data.len());
+                let mut out = Vec::with_capacity(DATA_HEADER + data.len());
+                data_prefix(&mut out, *offset, *fin);
                 out.extend_from_slice(data);
                 out
             }
@@ -477,7 +476,7 @@ pub struct Sender {
 /// A frame chosen for transmission, with the identity a local drop reports.
 pub struct Transmit {
     /// Encoded DATA frame, ready for the outgoing record queue.
-    pub payload: Vec<u8>,
+    pub payload: SendPayload,
     pub start: u64,
     pub transmission: u32,
     /// The network send round. Local requeues and extra copies share it.
@@ -706,20 +705,21 @@ impl Sender {
     fn send_segment(&mut self, start: u64, end: u64, now: Instant, probe: bool) -> Transmit {
         let fin = self.fin.is_some_and(|f| end == f + 1);
         let data_end = if fin { end - 1 } else { end };
-        let mut payload = data_prefix(start, fin, (data_end - start) as usize);
-        let first = self.buffer.partition_point(|block| block.end() <= start);
-        for block in self.buffer.range(first..) {
-            if block.start >= data_end {
-                break;
+        let payload = SendPayload::data(DATA_HEADER + (data_end - start) as usize, |payload| {
+            data_prefix(payload, start, fin);
+            let first = self.buffer.partition_point(|block| block.end() <= start);
+            for block in self.buffer.range(first..) {
+                if block.start >= data_end {
+                    break;
+                }
+                let from = start.saturating_sub(block.start) as usize;
+                let to = (data_end.min(block.end()) - block.start) as usize;
+                payload.extend_from_slice(&block.bytes[from..to]);
+                if block.end() >= data_end {
+                    break;
+                }
             }
-            let from = start.saturating_sub(block.start) as usize;
-            let to = (data_end.min(block.end()) - block.start) as usize;
-            payload.extend_from_slice(&block.bytes[from..to]);
-            if block.end() >= data_end {
-                break;
-            }
-        }
-        debug_assert_eq!(payload.len(), DATA_HEADER + (data_end - start) as usize);
+        });
         if self.segments.is_empty() {
             // Failure detection measures from the first send into an empty flight.
             self.last_progress = Some(now);
@@ -932,7 +932,7 @@ impl Sender {
             self.probe_at = Some(now);
             self.last_progress.get_or_insert(now);
             return Some(Transmit {
-                payload: data_prefix(self.next, false, 0),
+                payload: SendPayload::data(DATA_HEADER, |out| data_prefix(out, self.next, false)),
                 start: self.next,
                 transmission: 0,
                 network_attempt: 0,

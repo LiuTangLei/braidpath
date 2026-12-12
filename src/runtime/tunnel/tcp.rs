@@ -545,7 +545,7 @@ impl Out<'_> {
     fn enqueue(
         &mut self,
         flow: u32,
-        payload: Vec<u8>,
+        payload: impl Into<super::wire::SendPayload>,
         hold: Option<Arc<super::outbound::Hold>>,
     ) -> bool {
         self.enqueue_at(flow, payload, hold, Instant::now())
@@ -553,7 +553,7 @@ impl Out<'_> {
     fn enqueue_at(
         &mut self,
         flow: u32,
-        payload: Vec<u8>,
+        payload: impl Into<super::wire::SendPayload>,
         hold: Option<Arc<super::outbound::Hold>>,
         created: Instant,
     ) -> bool {
@@ -567,7 +567,11 @@ impl Out<'_> {
             } else {
                 self.tx
             },
-            Record { flow, id, payload },
+            Record {
+                flow,
+                id,
+                payload: payload.into(),
+            },
             created,
             self.scope,
             self.small_threshold,
@@ -2748,8 +2752,8 @@ mod tests {
         let game_rx = game_rx.as_mut().unwrap();
         assert_eq!(game_rx.len(), 2);
         let mut assembly = super::super::messages::Reassembly::new(4096, Duration::from_secs(1));
-        let first = game_rx.try_recv().unwrap().record;
-        let second = game_rx.try_recv().unwrap().record;
+        let first = game_rx.try_recv().unwrap().record.into_datagram();
+        let second = game_rx.try_recv().unwrap().record.into_datagram();
         assert_eq!(first.id, before + 1);
         assert_eq!(second.id, before + 2);
         assert!(assembly.receive(first, Instant::now()).is_none());
@@ -3625,7 +3629,8 @@ mod tests {
                 flow: 0,
                 id: 0,
                 payload: Vec::new(),
-            },
+            }
+            .into(),
             created: Instant::now(),
             hold: None,
         })

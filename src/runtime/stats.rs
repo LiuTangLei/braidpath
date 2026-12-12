@@ -1189,7 +1189,7 @@ impl Scope {
     pub fn trace_record(
         &self,
         stage: trace::Stage,
-        record: &wire::Record,
+        record: &wire::Record<impl std::ops::Deref<Target = [u8]>>,
         path: Option<trace::PathKey>,
         reason: Option<trace::Reason>,
     ) {

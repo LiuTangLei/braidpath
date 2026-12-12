@@ -447,14 +447,15 @@ async fn interactive_data_bypasses_a_full_native_response_body_queue() {
                     data: vec![8; stream::RELIABLE_SEGMENT],
                 }
                 .encode(),
-            },
+            }
+            .into(),
             created: Instant::now(),
             hold: None,
         })
         .unwrap();
     }
     tx.try_send(QueuedRecord {
-        record: record.clone(),
+        record: record.clone().into(),
         created: Instant::now(),
         hold: Some(hold),
     })
@@ -513,7 +514,8 @@ async fn native_return_avoids_an_open_but_unresponsive_path_and_reuses_it_after_
                         data: vec![7; 64],
                     }
                     .encode(),
-                },
+                }
+                .into(),
                 created: Instant::now(),
                 hold: None,
             },
@@ -628,7 +630,7 @@ async fn game_udp_reaches_quinn_before_a_full_tcp_input_fifo_and_both_lanes_clos
         let mut record = tcp.clone();
         record.id = id as u64;
         tx.try_send(QueuedRecord {
-            record,
+            record: record.into(),
             created: Instant::now(),
             hold: None,
         })
@@ -644,7 +646,7 @@ async fn game_udp_reaches_quinn_before_a_full_tcp_input_fifo_and_both_lanes_clos
     let game_tx = game_tx.unwrap();
     game_tx
         .try_send(QueuedRecord {
-            record: game,
+            record: game.into(),
             created: Instant::now() + Duration::from_secs(30),
             hold: None,
         })
@@ -722,7 +724,7 @@ async fn mixed_game_and_control_pass_a_busy_native_writer_and_tcp_resumes() {
     let control_encoded = control.encode().unwrap();
     for record in [bulk, control] {
         tx.try_send(QueuedRecord {
-            record,
+            record: record.into(),
             created: Instant::now(),
             hold: None,
         })
@@ -731,7 +733,7 @@ async fn mixed_game_and_control_pass_a_busy_native_writer_and_tcp_resumes() {
     let game_tx = game_tx.unwrap();
     game_tx
         .try_send(QueuedRecord {
-            record: game,
+            record: game.into(),
             created: Instant::now() + Duration::from_secs(5),
             hold: None,
         })
@@ -909,7 +911,7 @@ async fn full_input_turn_services_old_records(expires: bool, settle: bool) {
         ADMISSION_CLOCK_FIXED.with(|clock| clock.set(Some(created + Duration::from_millis(1001))));
     }
     tx.try_send(QueuedRecord {
-        record: record(64),
+        record: record(64).into(),
         created,
         hold: None,
     })
@@ -1046,7 +1048,7 @@ async fn full_input_turn_with_blocked_group(new_flow: u32) {
         input.payload.resize(128, 0);
     }
     tx.try_send(QueuedRecord {
-        record: input,
+        record: input.into(),
         created: Instant::now(),
         hold: None,
     })
@@ -1514,7 +1516,7 @@ async fn small_network_probe_keeps_timely_path_preference() {
     sender.on_timeout(deadline);
     let probe = sender.poll_transmit(deadline).unwrap();
     assert!(probe.tail_probe && !probe.local_retry);
-    let data = Bytes::from(probe.payload);
+    let data = Bytes::from(probe.payload.into_vec());
     let pending = outbound::Pending {
         game_datagram: false,
         hold: Some(gauge.hold(
@@ -1582,7 +1584,7 @@ async fn reliable_small_retry_escapes_repeated_local_expiry() {
             let now = start + lifetime * attempt;
             let now_us = (lifetime * attempt).as_micros() as u64;
             let tx = sender.poll_transmit(now).unwrap();
-            let data = Bytes::from(tx.payload);
+            let data = Bytes::from(tx.payload.into_vec());
             let size = data.len();
             let pending = outbound::Pending {
                 game_datagram: false,
@@ -1787,7 +1789,8 @@ async fn small_sender_admissions(losses: [f64; 2], delays: [f64; 2]) -> [(u64, u
             flow: 2,
             id: 1,
             payload: vec![7; 128],
-        },
+        }
+        .into(),
         created: Instant::now(),
         hold: None,
     })
@@ -2337,7 +2340,7 @@ fn retry_parity_waits_for_existing_credit_only_after_original_admission() {
     let mut encoder = coding::RecordEncoder::new(policy).unwrap();
     encode_input(
         QueuedRecord {
-            record,
+            record: record.into(),
             created,
             hold: Some(hold),
         },
@@ -2847,7 +2850,7 @@ async fn sender_feedback_stats_publish_on_tick_and_final_not_each_input() {
     let frozen_time = tokio::time::Instant::now();
     for id in 0..100 {
         tx.try_send(QueuedRecord {
-            record: record(id),
+            record: record(id).into(),
             created: Instant::now(),
             hold: None,
         })
@@ -2912,7 +2915,7 @@ async fn sender_actor_drains_multiple_flows_once_and_stops_cleanly() {
         record.flow = (id % 8) as u32 + 1;
         assert!(
             tx.try_send(QueuedRecord {
-                record,
+                record: record.into(),
                 created: Instant::now(),
                 hold: None,
             })
@@ -2989,7 +2992,7 @@ async fn automatic_blocked_copy_cannot_starve_later_originals() {
     let records: Vec<_> = std::iter::once(small).chain((1..=8).map(record)).collect();
     for record in records {
         tx.try_send(QueuedRecord {
-            record,
+            record: record.into(),
             created: Instant::now(),
             hold: None,
         })
@@ -3321,7 +3324,7 @@ async fn native_sender_records_bbr_startup_budget_and_delivers_the_original() {
     let (tx, rx) = mpsc::channel(QUEUE);
     let (stop, stopped) = watch::channel(false);
     tx.try_send(QueuedRecord {
-        record: record(1),
+        record: record(1).into(),
         created: Instant::now(),
         hold: None,
     })
@@ -3575,7 +3578,8 @@ async fn small_stream_retry_escapes_fast_lossy_small_mask_anchor() {
             flow: stream::data_flow(1),
             id: 1,
             payload: payload.clone(),
-        },
+        }
+        .into(),
         created: Instant::now(),
         hold: Some(gauge.hold_with_avoid(1, 0, 1, payload.len(), true, false, None)),
     })
@@ -3607,7 +3611,8 @@ async fn small_stream_retry_escapes_fast_lossy_small_mask_anchor() {
             flow: stream::data_flow(1),
             id: 2,
             payload: payload.clone(),
-        },
+        }
+        .into(),
         created: Instant::now(),
         hold: Some(gauge.hold_with_avoid_mask(
             1,
@@ -3650,7 +3655,8 @@ async fn small_stream_retry_escapes_fast_lossy_small_mask_anchor() {
             flow: stream::data_flow(1),
             id: 3,
             payload: payload.clone(),
-        },
+        }
+        .into(),
         created: Instant::now(),
         hold: Some(gauge.hold_with_avoid_mask(
             1,

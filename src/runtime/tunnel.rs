@@ -722,7 +722,7 @@ fn measured_payload(
 }
 
 struct QueuedRecord {
-    record: Record,
+    record: Record<wire::SendPayload>,
     created: Instant,
     /// Reliable-stream backpressure; released with the queued original.
     hold: Option<Arc<outbound::Hold>>,
@@ -826,6 +826,7 @@ fn encode_input(
         created,
         mut hold,
     } = input;
+    let record = record.into_datagram();
     if created.elapsed() >= policy.record_lifetime(record.flow) {
         metrics.trace_record(
             trace::Stage::RecordDropped,
@@ -4067,7 +4068,7 @@ fn enqueue_message(
         Ok(permits) => {
             for (record, permit) in records.zip(permits) {
                 // Small single messages keep the ordinary FIFO semantics.
-                admit_record(record, created, scope, None, |queued| {
+                admit_record(record.into(), created, scope, None, |queued| {
                     permit.send(queued);
                     Ok(())
                 });
@@ -4084,7 +4085,7 @@ fn enqueue_message(
             let closed = matches!(error, mpsc::error::TrySendError::Closed(()));
             if count == 1 {
                 for record in records {
-                    admit_record(record, created, scope, None, |queued| {
+                    admit_record(record.into(), created, scope, None, |queued| {
                         Err(if closed {
                             mpsc::error::TrySendError::Closed(queued)
                         } else {
@@ -4111,12 +4112,13 @@ fn enqueue_message(
 
 fn enqueue_record(
     tx: &mpsc::Sender<QueuedRecord>,
-    record: Record,
+    record: impl Into<Record<wire::SendPayload>>,
     created: Instant,
     scope: &Scope,
     small_threshold: usize,
     hold: Option<Arc<outbound::Hold>>,
 ) -> bool {
+    let record = record.into();
     let payload_bytes = if record.flow & messages::FLAG != 0 {
         super::MAX_MESSAGE
     } else {
@@ -4128,7 +4130,7 @@ fn enqueue_record(
 }
 
 fn admit_record(
-    record: Record,
+    record: Record<wire::SendPayload>,
     created: Instant,
     scope: &Scope,
     hold: Option<Arc<outbound::Hold>>,
