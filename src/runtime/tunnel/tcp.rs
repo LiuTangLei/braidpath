@@ -17,7 +17,6 @@ use super::{
 };
 use crate::runtime::{
     buffers::{self, READ_CHUNK},
-    stats::RETURN,
     stream::{self, Delivery, Frame},
     wire::Record,
 };
@@ -428,9 +427,8 @@ pub(super) fn is_ordered_udp_data(flow: u32) -> bool {
 }
 /// Address header prefix for a reliable, length-prefixed UDP destination.
 const ORDERED_UDP: u8 = 9;
-/// A stream with at most this much unacknowledged data is latency-bound, not
-/// bandwidth-bound: its segments take the earliest path rather than a share
-/// of every path.
+/// Upper bound for the interactive bypass. Ordinary native TCP can
+/// switch to bulk records sooner once its first segment is formed.
 const INTERACTIVE_BYTES: u64 = 64 * 1024;
 const SHARED_NATIVE_ACK_FLOWS: usize = 16;
 /// Association datagrams waiting for the session queue; more are dropped.
@@ -2100,14 +2098,12 @@ impl Mux {
                 0
             }
             + 2 * self.payload_limit;
-        let ordinary_downlink =
-            self.native_return && self.game_events.is_none() && self.scope.direction == RETURN;
+        let ordinary_native = self.native_return && self.game_events.is_none();
         while self.gauge.queued() < interactive_limit && idle < self.turns.len() {
             let id = self.turns.pop_front().expect("turn");
             self.turns.push_back(id);
             let s = self.streams.get_mut(&id).expect("stream turn");
-            let ordered_udp =
-                self.native_return && self.game_events.is_none() && id & ORDERED_UDP_STREAM != 0;
+            let ordered_udp = ordinary_native && id & ORDERED_UDP_STREAM != 0;
             // Short repairs near the cumulative gap keep their lane across
             // local retries, without treating a local retry as path loss.
             let interactive_repair =
@@ -2121,11 +2117,18 @@ impl Mux {
             let before_splits = s.send.pmtu_splits;
             let reliable_rescue = self.native_return && s.send.head_probe_is_reliable();
             let buffered = s.send.written() - s.send.retained_from();
-            // One DATAGRAM exposes the first bytes of a medium response under
-            // bulk load. Once that segment is formed, move a full record of
-            // buffered data to H3 instead of building a long DATAGRAM prefix.
-            let short = if ordinary_downlink && !ordered_udp {
-                buffered < stream::RELIABLE_SEGMENT as u64
+            // Let the first DATAGRAM bypass a busy writer in either direction.
+            // A paced upload can drain between reads. Once started, keep
+            // full records on H3 even after a cumulative ACK clears the flight.
+            let short = if ordinary_native && !ordered_udp {
+                // After the initial interactive window, even a half record
+                // would take many separate DATAGRAMs on a paced connection.
+                let bulk = if s.send.written() > INTERACTIVE_BYTES {
+                    stream::RELIABLE_SEGMENT / 2
+                } else {
+                    stream::RELIABLE_SEGMENT
+                };
+                buffered < bulk as u64
                     || (buffered <= INTERACTIVE_BYTES && !s.send.has_started_data())
             } else {
                 buffered <= INTERACTIVE_BYTES
@@ -4159,11 +4162,12 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn native_bulk_keeps_large_frames_while_short_responses_fit_the_bypass_lane() {
+    async fn native_tcp_keeps_bulk_records_across_acks_and_bypasses_short_writes() {
         for (direction, game_mode) in [
             (stats::RETURN, false),
             (stats::FORWARD, false),
             (stats::RETURN, true),
+            (stats::FORWARD, true),
         ] {
             let mut policy = proxy_policy();
             policy.native_return = true;
@@ -4181,27 +4185,24 @@ mod tests {
                 mux.streams.get_mut(&id).unwrap().send.push(&vec![7; size]);
             }
             let (tx, mut rx) = mpsc::channel(32);
-            mux.pump(
-                &mut Out {
-                    game_tx: None,
-                    tx: &tx,
-                    next_id: &mut 0,
-                    scope: &scope,
-                    small_threshold: 0,
-                },
-                Instant::now(),
-            );
-            let ordinary_downlink = direction == stats::RETURN && !game_mode;
+            let mut out = Out {
+                game_tx: None,
+                tx: &tx,
+                next_id: &mut 0,
+                scope: &scope,
+                small_threshold: 0,
+            };
+            mux.pump(&mut out, Instant::now());
             let mut seen = 0u8;
             let mut medium_segments = Vec::new();
             while let Ok(item) = rx.try_recv() {
                 let id = stream::stream_id(item.record.flow).unwrap();
                 let interactive = item.hold.as_ref().unwrap().interactive();
-                if id == 3 && ordinary_downlink {
+                if id == 3 && !game_mode {
                     let Frame::Data { offset, data, .. } =
                         Frame::decode(&item.record.payload).unwrap()
                     else {
-                        panic!("expected a response data segment");
+                        panic!("expected a data segment");
                     };
                     medium_segments.push((offset, data.len(), interactive));
                 } else if id == 2 {
@@ -4215,9 +4216,9 @@ mod tests {
             }
             assert_eq!(
                 seen, 0b1110,
-                "all responses must make progress for {direction}"
+                "all streams must make progress for {direction}"
             );
-            if ordinary_downlink {
+            if !game_mode {
                 assert_eq!(
                     medium_segments,
                     [
@@ -4229,6 +4230,39 @@ mod tests {
                         )
                     ]
                 );
+
+                // Remove the other flows, including the unsent bulk backlog.
+                drop(mux.close(1).unwrap());
+                drop(mux.close(2).unwrap());
+                // Drain the flight between writes. A paced transfer must
+                // keep using native records, but a short write can bypass.
+                for (size, count, interactive) in [
+                    (READ_CHUNK, 2, false),
+                    (stream::RELIABLE_SEGMENT / 2, 1, false),
+                    (512, 1, true),
+                ] {
+                    let send = &mut mux.streams.get_mut(&3).unwrap().send;
+                    let ack = stream::Ack {
+                        cumulative: send.written(),
+                        limit: stream::INITIAL_WINDOW,
+                        ..Default::default()
+                    };
+                    send.on_ack(&ack, Instant::now()).unwrap();
+                    assert_eq!(send.retained_from(), send.written());
+                    send.push(&vec![8; size]);
+                    for _ in 0..count {
+                        // Release the queue reservation between native records.
+                        mux.pump(&mut out, Instant::now());
+                        let item = rx.try_recv().unwrap();
+                        assert_eq!(item.record.flow, stream::data_flow(3));
+                        assert_eq!(item.hold.unwrap().interactive(), interactive);
+                        assert_eq!(
+                            item.record.payload.len(),
+                            stream::DATA_HEADER + size / count
+                        );
+                    }
+                    assert!(rx.try_recv().is_err());
+                }
             }
         }
     }
