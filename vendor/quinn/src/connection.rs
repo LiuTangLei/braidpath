@@ -706,17 +706,23 @@ impl Connection {
 
     /// Snapshot of STREAM backlog and current path delivery estimates.
     pub fn stream_send_backlog(&self) -> StreamSendBacklog {
-        let state = self.0.state.lock("stream_send_backlog");
-        let (retained, unsent) = state.inner.stream_send_buffer_bytes();
-        let (in_flight, ack_gap_span) = state.inner.stream_delivery_pressure();
-        StreamSendBacklog {
-            retained,
-            unsent,
-            reserved_retransmit: state.inner.reserved_stream_retransmit_bytes(),
-            pacing_cap: state.inner.max_pacing_rate(),
-            in_flight,
-            ack_gap_span,
+        self.0.state.lock("stream_send_backlog").stream_backlog()
+    }
+
+    /// Latest complete backlog sample for scheduling across connections.
+    /// After the first read, a driver poll in progress does not block the
+    /// caller. Use `stream_send_backlog` for synchronous inspection.
+    pub fn stream_send_backlog_hint(&self) -> StreamSendBacklog {
+        let slot = &self.0.shared.stream_backlog;
+        if let Some(value) = slot.get() {
+            return *value.lock("read stream backlog");
         }
+        // Install under the state lock so no write can be missed between
+        // sampling the initial state and enabling publication.
+        let state = self.0.state.lock("init stream backlog");
+        let sample = state.stream_backlog();
+        let _ = slot.set(Mutex::new(sample));
+        sample
     }
 
     /// Register an external waker notified as STREAM frames packetize unsent bytes.
@@ -827,6 +833,7 @@ impl Connection {
     pub fn reserve_stream_send_window(&self, id: proto::StreamId, bytes: u64) {
         let mut conn = self.0.state.lock("reserve_stream_send_window");
         conn.inner.reserve_stream_send_window(id, bytes);
+        conn.publish_stream_backlog(&self.0.shared);
         conn.wake();
     }
 
@@ -835,6 +842,7 @@ impl Connection {
     pub fn set_max_pacing_rate(&self, path_epoch: u64, bytes_per_second: Option<u64>) {
         let mut conn = self.0.state.lock("set_max_pacing_rate");
         conn.inner.set_max_pacing_rate(path_epoch, bytes_per_second);
+        conn.publish_stream_backlog(&self.0.shared);
         conn.wake();
     }
 
@@ -1181,6 +1189,7 @@ pub(crate) struct Shared {
     datagrams_unblocked: Notify,
     datagrams_drained: Notify,
     stream_unsent_notify: OnceLock<Arc<Notify>>,
+    stream_backlog: OnceLock<Mutex<StreamSendBacklog>>,
     hints: Hints,
     closed: Notify,
     /// Number of live handles that can used to initiate or handle I/O; excludes the driver
@@ -1231,6 +1240,27 @@ pub(crate) struct State {
 }
 
 impl State {
+    fn stream_backlog(&self) -> StreamSendBacklog {
+        let (retained, unsent) = self.inner.stream_send_buffer_bytes();
+        let (in_flight, ack_gap_span) = self.inner.stream_delivery_pressure();
+        StreamSendBacklog {
+            retained,
+            unsent,
+            reserved_retransmit: self.inner.reserved_stream_retransmit_bytes(),
+            pacing_cap: self.inner.max_pacing_rate(),
+            in_flight,
+            ack_gap_span,
+        }
+    }
+
+    pub(crate) fn publish_stream_backlog(&self, shared: &Shared) -> Option<u64> {
+        let slot = shared.stream_backlog.get()?;
+        // Only the copy holds the snapshot lock, never protocol or socket work.
+        let sample = self.stream_backlog();
+        *slot.lock("publish stream backlog") = sample;
+        Some(sample.unsent)
+    }
+
     fn drive_transmit(&mut self, cx: &mut Context) -> io::Result<bool> {
         let now = self.runtime.now();
         let mut transmits = 0;
@@ -1483,12 +1513,13 @@ impl State {
         if hints.datagram_space.swap(space, Ordering::AcqRel) < space {
             shared.datagrams_drained.notify_waiters();
         }
+        let unsent = self.publish_stream_backlog(shared);
         if let Some(notify) = shared.stream_unsent_notify.get() {
             let prev = hints.stream_tx_notified.load(Ordering::Relaxed);
             let cur = stats.frame_tx.stream;
             if cur > prev
                 && (cur.saturating_sub(prev) >= 12
-                    || self.inner.stream_send_buffer_bytes().1 == 0)
+                    || unsent.unwrap_or_else(|| self.inner.stream_send_buffer_bytes().1) == 0)
             {
                 hints.stream_tx_notified.store(cur, Ordering::Relaxed);
                 notify.notify_one();

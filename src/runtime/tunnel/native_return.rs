@@ -1,8 +1,8 @@
-//! Opt-in download carrier on the authenticated HTTP/3 response body.
+//! Reliable carriers on authenticated HTTP/3 request and response bodies.
 //!
-//! Only stream DATA (including FIN) uses this lane. Uploads, acknowledgments,
-//! resets and UDP retain the datagram carrier. Offsets and the existing stream
-//! credit remain authoritative, including recovery after a path disappears.
+//! Bulk stream DATA (including FIN) can use these lanes in both directions.
+//! Acknowledgments and resets travel as datagrams. Offsets and stream credit
+//! remain authoritative, including recovery after a path disappears.
 use super::{OutPath, QueuedRecord, outbound, stream};
 use anyhow::{Context, Result, ensure};
 use bytes::{Buf, BufMut, Bytes};
@@ -829,6 +829,10 @@ fn rank_path_order<K: Ord + Copy + Default>(order: &mut [usize], mut key: impl F
 }
 
 impl Credit {
+    pub(super) fn sample_due(&self, now_us: u64) -> bool {
+        now_us.saturating_sub(self.sampled_us) >= 100_000
+    }
+
     pub(super) fn udp_recovery_rate(&self) -> Option<u64> {
         (self.download_pace.delivery_limited_recovery || self.download_pace.upstream_udp_standing)
             .then_some(self.download_pace.limit)
@@ -870,7 +874,7 @@ impl Credit {
             };
             return None;
         }
-        if now_us.saturating_sub(self.sampled_us) < 100_000 {
+        if !self.sample_due(now_us) {
             if self.delivery.ceiling_bytes_per_ms.is_some() {
                 self.delivery.observe_flush(
                     now_us,
@@ -1404,21 +1408,27 @@ impl Flight {
         rtt: std::time::Duration,
         reachable: Arc<AtomicBool>,
     ) -> Self {
-        Self::new_with_ect(pending, path, rtt, std::time::Duration::ZERO, reachable)
+        Self::new_with_ect(
+            pending.hold,
+            path,
+            rtt,
+            std::time::Duration::ZERO,
+            reachable,
+        )
     }
 
     fn new_with_ect(
-        pending: outbound::Pending,
+        hold: Option<Arc<outbound::Hold>>,
         path: u8,
         rtt: std::time::Duration,
         expected_rtt: std::time::Duration,
         reachable: Arc<AtomicBool>,
     ) -> Self {
-        if let Some(hold) = &pending.hold {
+        if let Some(hold) = &hold {
             hold.reliable_handoff_with_ect(path, rtt, expected_rtt, Instant::now(), reachable);
         }
         Self {
-            hold: pending.hold,
+            hold,
             written: false,
         }
     }
@@ -1598,7 +1608,7 @@ pub(super) fn drain(
         has_udp_carrier |= path.native_udp.is_some();
         let id = usize::from(path.id);
         let rank_download = download && paths.len() >= 2;
-        let backlog = rank_download.then(|| path.conn.stream_send_backlog());
+        let backlog = rank_download.then(|| path.conn.stream_send_backlog_hint());
         let (retained, unsent) = backlog.map_or_else(
             || path.conn.stream_send_buffer_bytes(),
             |s| (s.retained, s.unsent),
@@ -1883,14 +1893,9 @@ pub(super) fn drain(
             if !writer.reachable.load(Ordering::Acquire) {
                 return None;
             }
-            Some((
-                i,
-                writer.tx.try_reserve().ok()?,
-                writer.reachable.clone(),
-                writer.written_bytes.clone(),
-            ))
+            Some((i, writer.tx.try_reserve().ok()?, writer))
         });
-        let Some((i, permit, reachable, written_bytes)) = ready else {
+        let Some((i, permit, writer)) = ready else {
             // A deferred bulk record or rescue must leave other flows eligible.
             deferred_flows += 1;
             if !(has_non_avoid || runway_blocked || has_udp_carrier)
@@ -1908,7 +1913,7 @@ pub(super) fn drain(
         pacer.spend(cost);
         groups[usize::from(paths[i].group)].spend(cost);
         local_dispatched[id] = local_dispatched[id].saturating_add(len);
-        let before = written_bytes.fetch_add(len, Ordering::Relaxed);
+        let before = writer.written_bytes.fetch_add(len, Ordering::Relaxed);
         let rtt = paths[i].conn.rtt_hint();
         let expected_rtt = if active_native >= 2 && path_ranks[id].1 < u64::MAX {
             let full_queued = snapshots[id]
@@ -1920,15 +1925,14 @@ pub(super) fn drain(
         } else {
             std::time::Duration::ZERO
         };
-        let data = pending.data.clone();
         permit.send(WritePart {
-            data,
+            data: pending.data,
             start: Some(Flight::new_with_ect(
-                pending,
+                pending.hold,
                 paths[i].id,
                 rtt,
                 expected_rtt,
-                reachable,
+                writer.reachable.clone(),
             )),
             last: true,
             reservation: None,
@@ -2608,7 +2612,7 @@ impl MixedWrites {
                     std::time::Duration::ZERO
                 };
                 Flight::new_with_ect(
-                    pending,
+                    pending.hold,
                     path.id,
                     rtt,
                     expected_rtt,
@@ -2687,10 +2691,13 @@ async fn write_parts(
     failure: &[u8],
 ) {
     let mut flight = None;
+    // Subscribe once per writer. Recreating closed() would lock the Quinn
+    // connection and register a fresh waiter at both awaits for every part.
+    let mut closed = std::pin::pin!(conn.closed());
     loop {
         let Some(mut part) = (tokio::select! {
             value = input.rx.recv() => value,
-            _ = conn.closed() => break,
+            _ = &mut closed => break,
         }) else {
             break;
         };
@@ -2703,7 +2710,7 @@ async fn write_parts(
         }
         let result = tokio::select! {
             biased;
-            _ = conn.closed() => break,
+            _ = &mut closed => break,
             result = async {
                 if let Some(reservation) = part.reservation.as_mut() {
                     // Once write starts, a failing H3 operation may have
@@ -3885,7 +3892,12 @@ mod tests {
         }
         // Control the NativeWrite await boundary, while running the production
         // write_parts loop. This does not substitute fabricated Quinn backlog.
-        for outcome in [Some(true), Some(false), None] {
+        for (outcome, close_in_second_part) in [
+            (Some(true), false),
+            (Some(false), false),
+            (None, false),
+            (Some(true), true),
+        ] {
             let pair = super::super::sender_ready_tests::Pair::connect().await;
             let path = pair.path();
             let (writer, reader) = mixed_channel();
@@ -3956,8 +3968,16 @@ mod tests {
                         80,
                         "completed first part releases once"
                     );
-                    task.abort();
-                    assert!(task.await.unwrap_err().is_cancelled());
+                    if close_in_second_part {
+                        path.conn.close(0u32.into(), b"close while writing");
+                        tokio::time::timeout(Duration::from_secs(3), task)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    } else {
+                        task.abort();
+                        assert!(task.await.unwrap_err().is_cancelled());
+                    }
                 } else {
                     tokio::time::timeout(Duration::from_secs(3), task)
                         .await

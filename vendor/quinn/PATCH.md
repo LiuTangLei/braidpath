@@ -54,3 +54,12 @@ driver. Sent frames are published before the release-store of received ACKs;
 the reader loads ACKs first. These are monotonic advisory values, not a new
 synchronized connection-statistics API. The existing silence bound and new
 connection reset remain unchanged.
+
+`Connection::stream_send_backlog_hint` provides a coherent snapshot for
+ranking download paths. The first read initializes the snapshot under the
+connection lock. Subsequent reads take a separate lock only to copy the
+snapshot. The driver publishes at the end of a poll before waking STREAM
+senders. Accepted stream writes, resets, and changes to the retransmission
+reserve or pacing cap also publish. Until a poll completes, the hint can
+still describe the previous poll. Use `Connection::stream_send_backlog`
+when a decision requires synchronous inspection.

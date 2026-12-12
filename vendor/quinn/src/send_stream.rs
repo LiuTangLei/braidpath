@@ -162,6 +162,7 @@ impl SendStream {
             }
         };
 
+        conn.publish_stream_backlog(&self.conn.shared);
         conn.wake();
         Poll::Ready(Ok(result))
     }
@@ -206,6 +207,7 @@ impl SendStream {
             return Ok(());
         }
         conn.inner.send_stream(self.stream).reset(error_code)?;
+        conn.publish_stream_backlog(&self.conn.shared);
         conn.wake();
         Ok(())
     }
@@ -355,6 +357,7 @@ impl Drop for SendStream {
             Ok(()) => conn.wake(),
             Err(FinishError::Stopped(reason)) => {
                 if conn.inner.send_stream(self.stream).reset(reason).is_ok() {
+                    conn.publish_stream_backlog(&self.conn.shared);
                     conn.wake();
                 }
             }

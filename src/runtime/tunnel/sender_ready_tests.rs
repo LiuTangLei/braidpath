@@ -13,6 +13,39 @@ pub(super) struct Pair {
     incoming: quinn::Connection,
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn native_backlog_tracks_writes_before_the_driver_runs_and_drains_after_acks() {
+    let pair = Pair::connect().await;
+    let conn = &pair.outgoing;
+    let check = || {
+        let actual = conn.stream_send_backlog();
+        let hint = conn.stream_send_backlog_hint();
+        assert_eq!(hint.retained, actual.retained);
+        assert_eq!(hint.unsent, actual.unsent);
+        assert_eq!(hint.in_flight, actual.in_flight);
+        assert_eq!(hint.ack_gap_span, actual.ack_gap_span);
+        assert_eq!(hint.pacing_cap, actual.pacing_cap);
+        assert_eq!(hint.reserved_retransmit, actual.reserved_retransmit);
+        hint
+    };
+    let (mut send, _) = conn.open_bi().await.unwrap();
+    assert_eq!(check().unsent, 0);
+    // Neither a write nor an explicit reset needs to yield to the driver.
+    send.write_all(&[1; 1024]).await.unwrap();
+    assert_eq!(check().unsent, 1024);
+    send.reset(0u32.into()).unwrap();
+    assert_eq!(check().retained, 0);
+    let (mut send, _) = conn.open_bi().await.unwrap();
+    send.write_all(&[2; 2048]).await.unwrap();
+    assert_eq!(check().retained, 2048);
+    send.finish().unwrap();
+    timeout(Duration::from_secs(3), send.stopped())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(check().retained, 0);
+}
+
 #[tokio::test]
 async fn h3_batches_resume_partial_writes_and_pending_reads_without_losing_bytes() {
     use bytes::Buf;
@@ -400,6 +433,26 @@ async fn interactive_data_bypasses_a_full_native_response_body_queue() {
     };
     let hold = gauge.hold(9, 0, 1, record.payload.len(), true, false);
     let (tx, rx) = mpsc::channel(QUEUE);
+    // The producer can queue several bulk records ahead of a short message.
+    // A native batch must process that first non-native item, even with
+    // every writer slot still reserved.
+    for id in [2, 3] {
+        tx.try_send(QueuedRecord {
+            record: Record {
+                flow: stream::data_flow(10),
+                id,
+                payload: stream::Frame::Data {
+                    offset: (id - 2) * stream::RELIABLE_SEGMENT as u64,
+                    fin: false,
+                    data: vec![8; stream::RELIABLE_SEGMENT],
+                }
+                .encode(),
+            },
+            created: Instant::now(),
+            hold: None,
+        })
+        .unwrap();
+    }
     tx.try_send(QueuedRecord {
         record: record.clone(),
         created: Instant::now(),
@@ -407,7 +460,7 @@ async fn interactive_data_bypasses_a_full_native_response_body_queue() {
     })
     .unwrap();
     let (stop, stopped) = watch::channel(false);
-    let task = tokio::spawn(sender(rx, paths, p, stopped, scope, None));
+    let task = tokio::spawn(sender(rx, paths, p, stopped, scope.clone(), None));
     let frame = pair.receive().await;
     let payload = wire::http_payload(&frame, 0).unwrap();
     assert_eq!(
@@ -422,6 +475,10 @@ async fn interactive_data_bypasses_a_full_native_response_body_queue() {
         .unwrap()
         .unwrap();
     assert!(!permits.is_empty());
+    scope.metrics.state(|state| {
+        let records = &state.sessions[&scope.session][stats::RETURN].records;
+        assert_eq!(records.sender_input_consumed, 3);
+    });
 }
 
 #[tokio::test]

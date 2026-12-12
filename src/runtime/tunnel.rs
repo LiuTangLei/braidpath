@@ -2031,6 +2031,7 @@ async fn sender_with_inputs(
     let mut queue = outbound::Queue::default();
     let mut native_queue = outbound::Queue::default();
     let native_returning = policy.native_return;
+    let batch_downloads = metrics.direction == stats::RETURN && !policy.game_mode;
     let mut native_cursor = 0;
     let mut mixed_writes =
         (native_returning && policy.game_mode).then(native_return::MixedWrites::default);
@@ -2372,56 +2373,56 @@ async fn sender_with_inputs(
                     &mut pacer,
                     &mut groups,
                 );
-                let Some(QueuedRecord {
-                    record,
-                    created,
-                    hold,
-                }) = item
-                else {
+                // Share the download path snapshot across queued TCP records.
+                // Never wait for more input. Give upload writers and ordered
+                // UDP a scheduling opportunity after every record.
+                let mut next = item;
+                let mut consumed = 0;
+                while let Some(input_record) = next {
+                    consumed += 1;
+                    let record = &input_record.record;
+                    let native_record = native_returning
+                        && native_return::bulk_data(record.flow, &record.payload)
+                        && !input_record
+                            .hold
+                            .as_ref()
+                            .is_some_and(|hold| hold.interactive());
+                    metrics.trace_record(trace::Stage::SenderInput, record, None, None);
+                    if native_record {
+                        let bulk = batch_downloads && !tcp::is_ordered_udp_data(record.flow);
+                        native_return::enqueue(input_record, &mut native_queue);
+                        if !bulk
+                            || consumed >= 4
+                            || native_queue.len() >= outbound::PER_FLOW_LIMIT
+                            || input.is_empty()
+                        {
+                            break;
+                        }
+                        next = input.try_recv().ok();
+                        continue;
+                    }
+                    game_data_demand |= policy.game_mode
+                        && (policy.gaming_datagram(Some(record.flow))
+                            || (stream::stream_id(record.flow).is_some()
+                                && !stream::is_ack_flow(record.flow)
+                                && record.payload.len() > LATENCY_RECORD_BYTES));
+                    if input_record.created.elapsed() < policy.record_lifetime(record.flow)
+                        && queue.would_be_full(policy.flow(record.flow))
+                    {
+                        deferred_input = Some(input_record);
+                    } else {
+                        encode_input(
+                            input_record,
+                            &mut encoder,
+                            &policy,
+                            &mut queue,
+                            &mut blocks,
+                            &metrics,
+                        );
+                    }
                     break;
-                };
-                metrics.update(|d| d.records.sender_input_consumed += 1);
-                let native_record = native_returning
-                    && native_return::bulk_data(record.flow, &record.payload)
-                    && !hold.as_ref().is_some_and(|hold| hold.interactive());
-                game_data_demand |= policy.game_mode
-                    && !native_record
-                    && (policy.gaming_datagram(Some(record.flow))
-                        || (stream::stream_id(record.flow).is_some()
-                            && !stream::is_ack_flow(record.flow)
-                            && record.payload.len() > LATENCY_RECORD_BYTES));
-                metrics.trace_record(trace::Stage::SenderInput, &record, None, None);
-                if native_record {
-                    native_return::enqueue(
-                        QueuedRecord {
-                            record,
-                            created,
-                            hold,
-                        },
-                        &mut native_queue,
-                    );
-                } else if created.elapsed() < policy.record_lifetime(record.flow)
-                    && queue.would_be_full(policy.flow(record.flow))
-                {
-                    deferred_input = Some(QueuedRecord {
-                        record,
-                        created,
-                        hold,
-                    });
-                } else {
-                    encode_input(
-                        QueuedRecord {
-                            record,
-                            created,
-                            hold,
-                        },
-                        &mut encoder,
-                        &policy,
-                        &mut queue,
-                        &mut blocks,
-                        &metrics,
-                    );
                 }
+                metrics.update(|d| d.records.sender_input_consumed += consumed);
             }
         }
         let now = Instant::now();
@@ -2466,7 +2467,15 @@ async fn sender_with_inputs(
             }
             if silent == open { 0 } else { silent }
         };
-        let best_native_service = if native_returning && mixed_writes.is_none() && paths.len() > 1 {
+        // Only a full credit sample compares a path with its siblings. Take
+        // that snapshot before updating any of the per-path windows.
+        let best_native_service = if native_returning
+            && mixed_writes.is_none()
+            && paths.len() > 1
+            && paths
+                .iter()
+                .any(|path| native_credit[usize::from(path.id)].sample_due(now_us))
+        {
             paths
                 .iter()
                 .filter(|path| {
