@@ -39,6 +39,7 @@ pub struct Bbr {
     last_cycle_start: Option<Instant>,
     current_cycle_offset: u8,
     small_probe: bool,
+    low_latency_startup: bool,
     init_cwnd: u64,
     min_cwnd: u64,
     exit_probe_rtt_at: Option<Instant>,
@@ -82,6 +83,7 @@ impl Bbr {
             last_cycle_start: None,
             current_cycle_offset: 0,
             small_probe: false,
+            low_latency_startup: false,
             init_cwnd: initial_window,
             min_cwnd: calculate_min_window(current_mtu as u64),
             exit_probe_rtt_at: None,
@@ -299,6 +301,16 @@ impl Bbr {
         }
     }
 
+    fn startup_window(&self) -> u64 {
+        if self.low_latency_startup {
+            self.config
+                .initial_window
+                .clamp(self.min_cwnd, 10 * self.current_mtu)
+        } else {
+            self.init_cwnd
+        }
+    }
+
     fn get_target_cwnd(&self, gain: f32) -> u64 {
         let bw = self.max_bandwidth.get_estimate();
         let bdp = self.min_rtt.as_micros() as u64 * bw;
@@ -306,7 +318,11 @@ impl Bbr {
         let cwnd = ((gain as f64 * bdpf) / 1_000_000f64) as u64;
         // BDP estimate will be zero if no bandwidth samples are available yet.
         if cwnd == 0 {
-            return self.init_cwnd;
+            return if self.mode == Mode::Startup {
+                self.startup_window()
+            } else {
+                self.init_cwnd
+            };
         }
         cwnd.max(self.min_cwnd)
     }
@@ -379,7 +395,7 @@ impl Bbr {
         // time.
         if self.is_at_full_bandwidth {
             self.cwnd = target_window.min(self.cwnd + bytes_acked);
-        } else if self.acked_bytes < self.init_cwnd {
+        } else if self.acked_bytes < self.startup_window() {
             self.cwnd += bytes_acked;
         } else {
             // A compressed ACK must neither overshoot the target nor shrink
@@ -490,7 +506,7 @@ impl Controller for Bbr {
         // estimator's initial guess, at most one initial window per tick.
         if self.mode == Mode::Startup && self.pacing_rate == 0 {
             self.pacing_rate = BandwidthEstimation::bw_from_delta(
-                self.init_cwnd,
+                self.startup_window(),
                 sample.max(crate::TIMER_GRANULARITY),
             )
             .unwrap();
@@ -515,6 +531,19 @@ impl Controller for Bbr {
         self.queued_flight_peak = 0;
     }
 
+    fn on_low_latency_mode(&mut self) {
+        if self.low_latency_startup {
+            return;
+        }
+        self.low_latency_startup = true;
+        if self.mode == Mode::Startup {
+            // Authentication can finish before any application data was sent.
+            // Bound that first flight without resetting measured delivery or
+            // inferring a rate from the initial RTT guess. ACKs may grow it.
+            self.cwnd = self.cwnd.clamp(self.min_cwnd, self.startup_window());
+        }
+    }
+
     fn on_ack(
         &mut self,
         now: Instant,
@@ -526,7 +555,7 @@ impl Controller for Bbr {
         self.acked_bytes += bytes;
         self.smoothed_rtt = rtt.get();
         if self.mode == Mode::Startup {
-            self.startup_queued = self.acked_bytes >= self.init_cwnd
+            self.startup_queued = self.acked_bytes >= self.startup_window()
                 && self.smoothed_rtt.saturating_sub(rtt.min())
                     >= (rtt.min() / 4).max(Duration::from_millis(10));
         }
@@ -663,7 +692,11 @@ impl Controller for Bbr {
     }
 
     fn initial_window(&self) -> u64 {
-        self.config.initial_window
+        if self.low_latency_startup {
+            self.startup_window()
+        } else {
+            self.config.initial_window
+        }
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
@@ -940,6 +973,91 @@ mod regression_tests {
         assert_eq!(round(2, 1200, &rtt), Mode::Startup);
         assert_eq!(round(3, 2 * bytes, &rtt), Mode::Startup);
         assert_eq!(round(4, 2 * bytes, &rtt), Mode::Drain);
+    }
+
+    #[test]
+    fn low_latency_startup_keeps_ack_growth_and_repeated_hints_are_idempotent() {
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        assert_eq!(bbr.window(), 240_000);
+        bbr.on_low_latency_mode();
+        assert_eq!(bbr.window(), 12_000);
+        assert_eq!(bbr.initial_window(), 12_000);
+        assert_eq!(bbr.pacing_rate(), None, "no guessed startup rate");
+
+        let sent = Instant::now();
+        let delay = Duration::from_millis(27);
+        let now = sent + delay;
+        let rtt = RttEstimator::new(Duration::from_millis(333));
+        let mut packets = Vec::new();
+        for number in 0..6 {
+            let state = bbr.on_packet_sent(sent, number * 1200);
+            bbr.on_sent(sent, 1200, number);
+            packets.push(state);
+        }
+        for state in packets {
+            bbr.on_packet_acked(now, sent, 1200, state);
+            bbr.on_ack(now, sent, 1200, false, &rtt);
+        }
+        bbr.on_rtt_sample(now, sent, delay);
+        bbr.on_end_acks(now, 0, false, Some(5));
+        let grown = bbr.window();
+        let pace = bbr.pacing_rate();
+        assert!(grown > 12_000);
+        assert!(pace.is_some());
+        bbr.on_low_latency_mode();
+        assert_eq!(bbr.window(), grown);
+        assert_eq!(bbr.pacing_rate(), pace);
+
+        bbr.on_mtu_update(1452);
+        assert_eq!(bbr.initial_window(), 14_520);
+        assert_eq!(bbr.init_cwnd, 240_000, "retain the mature model bound");
+        assert_eq!(bbr.window(), grown);
+        let mut inherited = bbr.clone();
+        inherited.on_path_change();
+        inherited.on_low_latency_mode();
+        assert_eq!(inherited.window(), grown);
+        assert_eq!(inherited.initial_window(), 14_520);
+    }
+
+    #[test]
+    fn low_latency_startup_respects_config_minimum_and_mature_windows() {
+        for (configured, expected) in [(9000, 9000), (240_000, 12_000), (1200, 4800)] {
+            let mut config = BbrConfig::default();
+            config.initial_window(configured);
+            let mut bbr = Bbr::new(Arc::new(config), 1200);
+            bbr.on_low_latency_mode();
+            assert_eq!(bbr.initial_window(), expected);
+            assert_eq!(bbr.window(), expected);
+            bbr.on_mtu_update(9000);
+            assert_eq!(bbr.initial_window(), configured.clamp(36_000, 90_000));
+            assert!(bbr.window() >= 36_000);
+        }
+
+        let mut mature = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let sent = Instant::now();
+        let state = mature.on_packet_sent(sent, 0);
+        mature.on_packet_acked(sent + Duration::from_millis(10), sent, 100_000, state);
+        mature.max_bandwidth.end_acks(1);
+        mature.mode = Mode::ProbeBw;
+        mature.is_at_full_bandwidth = true;
+        mature.min_rtt = Duration::from_millis(2);
+        mature.smoothed_rtt = Duration::from_millis(12);
+        let mut hinted = mature.clone();
+        hinted.on_low_latency_mode();
+        assert_eq!(hinted.window(), mature.window(), "keep a mature path");
+        for controller in [&mut mature, &mut hinted] {
+            controller.calculate_cwnd(1200, 0);
+            assert_eq!(
+                controller.window(),
+                150_000,
+                "keep the RTT flight allowance"
+            );
+        }
+
+        let mut ordinary = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        ordinary.on_mtu_update(1452);
+        assert_eq!(ordinary.initial_window(), 240_000);
+        assert_eq!(ordinary.window(), 240_000);
     }
 
     #[test]

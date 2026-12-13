@@ -1291,6 +1291,7 @@ impl Connection {
                     if let Some((_, prev)) = self.prev_path.take() {
                         self.path = prev;
                         self.path.congestion.on_path_change();
+                        self.apply_low_latency_mode();
                         self.reset_pacing_limit();
                     }
                     self.path.challenge = None;
@@ -1536,6 +1537,7 @@ impl Connection {
     /// configuration in the [`TransportConfig`].
     pub fn path_changed(&mut self, now: Instant) {
         self.path.reset(now, &self.config);
+        self.apply_low_latency_mode();
         self.reset_pacing_limit();
         self.datagrams().drop_oversized();
     }
@@ -1581,9 +1583,18 @@ impl Connection {
     }
 
     /// Let pending DATAGRAMs wait for one packet's pacing credit rather than a burst.
-    /// Rate, burst capacity and congestion control remain unchanged. Disabled by default.
+    /// Also request a bounded initial flight from the controller. BBR applies
+    /// this once during startup; existing delivery and ACK-driven growth remain.
+    /// Disabled by default. This does not set a fixed rate or burst capacity.
     pub fn set_low_latency_datagram_pacing(&mut self, enabled: bool) {
         self.low_latency_datagram_pacing = enabled;
+        self.apply_low_latency_mode();
+    }
+
+    fn apply_low_latency_mode(&mut self) {
+        if self.low_latency_datagram_pacing {
+            self.path.congestion.on_low_latency_mode();
+        }
     }
 
     /// External pacing limit on the current path, in bytes per second.
@@ -3254,6 +3265,7 @@ impl Connection {
         let prev_pto = self.pto(SpaceId::Data);
 
         let mut prev = mem::replace(&mut self.path, new_path);
+        self.apply_low_latency_mode();
         self.reset_pacing_limit();
         self.datagrams().drop_oversized();
         // Don't clobber the original path if the previous one hasn't been validated yet
@@ -4586,6 +4598,54 @@ mod tests {
                     "{case}"
                 );
             }
+        }
+
+        #[test]
+        fn low_latency_startup_survives_reset_migration_and_rollback() {
+            let (mut conn, start) = untransmitted_connection();
+            let mut config = TransportConfig::default();
+            config.congestion_controller_factory(Arc::new(BbrConfig::default()));
+            conn.config = Arc::new(config);
+            conn.path_changed(start);
+            conn.set_low_latency_datagram_pacing(false);
+            assert_eq!(conn.congestion_state().window(), 240_000);
+
+            // A migration can predate the authenticated low-latency request.
+            // If it fails, the older controller must receive the same policy.
+            let original = conn.path.remote;
+            conn.migrate(start, "127.0.0.2:4433".parse().unwrap());
+            conn.set_low_latency_datagram_pacing(true);
+            assert_eq!(conn.congestion_state().window(), 12_000);
+            assert_eq!(
+                conn.prev_path.as_ref().unwrap().1.congestion.window(),
+                240_000
+            );
+            let timeout = conn.timers.get(Timer::PathValidation).unwrap();
+            conn.handle_timeout(timeout);
+            assert_eq!(conn.path.remote, original);
+            assert_eq!(conn.congestion_state().window(), 12_000);
+
+            let sent = timeout + Duration::from_millis(1);
+            let packet = transmit(&mut conn, sent);
+            let delivered = sent + Duration::from_millis(27);
+            conn.on_ack_received(delivered, SpaceId::Initial, ack(&[packet]))
+                .unwrap();
+            let grown = conn.congestion_state().window();
+            assert!(grown > 12_000);
+            conn.set_low_latency_datagram_pacing(true);
+            assert_eq!(conn.congestion_state().window(), grown);
+
+            // Same-address rebinding clones the learned window. A reset or a
+            // fresh remote path gets the bounded initial flight instead.
+            conn.migrate(delivered, "127.0.0.1:4434".parse().unwrap());
+            assert_eq!(conn.congestion_state().window(), grown);
+            conn.local_address_changed();
+            assert_eq!(conn.congestion_state().window(), grown);
+            conn.path_changed(delivered);
+            assert_eq!(conn.congestion_state().window(), 12_000);
+            conn.migrate(delivered, "127.0.0.3:4433".parse().unwrap());
+            assert_eq!(conn.congestion_state().window(), 12_000);
+            assert_eq!(conn.congestion_state().initial_window(), 12_000);
         }
 
         #[test]
