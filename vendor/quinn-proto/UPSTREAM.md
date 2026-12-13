@@ -121,9 +121,18 @@ The low-gain phase still checks only the remaining flight when deciding
 whether the queue has drained. A deterministic regression exercises
 adjacent flights immediately below and exactly at the target.
 
-The local BBR startup controller uses the high ProbeBW pacing gain while
-smoothed RTT exceeds the path minimum by at least the larger of 10 ms and
-one quarter of the minimum, after one initial window has been acknowledged.
+The local BBR startup controller uses the high ProbeBW pacing gain once
+acknowledged delivery provides a bandwidth estimate and smoothed RTT exceeds
+the path minimum by at least the larger of 10 ms and one quarter of the minimum.
+Before the configured initial window has been fully acknowledged, this early
+response also requires the remaining flight to reach 1.25 times measured BDP,
+subject to the existing minimum congestion window. A drained or sparse exchange
+does not lower startup pacing merely because its RTT increased. After the
+initial allowance has been acknowledged, queue handling retains its existing
+behavior. The initial window and ACK-clocked growth budget stay unchanged.
+A callback regression covers real outstanding packets, the minimum flight
+boundary, drained and sparse flights, no queue pressure and missing delivery
+metadata, preserving the connection's RTT update order.
 It records the peak flight observed under that pressure for one packet round.
 A peak of at least 1.25 times estimated BDP (subject to the congestion window
 floor) lets a round count toward startup exit even when the selected packet

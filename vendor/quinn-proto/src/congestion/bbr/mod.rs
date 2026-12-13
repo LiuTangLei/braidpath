@@ -526,7 +526,10 @@ impl Controller for Bbr {
         self.acked_bytes += bytes;
         self.smoothed_rtt = rtt.get();
         if self.mode == Mode::Startup {
-            self.startup_queued = self.acked_bytes >= self.init_cwnd
+            // Before the configured window is acknowledged, early queue
+            // response needs measured delivery as well as actual RTT pressure.
+            self.startup_queued = (self.acked_bytes >= self.init_cwnd
+                || self.max_bandwidth.get_estimate() > 0)
                 && self.smoothed_rtt.saturating_sub(rtt.min())
                     >= (rtt.min() / 4).max(Duration::from_millis(10));
         }
@@ -590,6 +593,11 @@ impl Controller for Bbr {
         }
 
         if self.mode == Mode::Startup {
+            if self.acked_bytes < self.init_cwnd {
+                // Early RTT pressure must still have a full measured flight.
+                // A drained or sparse exchange cannot establish a busy queue.
+                self.startup_queued &= in_flight >= self.get_target_cwnd(K_PACING_GAIN[0]);
+            }
             // Round boundaries can coincide with a drained writer. Compare
             // this round's queued flight with the latest BDP at its end.
             if self.startup_queued && bytes_acked > 0 {
@@ -940,6 +948,79 @@ mod regression_tests {
         assert_eq!(round(2, 1200, &rtt), Mode::Startup);
         assert_eq!(round(3, 2 * bytes, &rtt), Mode::Startup);
         assert_eq!(round(4, 2 * bytes, &rtt), Mode::Drain);
+    }
+
+    #[test]
+    fn measured_queue_paces_only_a_busy_first_flight() {
+        for (case, measured, delayed, packet_count, expect_queued) in [
+            ("measured busy queue", true, true, 40, true),
+            ("minimum busy flight", true, true, 8, true),
+            ("drained flight", true, true, 4, false),
+            ("sparse flight", true, true, 7, false),
+            ("no queue", true, false, 40, false),
+            ("no delivery sample", false, true, 40, false),
+        ] {
+            let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+            let initial = bbr.initial_window();
+            assert_eq!(initial, 240_000);
+            let minimum = Duration::from_millis(27);
+            let mut rtt = RttEstimator::new(minimum);
+            rtt.update(Duration::ZERO, minimum);
+            let sent = Instant::now();
+            let mut packets = Vec::new();
+            for number in 0..packet_count {
+                packets.push(bbr.on_packet_sent(sent, number * 1200));
+                bbr.on_sent(sent, 1200, number);
+            }
+            let mut seed = None;
+            // Only four packets are acknowledged. The remaining flight below
+            // comes from actual send callbacks, including the empty case.
+            for (index, state) in packets.into_iter().take(4).enumerate() {
+                let millis = if delayed && index > 0 {
+                    79 + index as u64
+                } else {
+                    27 + index as u64
+                };
+                let sample = Duration::from_millis(millis);
+                let now = sent + sample;
+                // Match Connection's callback order: this ACK sees the previous
+                // RTT estimate, and the fresh sample updates it after end_acks.
+                // Missing packet metadata must not invent a bandwidth sample.
+                bbr.on_packet_acked(now, sent, 1200, if measured { state } else { None });
+                bbr.on_ack(now, sent, 1200, false, &rtt);
+                bbr.on_rtt_sample(now, sent, sample);
+                bbr.on_end_acks(
+                    now,
+                    (packet_count - index as u64 - 1) * 1200,
+                    false,
+                    Some(index as u64),
+                );
+                if index == 0 {
+                    seed = bbr.pacing_rate();
+                }
+                assert_eq!(bbr.mode, Mode::Startup, "{case}");
+                assert_eq!(bbr.initial_window(), initial, "{case}");
+                assert_eq!(bbr.window(), initial + (index as u64 + 1) * 1200, "{case}");
+                assert!(bbr.acked_bytes < initial, "{case}");
+                if index < 3 {
+                    assert!(
+                        !bbr.startup_queued,
+                        "wait for measured RTT pressure: {case}"
+                    );
+                }
+                rtt.update(Duration::ZERO, sample);
+            }
+            assert_eq!(bbr.max_bandwidth.get_estimate() > 0, measured, "{case}");
+            assert_eq!(bbr.startup_queued, expect_queued, "{case}");
+            if expect_queued {
+                let queued_rate =
+                    (bbr.max_bandwidth.get_estimate() as f64 * f64::from(K_PACING_GAIN[0])) as u64;
+                assert_eq!(bbr.pacing_rate(), Some(queued_rate));
+                assert!(bbr.pacing_rate() < seed);
+            } else {
+                assert_eq!(bbr.pacing_rate(), seed, "{case}");
+            }
+        }
     }
 
     #[test]
