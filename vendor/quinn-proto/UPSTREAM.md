@@ -137,7 +137,10 @@ The authenticated Game session enables the existing low-latency connection
 policy on both ends before application writers start. That policy now gives
 BBR a one-time startup hint: its initial flight is at most ten current MTUs
 and the configured initial window, subject to the four-MTU minimum. ACKs
-continue to grow the window; repeated hints do not cut it again. A controller
+continue to grow the window using the original configured startup budget;
+the smaller first flight does not shorten that budget. Actual queue pressure
+and measured loss still stop startup acceleration. Repeated hints do not cut
+the window again. A controller
 already outside Startup keeps its current window. MTU updates retain the
 bounded initial-window policy, and resets, new paths and validation rollback
 reapply the connection policy. A cloned path retains its learned state.

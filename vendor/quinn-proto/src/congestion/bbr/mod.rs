@@ -395,7 +395,8 @@ impl Bbr {
         // time.
         if self.is_at_full_bandwidth {
             self.cwnd = target_window.min(self.cwnd + bytes_acked);
-        } else if self.acked_bytes < self.startup_window() {
+        } else if self.acked_bytes < self.init_cwnd {
+            // A bounded first flight retains the configured ACK growth budget.
             self.cwnd += bytes_acked;
         } else {
             // A compressed ACK must neither overshoot the target nor shrink
@@ -1058,6 +1059,57 @@ mod regression_tests {
         ordinary.on_mtu_update(1452);
         assert_eq!(ordinary.initial_window(), 240_000);
         assert_eq!(ordinary.window(), 240_000);
+    }
+
+    #[test]
+    fn low_latency_first_flight_retains_configured_ack_growth_budget() {
+        for low_latency in [false, true] {
+            let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+            if low_latency {
+                bbr.on_low_latency_mode();
+            }
+            let initial = bbr.window();
+            assert_eq!(initial, if low_latency { 12_000 } else { 240_000 });
+            let delay = Duration::from_millis(42);
+            let mut rtt = RttEstimator::new(delay);
+            rtt.update(Duration::ZERO, delay);
+            let mut now = Instant::now();
+            let mut number = 0;
+            let mut acknowledged = 0;
+
+            // Short completed flights reveal less than the path's capacity.
+            // Passing the ten-MTU quota must not end ACK-clocked growth while
+            // the configured startup budget still has room.
+            for packets in [10, 20, 40] {
+                assert!(packets * 1200 <= bbr.window());
+                bbr.on_app_limited(0);
+                let sent = now;
+                let mut flight = Vec::new();
+                for index in 0..packets {
+                    let state = bbr.on_packet_sent(sent, index * 1200);
+                    bbr.on_sent(sent, 1200, number);
+                    number += 1;
+                    flight.push(state);
+                }
+                now += delay;
+                for state in flight {
+                    bbr.on_packet_acked(now, sent, 1200, state);
+                    bbr.on_ack(now, sent, 1200, true, &rtt);
+                }
+                bbr.on_rtt_sample(now, sent, delay);
+                bbr.on_end_acks(now, 0, true, Some(number - 1));
+                rtt.update(Duration::ZERO, delay);
+                acknowledged += packets * 1200;
+                assert!(acknowledged < bbr.init_cwnd);
+                assert_eq!(bbr.mode, Mode::Startup);
+                assert_eq!(bbr.window(), initial + acknowledged);
+                if low_latency {
+                    bbr.on_low_latency_mode();
+                    assert_eq!(bbr.window(), initial + acknowledged);
+                }
+                now += Duration::from_millis(1);
+            }
+        }
     }
 
     #[test]
