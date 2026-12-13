@@ -2082,7 +2082,8 @@ struct PathPace {
 impl PathPace {
     #[cfg(test)]
     fn new(connection: usize, now_us: u64, ceiling: u64) -> Self {
-        let mut credit = outbound::Pacer::for_sender(ceiling.min(20_000_000), 2 * PART_WIRE_BYTES);
+        let mut credit =
+            outbound::Pacer::for_sender(ceiling.min(super::GAME_RATE_BPS), 2 * PART_WIRE_BYTES);
         credit.set_rate(now_us, credit.rate());
         Self {
             connection,
@@ -2116,7 +2117,7 @@ impl PathPace {
         let initial_cap = if multipath && prior_lossy {
             8_000_000
         } else {
-            20_000_000
+            super::GAME_RATE_BPS
         };
         let initial_rate = ceiling.min(initial_cap);
         let mut credit = outbound::Pacer::for_sender(initial_rate, 2 * PART_WIRE_BYTES);
@@ -4162,7 +4163,10 @@ mod tests {
         let cap = PART_WIRE_BYTES + super::super::GAME_PACKET_RESERVE;
         let mut pacer = outbound::Pacer::new(100_000_000, cap);
         let mut groups = std::array::from_fn(|_| outbound::Pacer::new(100_000_000, cap));
-        writes.path_pace[0] = Some(PathPace::new(outgoing.stable_id(), 0, 20_000_000));
+        let mut path_pace = PathPace::new(outgoing.stable_id(), 0, 20_000_000);
+        // Isolate the in-flight gate with an established 20 Mbps native pace.
+        path_pace.credit.set_rate(0, 20_000_000);
+        writes.path_pace[0] = Some(path_pace);
 
         // Fill real packet flight with unreliable DATAGRAMs. No STREAM storage
         // is involved, so an unsent-only gate would incorrectly admit native data.
@@ -4911,6 +4915,8 @@ mod tests {
     fn mixed_path_pace_recovers_from_loss_below_single_sample_packet_threshold() {
         const CEILING: u64 = 20_000_000;
         let mut pace = PathPace::new(77, 0, CEILING);
+        // Recovery keeps the same established rate, independently of its seed.
+        pace.credit.set_rate(0, CEILING);
         let initial_rate = pace.observe_rate(
             100_000,
             CEILING,
@@ -4970,6 +4976,7 @@ mod tests {
             "generation",
         ] {
             let mut pace = PathPace::new(77, 0, CEILING);
+            pace.credit.set_rate(0, CEILING);
             pace.observe_rate(
                 100_000,
                 CEILING,
@@ -5107,13 +5114,52 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn mixed_path_pace_starts_with_game_rate_and_real_elapsed_credit() {
+        let pair = super::super::sender_ready_tests::Pair::connect().await;
+        let path = pair.path();
+        let connection = path.conn.stable_id();
+        let now_us = 100_000;
+        let burst = 2 * PART_WIRE_BYTES;
+        for multipath in [false, true] {
+            for (ceiling, expected_rate) in [
+                (4_000_000, 4_000_000),
+                (100_000_000, super::super::GAME_RATE_BPS),
+            ] {
+                for mut pace in [
+                    PathPace::for_connection(connection, &path.conn, now_us, ceiling, multipath),
+                    PathPace::new(connection, now_us, ceiling),
+                ] {
+                    assert_eq!(pace.credit.rate(), expected_rate);
+                    assert!(pace.credit.available(burst));
+                    assert!(!pace.credit.available(burst + 1));
+                    pace.credit.spend(burst);
+                    pace.observe(&path.conn, now_us, ceiling);
+                    assert!(!pace.credit.available(1), "the same time creates no credit");
+
+                    pace.observe(&path.conn, now_us + 1_000, ceiling);
+                    let earned = (expected_rate / 8_000) as usize;
+                    assert!(pace.credit.available(earned));
+                    assert!(!pace.credit.available(earned + 1));
+                    pace.observe(&path.conn, now_us + 99_999, ceiling);
+                    assert_eq!(pace.credit.rate(), expected_rate);
+                    assert_eq!(pace.sampled_us, now_us, "feedback still waits for 100 ms");
+                    assert!(pace.credit.available(burst));
+                    assert!(!pace.credit.available(burst + 1));
+                }
+            }
+        }
+    }
+
     #[test]
     fn mixed_path_pace_retains_single_window_growth_with_low_loss() {
         for (initial_rate, packets, lost, tx_bytes, expected) in [
             (4_000_000, 48, 0, 60_000, 4_400_000),
+            (10_000_000, 100, 0, 125_000, 11_000_000),
             (20_000_000, 201, 1, 260_000, 22_000_000),
         ] {
             let mut pace = PathPace::new(77, 0, initial_rate);
+            pace.credit.set_rate(0, initial_rate);
             assert_eq!(
                 pace.observe_rate(
                     100_000,
@@ -5137,7 +5183,7 @@ mod tests {
     #[test]
     fn mixed_path_pace_exposes_active_connection_rate_with_rate_aware_burst() {
         let mut pace = PathPace::new(77, 100_000, 50_000_000);
-        assert_eq!(pace.credit.rate(), 20_000_000);
+        assert_eq!(pace.credit.rate(), super::super::GAME_RATE_BPS);
         // Rate-aware burst holds > 2 ms of 50 Mbps after refill without fixed 4 KiB stall.
         pace.credit.set_rate(100_000, 50_000_000);
         pace.credit.refill(105_000);
@@ -6010,7 +6056,7 @@ mod tests {
         assert_eq!(bloated.update(now_us, sample), None);
         assert_eq!(bloated.current, 2 * INITIAL_SEND_WINDOW);
 
-        // 2. Multi-path `MixedWrites::drain` starts clean siblings at 12 Mbps,
+        // 2. Multi-path `MixedWrites::drain` starts clean siblings at the Game rate,
         // records non-zero `expected_rtt`, and skips starting new 32 KiB records
         // on a heavily lossy slow straggler while a fast sibling is open.
         let pair0 = super::super::sender_ready_tests::Pair::connect().await;
@@ -6052,7 +6098,7 @@ mod tests {
         let mut writes = MixedWrites::default();
         let mut slow_pace =
             PathPace::for_connection(slow_cid, &paths[1].conn, 100_000, 100_000_000, true);
-        assert_eq!(slow_pace.credit.rate(), 20_000_000);
+        assert_eq!(slow_pace.credit.rate(), super::super::GAME_RATE_BPS);
         slow_pace.credit.set_rate(100_000, 3_000_000);
         slow_pace.loss_permille = 850;
         writes.path_pace[1] = Some(slow_pace);
