@@ -578,10 +578,11 @@ impl Controller for Bbr {
 
         self.update_recovery_state(is_round_start);
 
-        // Require measured delivery plus at least 2% of the window and four
-        // full packets' worth of loss between ACK batches. A short queue can
-        // overflow before the initial window has all been acknowledged.
-        let burst_loss = self.loss_state.lost_bytes >= self.min_cwnd
+        // Require confirmation of the configured initial window and measured
+        // delivery before loss between ACK batches can end startup. Retain
+        // both the 2% window threshold and four full packets' worth of loss.
+        let burst_loss = self.acked_bytes >= self.init_cwnd
+            && self.loss_state.lost_bytes >= self.min_cwnd
             && self.loss_state.lost_bytes >= self.cwnd.div_ceil(50)
             && self.max_bandwidth.get_estimate() > 0;
         if burst_loss && self.mode != Mode::ProbeRtt {
@@ -1024,67 +1025,99 @@ mod regression_tests {
     }
 
     #[test]
-    fn measured_first_flight_loss_drains_before_an_initial_window_is_acked() {
+    fn measured_loss_preserves_startup_until_the_initial_window_is_acked() {
         let sent = Instant::now();
         let delay = Duration::from_millis(27);
         let now = sent + delay;
         let mut rtt = RttEstimator::new(delay);
         rtt.update(Duration::ZERO, delay);
-        let first_ack = |initial_window, acked_packets| {
+        let after_delivery = |initial_window, acked_packets, remaining_packets, measured| {
             let mut config = BbrConfig::default();
             config.initial_window(initial_window);
             let mut bbr = Bbr::new(Arc::new(config), 1200);
             let mut packets = Vec::new();
-            for number in 0..40 {
+            for number in 0..acked_packets {
                 let state = bbr.on_packet_sent(sent, number * 1200);
                 bbr.on_sent(sent, 1200, number);
                 packets.push(state);
             }
-            for state in packets.into_iter().take(acked_packets) {
-                bbr.on_packet_acked(now, sent, 1200, state);
+            for state in packets {
+                bbr.on_packet_acked(now, sent, 1200, if measured { state } else { None });
                 bbr.on_ack(now, sent, 1200, false, &rtt);
             }
-            let flight = (40 - acked_packets as u64) * 1200;
             if acked_packets > 0 {
                 bbr.on_rtt_sample(now, sent, delay);
-                bbr.on_end_acks(now, flight, false, Some(acked_packets as u64 - 1));
+                bbr.on_end_acks(now, 0, false, Some(acked_packets - 1));
             }
             assert_eq!(bbr.mode, Mode::Startup);
-            assert!(bbr.acked_bytes < bbr.init_cwnd);
+            assert_eq!(bbr.acked_bytes, acked_packets * 1200);
+            // Send the next flight only after the first acknowledgements have
+            // made room. Every remaining byte has an actual send callback.
+            let flight = remaining_packets * 1200;
+            assert!(
+                flight <= bbr.window(),
+                "initial={initial_window} acked_packets={acked_packets} remaining_packets={remaining_packets} measured={measured} flight={flight} window={}",
+                bbr.window()
+            );
+            for number in 0..remaining_packets {
+                let _ = bbr.on_packet_sent(now, number * 1200);
+                bbr.on_sent(now, 1200, acked_packets + number);
+            }
             (bbr, flight)
         };
         let after_loss = |mut bbr: Bbr, flight: u64, lost| {
-            bbr.on_congestion_event(now, sent, false, lost);
-            bbr.on_end_acks(now + Duration::from_millis(1), flight - lost, true, None);
+            let lost_at = now + delay;
+            bbr.on_congestion_event(lost_at, now, false, lost);
+            bbr.on_end_acks(lost_at, flight - lost, true, None);
             bbr
         };
 
-        // Only eight packets of the first flight were confirmed. Actual loss
-        // must still end startup instead of waiting for 240 kB of delivery.
         let initial_window = BbrConfig::default().initial_window;
-        let (measured, flight) = first_ack(initial_window, 8);
+        let loss = 12_000;
+        for acked_packets in [8, initial_window / 1200 - 1] {
+            let (short, flight) = after_delivery(initial_window, acked_packets, 40, true);
+            assert!(short.max_bandwidth.get_estimate() > 0);
+            assert!(short.acked_bytes < initial_window);
+            assert!(loss >= short.min_cwnd && loss >= short.cwnd.div_ceil(50));
+            let window = short.window();
+            let pacing = short.pacing_rate();
+            let rejected = after_loss(short, flight, loss);
+            assert_eq!(rejected.mode, Mode::Startup);
+            assert!(!rejected.small_probe);
+            assert_eq!(rejected.window(), window);
+            assert_eq!(rejected.pacing_rate(), pacing);
+        }
+
+        // Once the original initial allowance is confirmed, the same loss
+        // still drains a busy measured flight between ACK rounds.
+        let (measured, flight) = after_delivery(initial_window, initial_window / 1200, 220, true);
         assert!(measured.max_bandwidth.get_estimate() > 0);
+        assert_eq!(measured.acked_bytes, initial_window);
         let below_fraction = measured.cwnd.div_ceil(50) - 1;
         assert!(below_fraction >= measured.min_cwnd);
         let rejected = after_loss(measured.clone(), flight, below_fraction);
         assert_eq!(rejected.mode, Mode::Startup);
         assert!(!rejected.small_probe);
-        let drained = after_loss(measured.clone(), flight, 7200);
+        let drained = after_loss(measured.clone(), flight, loss);
         assert_eq!(drained.mode, Mode::Drain);
         assert!(drained.small_probe);
         assert!(drained.pacing_rate() < measured.pacing_rate());
 
         // Isolate the four-MTU threshold from the percentage threshold.
-        let (small, flight) = first_ack(120_000, 8);
+        let (small, flight) = after_delivery(48_000, 40, 49, true);
         let below_packets = small.min_cwnd - 1;
         assert!(below_packets >= small.cwnd.div_ceil(50));
-        let rejected = after_loss(small, flight, below_packets);
+        let rejected = after_loss(small.clone(), flight, below_packets);
         assert_eq!(rejected.mode, Mode::Startup);
         assert!(!rejected.small_probe);
+        let drained = after_loss(small.clone(), flight, small.min_cwnd);
+        assert_eq!(drained.mode, Mode::Drain);
+        assert!(drained.small_probe);
 
-        let (cold, flight) = first_ack(initial_window, 0);
+        let (cold, flight) = after_delivery(initial_window, initial_window / 1200, 200, false);
+        assert_eq!(cold.acked_bytes, initial_window);
         assert_eq!(cold.max_bandwidth.get_estimate(), 0);
-        let rejected = after_loss(cold, flight, 7200);
+        let rejected = after_loss(cold, flight, loss);
         assert_eq!(rejected.mode, Mode::Startup);
         assert!(!rejected.small_probe);
     }

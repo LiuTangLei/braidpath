@@ -237,6 +237,11 @@ impl Pair {
         Self::connect_with_send_buffer(transport::DEFAULT_DATAGRAM_SEND_BUFFER_BYTES).await
     }
 
+    pub(super) fn rebind_client(&self) -> std::io::Result<()> {
+        self._client
+            .rebind(std::net::UdpSocket::bind("127.0.0.1:0")?)
+    }
+
     async fn connect_with_send_buffer(datagram_send_buffer_bytes: usize) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let identity = temp.path().join("identity");

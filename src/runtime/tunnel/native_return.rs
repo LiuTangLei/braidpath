@@ -2003,6 +2003,7 @@ struct PathPaceSample {
     packets: u64,
     lost: u64,
     tx_bytes: u64,
+    native_acked_delta: u64,
     rtt_excess: std::time::Duration,
 }
 
@@ -2067,12 +2068,16 @@ impl PaceRecovery {
 
 struct PathPace {
     connection: usize,
+    path_epoch: u64,
     queued: Arc<AtomicUsize>,
     credit: outbound::Pacer,
     sampled_us: u64,
     packets: u64,
     lost: u64,
     tx_bytes: u64,
+    native_acked: u64,
+    startup_cap_limited: bool,
+    clean_start: bool,
     send_window: u64,
     loss_permille: u64,
     queue_braked: bool,
@@ -2085,14 +2090,19 @@ impl PathPace {
         let mut credit =
             outbound::Pacer::for_sender(ceiling.min(super::GAME_RATE_BPS), 2 * PART_WIRE_BYTES);
         credit.set_rate(now_us, credit.rate());
+        let clean_start = credit.rate() < ceiling.min(20_000_000);
         Self {
             connection,
+            path_epoch: 0,
             queued: Arc::new(AtomicUsize::new(0)),
             credit,
             sampled_us: now_us,
             packets: 0,
             lost: 0,
             tx_bytes: 0,
+            native_acked: 0,
+            startup_cap_limited: false,
+            clean_start,
             send_window: MIXED_SEND_WINDOW,
             loss_permille: 0,
             queue_braked: false,
@@ -2140,12 +2150,18 @@ impl PathPace {
         };
         Self {
             connection,
+            path_epoch: stats.path.pacing_epoch,
             queued: Arc::new(AtomicUsize::new(0)),
             credit,
             sampled_us: now_us,
             packets: stats.path.sent_packets,
             lost: stats.path.lost_packets,
             tx_bytes: stats.udp_tx.bytes,
+            native_acked: stats
+                .stream_payload_bytes_acked
+                .saturating_sub(stats.reserved_stream_payload_bytes_acked),
+            startup_cap_limited: false,
+            clean_start: !prior_lossy && initial_rate < ceiling.min(20_000_000),
             send_window,
             loss_permille,
             queue_braked: false,
@@ -2159,6 +2175,7 @@ impl PathPace {
 
     fn observe_work(&mut self, now_us: u64, active: bool, probing_rtt: bool) {
         if !active || probing_rtt {
+            self.startup_cap_limited = false;
             self.recovery.reset(now_us);
         }
     }
@@ -2174,9 +2191,23 @@ impl PathPace {
         let packets = path.sent_packets.saturating_sub(self.packets);
         let lost = path.lost_packets.saturating_sub(self.lost);
         let tx_bytes = stats.udp_tx.bytes.saturating_sub(self.tx_bytes);
+        let native_acked = stats
+            .stream_payload_bytes_acked
+            .saturating_sub(stats.reserved_stream_payload_bytes_acked);
+        if self.path_epoch != path.pacing_epoch {
+            // ACK totals span path epochs on the same connection. Old-path
+            // deliveries must never reopen this one-time startup allowance.
+            self.path_epoch = path.pacing_epoch;
+            self.clean_start = false;
+            self.startup_cap_limited = false;
+            self.recovery.reset(now_us);
+            self.native_acked = native_acked;
+        }
+        let native_acked_delta = native_acked.saturating_sub(self.native_acked);
         self.packets = path.sent_packets;
         self.lost = path.lost_packets;
         self.tx_bytes = stats.udp_tx.bytes;
+        self.native_acked = native_acked;
         self.sampled_us = now_us;
 
         let applied = self.observe_rate(
@@ -2187,6 +2218,7 @@ impl PathPace {
                 packets,
                 lost,
                 tx_bytes,
+                native_acked_delta,
                 rtt_excess: path.rtt.saturating_sub(path.min_rtt),
             },
             || conn.probing_rtt_hint(),
@@ -2218,8 +2250,14 @@ impl PathPace {
             packets,
             lost,
             tx_bytes,
+            native_acked_delta,
             rtt_excess,
         } = sample;
+        let startup_cap_limited = std::mem::take(&mut self.startup_cap_limited);
+        // Capture continuity before sparse recovery consumes or resets its window.
+        let uninterrupted = elapsed_us > 0
+            && elapsed_us <= PACE_RECOVERY_MAX_US
+            && now_us.saturating_sub(elapsed_us) >= self.recovery.after_us;
         if packets >= 16 {
             let sample_permille = (lost.saturating_mul(1_000) / packets).min(1_000);
             self.loss_permille = if sample_permille < 10 {
@@ -2241,7 +2279,7 @@ impl PathPace {
         let deeply_queued = packets >= 64 && rtt_excess > std::time::Duration::from_millis(15);
         let heavy_loss = packets >= 32 && lost.saturating_mul(20) >= packets;
         let lossy = packets >= 48 && lost.saturating_mul(200) > packets;
-        // Keep the original single-window confidence and loss decisions.
+        // Keep the original single-window confidence and loss thresholds.
         // Only sparse, continuously clean progress can borrow confidence from
         // adjacent windows, with the same measured-rate growth envelope.
         let recovery_bps = self
@@ -2250,7 +2288,7 @@ impl PathPace {
             .map(|rate| rate.min(ceiling));
         // RTT includes both directions. Apply one gentle delay brake per
         // moderate episode without exiting initial ramp on a single upload RTT
-        // bump; deep queueing or local loss records real bottleneck pressure so
+        // bump; deep queueing or heavy loss records real bottleneck pressure so
         // the pacer cruises gently without repeatedly hitting tail drop on a
         // shared Game session.
         let next = if heavy_loss {
@@ -2261,7 +2299,9 @@ impl PathPace {
                 rate
             };
             (cap_base * 4 / 5).max(3_000_000)
-        } else if lossy {
+        } else if lossy && queued {
+            // Light loss needs queue evidence before native admission adds a
+            // brake or extends pressure. Quinn still observes every lost packet.
             self.last_pressure_us = Some(now_us);
             (loss_base * 9 / 10).max(4_000_000)
         } else if deeply_queued && !probing_rtt() {
@@ -2290,12 +2330,36 @@ impl PathPace {
             };
             let growth_bps = recovery_bps.unwrap_or(actual_bps);
             let envelope = (growth_bps.saturating_mul(headroom) / 100).max(min_envelope);
+            // The conservative seed protects the period without delivery feedback.
+            // Only real native ACKs and an otherwise-admissible, credit-blocked
+            // part can restore the existing initial envelope. Sent packets or
+            // small HTTP/3 control ACKs alone do not establish that service.
+            let grown = if self.clean_start
+                && startup_cap_limited
+                && uninterrupted
+                && (super::GAME_RATE_BPS..20_000_000).contains(&rate)
+                && packets >= 48
+                && lost == 0
+                && self.loss_permille == 0
+                && self.last_pressure_us.is_none()
+                && native_acked_delta >= PART_BYTES as u64
+            {
+                let delivered_bps = (u128::from(native_acked_delta) * 8_000_000
+                    / u128::from(elapsed_us))
+                .min(u128::from(u64::MAX)) as u64;
+                grown.max(rate.saturating_add(delivered_bps).min(20_000_000))
+            } else {
+                grown
+            };
             grown.min(envelope.max(rate))
         } else {
             rate
         };
         self.queue_braked = queued;
         let applied = next.min(ceiling);
+        if applied >= ceiling.min(20_000_000) {
+            self.clean_start = false;
+        }
         self.credit.set_rate(now_us, applied);
         applied
     }
@@ -2588,6 +2652,7 @@ impl MixedWrites {
             // pacer while keeping the conservative wire allowance on shared caps.
             let pace_cost = count + H3_PART_ALLOWANCE + count.div_ceil(1200) * 48;
             if !path_pace.credit.available(pace_cost) {
+                path_pace.startup_cap_limited = true;
                 continue;
             }
             path_pace.credit.spend(pace_cost);
@@ -4213,6 +4278,10 @@ mod tests {
         assert!(reader.rx.is_empty());
         assert!(writes.partial[0].is_none());
         assert_eq!(queue.len(), 1);
+        assert!(
+            !writes.path_pace[0].as_ref().unwrap().startup_cap_limited,
+            "real cwnd blocking is not path-credit evidence"
+        );
         assert_eq!(writes.queued_bytes(&paths[0]), 0);
         assert_eq!(paths[0].native_return.as_ref().unwrap().written_bytes(), 0);
         assert!(pacer.available(cap) && groups[2].available(cap));
@@ -4399,6 +4468,7 @@ mod tests {
                         packets: 40,
                         lost: 0,
                         tx_bytes: 48_000,
+                        native_acked_delta: 0,
                         rtt_excess: Duration::ZERO,
                     },
                     || false,
@@ -4925,6 +4995,7 @@ mod tests {
                 packets: 64,
                 lost: 4,
                 tx_bytes: 62_500,
+                native_acked_delta: 0,
                 rtt_excess: std::time::Duration::ZERO,
             },
             || false,
@@ -4938,6 +5009,7 @@ mod tests {
             packets: 40,
             lost: 0,
             tx_bytes: 48_000,
+            native_acked_delta: 0,
             rtt_excess: std::time::Duration::ZERO,
         };
         let rates: Vec<_> = (1..=6)
@@ -4963,6 +5035,7 @@ mod tests {
             packets: 40,
             lost: 0,
             tx_bytes: 48_000,
+            native_acked_delta: 0,
             rtt_excess: std::time::Duration::ZERO,
         };
         for interruption in [
@@ -5071,6 +5144,7 @@ mod tests {
             packets,
             lost: 0,
             tx_bytes,
+            native_acked_delta: 0,
             rtt_excess: std::time::Duration::ZERO,
         };
         let mut recovery = PaceRecovery::default();
@@ -5151,6 +5225,413 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn mixed_path_pace_startup_baselines_real_acks_and_excludes_reserved_streams() {
+        use std::time::Duration;
+
+        async fn deliver(conn: &quinn::Connection, bytes: usize, reserved: bool) {
+            let before = conn.stats().stream_payload_bytes_acked;
+            let mut send = conn.open_uni().await.unwrap();
+            if reserved {
+                conn.reserve_stream_send_window(send.id(), bytes as u64);
+            }
+            send.write_all(&vec![7; bytes]).await.unwrap();
+            send.finish().unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let mut tick = tokio::time::interval(Duration::from_millis(1));
+                while conn.stats().stream_payload_bytes_acked < before + bytes as u64 {
+                    tick.tick().await;
+                }
+            })
+            .await
+            .expect("real peer ACKs account for the STREAM payload");
+        }
+
+        let pair = super::super::sender_ready_tests::Pair::connect().await;
+        let path = pair.path();
+        let conn = &path.conn;
+        deliver(conn, 2 * PART_BYTES, false).await;
+        let baseline = conn.stats().stream_payload_bytes_acked;
+        let mut pace = PathPace::for_connection(conn.stable_id(), conn, 100_000, 55_000_000, false);
+        assert_eq!(pace.native_acked, baseline);
+        pace.startup_cap_limited = true;
+        pace.observe(conn, 200_000, 55_000_000);
+        assert_eq!(pace.credit.rate(), super::super::GAME_RATE_BPS);
+        assert_eq!(
+            pace.native_acked, baseline,
+            "old ACKs cannot authorize startup"
+        );
+
+        deliver(conn, 3 * PART_BYTES, true).await;
+        assert_eq!(
+            conn.stats().reserved_stream_payload_bytes_acked,
+            (3 * PART_BYTES) as u64
+        );
+        pace.startup_cap_limited = true;
+        pace.observe(conn, 300_000, 55_000_000);
+        assert_eq!(
+            pace.native_acked, baseline,
+            "reserved UDP carrier ACKs are excluded"
+        );
+        assert_eq!(pace.credit.rate(), super::super::GAME_RATE_BPS);
+
+        deliver(conn, 4 * PART_BYTES, false).await;
+        pace.observe(conn, 400_000, 55_000_000);
+        assert_eq!(pace.native_acked, baseline + (4 * PART_BYTES) as u64);
+        let mut replacement =
+            PathPace::for_connection(conn.stable_id(), conn, 400_000, 55_000_000, false);
+        assert_eq!(replacement.native_acked, pace.native_acked);
+        replacement.startup_cap_limited = true;
+        replacement.observe(conn, 500_000, 55_000_000);
+        assert_eq!(replacement.credit.rate(), super::super::GAME_RATE_BPS);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn mixed_path_pace_startup_rebind_discards_previous_path_evidence() {
+        use std::time::Duration;
+
+        let pair = super::super::sender_ready_tests::Pair::connect().await;
+        let path = pair.path();
+        let conn = &path.conn;
+        let connection = conn.stable_id();
+        let mut pace = PathPace::for_connection(connection, conn, 100_000, 55_000_000, false);
+        let old_epoch = pace.path_epoch;
+        let baseline = pace.native_acked;
+        pace.credit.set_rate(100_000, 16_000_000);
+        // Exercise the real ACK counters before migration, but leave this
+        // progress unsampled by PathPace. Each stream fits the fixture's 16 KiB
+        // receive window without requiring an application reader.
+        let data = [7; 8 * PART_BYTES];
+        for _ in 0..8 {
+            let mut send = conn.open_uni().await.unwrap();
+            send.write_all(&data).await.unwrap();
+            send.finish().unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut tick = tokio::time::interval(Duration::from_millis(1));
+            while conn.stats().stream_payload_bytes_acked < baseline + (8 * data.len()) as u64 {
+                tick.tick().await;
+            }
+        })
+        .await
+        .expect("the old path supplies actual native ACK evidence");
+        pace.startup_cap_limited = true;
+        pair.rebind_client().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut tick = tokio::time::interval(Duration::from_millis(1));
+            while conn.stats().path.pacing_epoch == old_epoch {
+                tick.tick().await;
+            }
+        })
+        .await
+        .expect("real endpoint rebind changes the pacing epoch");
+        let stats = conn.stats();
+        assert_eq!(conn.stable_id(), connection);
+        assert!(stats.path.sent_packets.saturating_sub(pace.packets) >= 48);
+        assert!(stats.stream_payload_bytes_acked > baseline);
+        pace.observe(conn, 200_000, 55_000_000);
+        assert_eq!(pace.path_epoch, stats.path.pacing_epoch);
+        assert!(
+            !pace.clean_start,
+            "old ACKs may arrive in later windows too"
+        );
+        assert!(!pace.startup_cap_limited);
+        assert_eq!(pace.recovery.after_us, 200_000);
+        assert_eq!(
+            pace.native_acked,
+            stats.stream_payload_bytes_acked - stats.reserved_stream_payload_bytes_acked
+        );
+        assert!(
+            pace.credit.rate() <= 17_600_000,
+            "retain at most the original 10% growth, not the 20 Mbps startup allowance"
+        );
+        assert_ne!(
+            pace.credit.rate(),
+            super::super::GAME_RATE_BPS,
+            "do not restart the seed"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn mixed_path_pace_startup_records_only_its_own_credit_blocking() {
+        let pair = super::super::sender_ready_tests::Pair::connect().await;
+        let mut path = pair.path();
+        let (writer, mut reader) = mixed_channel();
+        path.native_return = Some(writer);
+        let paths = vec![path];
+        let group = usize::from(paths[0].group);
+        let mut queue = outbound::Queue::default();
+        queue
+            .push(outbound::Pending {
+                game_datagram: false,
+                data: Bytes::from(vec![7; PART_BYTES]),
+                created: Instant::now(),
+                flow: Some(stream::data_flow(17)),
+                record_id: Some(42),
+                block: None,
+                small: false,
+                hold: None,
+            })
+            .ok()
+            .unwrap();
+        let mut writes = MixedWrites::default();
+        let mut pace = PathPace::for_connection(
+            paths[0].conn.stable_id(),
+            &paths[0].conn,
+            100_000,
+            100_000_000,
+            false,
+        );
+        pace.credit.spend(2 * PART_WIRE_BYTES);
+        writes.path_pace[0] = Some(pace);
+        let mut cursor = 0;
+        let cap = 64 * 1024;
+        let mut pacer = outbound::Pacer::new(100_000_000, cap);
+        let mut groups = std::array::from_fn(|_| outbound::Pacer::new(100_000_000, cap));
+        pacer.refill(100_000);
+        for group in &mut groups {
+            group.refill(100_000);
+        }
+        for blocked in ["aggregate", "group", "path"] {
+            match blocked {
+                "aggregate" => pacer.spend(cap),
+                "group" => groups[group].spend(cap),
+                _ => {}
+            }
+            writes.drain(
+                &mut queue,
+                &paths,
+                0,
+                &mut cursor,
+                &mut pacer,
+                &mut groups,
+                100_000,
+                0,
+                None,
+            );
+            assert!(reader.rx.is_empty());
+            assert_eq!(queue.len(), 1);
+            assert_eq!(
+                writes.path_pace[0].as_ref().unwrap().startup_cap_limited,
+                blocked == "path",
+                "{blocked}"
+            );
+            match blocked {
+                "aggregate" => pacer.refund(cap),
+                "group" => groups[group].refund(cap),
+                _ => {}
+            }
+        }
+        writes.drain(
+            &mut queue,
+            &paths,
+            0,
+            &mut cursor,
+            &mut pacer,
+            &mut groups,
+            102_000,
+            0,
+            None,
+        );
+        let part = reader
+            .rx
+            .try_recv()
+            .expect("elapsed time earns a real native part");
+        assert_eq!(part.data.len(), PART_BYTES);
+        assert!(part.last && queue.is_empty());
+        let paid = PART_BYTES + H3_PART_ALLOWANCE + PART_BYTES.div_ceil(1200) * 48;
+        let earned = (super::super::GAME_RATE_BPS * 2_000 / 8_000_000) as usize;
+        let pace = writes.path_pace[0].as_ref().unwrap();
+        assert!(pace.credit.available(earned - paid));
+        assert!(!pace.credit.available(earned - paid + 1));
+        drop(part);
+        writes.drain(
+            &mut queue,
+            &paths,
+            0,
+            &mut cursor,
+            &mut pacer,
+            &mut groups,
+            102_001,
+            0,
+            None,
+        );
+        assert!(!writes.path_pace[0].as_ref().unwrap().startup_cap_limited);
+    }
+
+    #[test]
+    fn mixed_path_pace_startup_uses_confirmed_service_without_minting_credit() {
+        const CEILING: u64 = 55_000_000;
+        let mut pace = PathPace::new(77, 0, CEILING);
+        let sample = PathPaceSample {
+            elapsed_us: 100_000,
+            packets: 100,
+            lost: 0,
+            tx_bytes: 125_000,
+            native_acked_delta: 75_000,
+            rtt_excess: std::time::Duration::ZERO,
+        };
+        pace.credit.refill(100_000);
+        pace.credit.spend(2 * PART_WIRE_BYTES);
+        pace.startup_cap_limited = true;
+        assert_eq!(
+            pace.observe_rate(100_000, CEILING, sample, || false),
+            16_000_000,
+            "add at most the 6 Mbps actually acknowledged in this window"
+        );
+        assert!(
+            !pace.startup_cap_limited,
+            "consume the blocked-work evidence"
+        );
+        assert!(!pace.credit.available(1), "a rate change creates no credit");
+        pace.credit.refill(100_001);
+        assert!(pace.credit.available(2));
+        assert!(!pace.credit.available(3));
+        pace.credit.spend(2);
+
+        pace.startup_cap_limited = true;
+        assert_eq!(
+            pace.observe_rate(200_000, CEILING, sample, || false),
+            20_000_000,
+            "initial recovery ends at the existing envelope"
+        );
+        assert!(!pace.clean_start);
+        pace.startup_cap_limited = true;
+        let busy = PathPaceSample {
+            tx_bytes: 275_000,
+            native_acked_delta: 200_000,
+            ..sample
+        };
+        assert_eq!(
+            pace.observe_rate(300_000, CEILING, busy, || false),
+            22_000_000
+        );
+        pace.credit.set_rate(300_000, 18_000_000);
+        pace.startup_cap_limited = true;
+        assert_eq!(
+            pace.observe_rate(400_000, CEILING, busy, || false),
+            19_800_000,
+            "a later rate decrease cannot reopen initial recovery"
+        );
+        for ceiling in [4_000_000, 15_000_000] {
+            let mut pace = PathPace::new(77, 0, ceiling);
+            pace.startup_cap_limited = true;
+            assert_eq!(pace.observe_rate(100_000, ceiling, busy, || false), ceiling);
+            assert!(
+                !pace.clean_start,
+                "the configured ceiling completes startup"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_path_pace_startup_requires_clean_native_ack_and_own_backpressure() {
+        const CEILING: u64 = 55_000_000;
+        for (case, expected) in [
+            ("no_ack", 11_000_000),
+            ("control_ack", 11_000_000),
+            ("not_cap_limited", 11_000_000),
+            ("too_few_packets", 10_000_000),
+            ("light_loss", 11_000_000),
+            ("queue", 9_500_000),
+            ("old_pressure", 10_000_000),
+            ("old_loss", 11_000_000),
+            ("probe", 10_000_000),
+            ("prior_lossy_start", 8_800_000),
+        ] {
+            let mut pace = PathPace::new(77, 0, CEILING);
+            pace.startup_cap_limited = true;
+            let mut sample = PathPaceSample {
+                elapsed_us: 100_000,
+                packets: 100,
+                lost: 0,
+                tx_bytes: 125_000,
+                native_acked_delta: 75_000,
+                rtt_excess: std::time::Duration::ZERO,
+            };
+            match case {
+                "no_ack" => sample.native_acked_delta = 0,
+                "control_ack" => sample.native_acked_delta = PART_BYTES as u64 - 1,
+                "not_cap_limited" => pace.startup_cap_limited = false,
+                "too_few_packets" => sample.packets = 47,
+                "light_loss" => sample.lost = 1,
+                "queue" => sample.rtt_excess = std::time::Duration::from_millis(11),
+                "old_pressure" => pace.last_pressure_us = Some(0),
+                "old_loss" => pace.loss_permille = 20,
+                "probe" => {}
+                "prior_lossy_start" => {
+                    pace.credit.set_rate(0, 8_000_000);
+                    pace.clean_start = false;
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                pace.observe_rate(100_000, CEILING, sample, || case == "probe"),
+                expected,
+                "{case}"
+            );
+            assert!(!pace.startup_cap_limited, "{case}");
+            if case == "prior_lossy_start" {
+                pace.credit.set_rate(100_000, super::super::GAME_RATE_BPS);
+                pace.startup_cap_limited = true;
+                assert_eq!(
+                    pace.observe_rate(200_000, CEILING, sample, || false),
+                    11_000_000,
+                    "the lossy 8 Mbps start remains excluded after its rate grows"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_path_pace_startup_discards_interrupted_ack_evidence() {
+        const CEILING: u64 = 55_000_000;
+        for interruption in ["idle", "probe", "long_gap", "generation"] {
+            let mut pace = PathPace::new(77, 0, CEILING);
+            pace.startup_cap_limited = true;
+            let mut sample = PathPaceSample {
+                elapsed_us: 100_000,
+                packets: 100,
+                lost: 0,
+                tx_bytes: 125_000,
+                native_acked_delta: 75_000,
+                rtt_excess: std::time::Duration::ZERO,
+            };
+            let mut now_us = 100_000;
+            match interruption {
+                "idle" | "probe" => {
+                    pace.observe_work(50_000, interruption != "idle", interruption == "probe");
+                    assert!(!pace.startup_cap_limited);
+                    // New blocked work cannot rehabilitate ACKs from a window
+                    // that still includes the earlier idle/probe interval.
+                    pace.startup_cap_limited = true;
+                }
+                "long_gap" => {
+                    now_us = PACE_RECOVERY_MAX_US + 1;
+                    sample.elapsed_us = now_us;
+                }
+                "generation" => {
+                    pace = PathPace::new(88, 50_000, CEILING);
+                    assert!(!pace.startup_cap_limited);
+                    pace.startup_cap_limited = true;
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                pace.observe_rate(now_us, CEILING, sample, || false),
+                11_000_000,
+                "{interruption}: retain only the original growth"
+            );
+            pace.startup_cap_limited = true;
+            sample.elapsed_us = 100_000;
+            assert_eq!(
+                pace.observe_rate(now_us + 100_000, CEILING, sample, || false),
+                17_000_000,
+                "{interruption}: a new complete clean window can qualify"
+            );
+        }
+    }
+
     #[test]
     fn mixed_path_pace_retains_single_window_growth_with_low_loss() {
         for (initial_rate, packets, lost, tx_bytes, expected) in [
@@ -5169,6 +5650,7 @@ mod tests {
                         packets,
                         lost,
                         tx_bytes,
+                        native_acked_delta: 0,
                         rtt_excess: std::time::Duration::ZERO,
                     },
                     || false,
@@ -5177,6 +5659,158 @@ mod tests {
                 "the original >=48-packet decision includes loss below its brake threshold"
             );
             assert_eq!(pace.recovery.packets, 0);
+        }
+    }
+
+    #[test]
+    fn mixed_path_pace_unqueued_light_loss_keeps_bounded_progress() {
+        let windows = [
+            (96, 3),
+            (93, 1),
+            (94, 2),
+            (89, 0),
+            (98, 2),
+            (86, 1),
+            (91, 1),
+            (92, 0),
+            (87, 1),
+            (102, 2),
+            (90, 3),
+            (89, 0),
+            (97, 2),
+            (83, 4),
+        ];
+        for ceiling in [8_000_000, 55_000_000] {
+            let mut pace = PathPace::new(77, 0, ceiling);
+            let initial = super::super::GAME_RATE_BPS.min(ceiling);
+            assert_eq!(pace.credit.rate(), initial);
+            // Busy windows with intermittent light loss and little RTT growth
+            // must not become an independent congestion episode at this layer.
+            for (index, (packets, lost)) in windows.into_iter().enumerate() {
+                let previous = pace.credit.rate();
+                let rate = pace.observe_rate(
+                    (index as u64 + 1) * 100_000,
+                    ceiling,
+                    PathPaceSample {
+                        elapsed_us: 100_000,
+                        packets,
+                        lost,
+                        tx_bytes: 74_000,
+                        native_acked_delta: 0,
+                        rtt_excess: std::time::Duration::from_millis(2),
+                    },
+                    || false,
+                );
+                assert!(rate >= previous, "unqueued light loss must not brake");
+                assert!(rate <= previous + previous / 10, "keep the existing ramp");
+                assert!(rate <= ceiling, "respect the configured ceiling");
+                assert_eq!(pace.last_pressure_us, None);
+                assert_eq!(pace.recovery.packets, 0, "these are not sparse samples");
+            }
+            assert!(pace.loss_permille > 0, "loss observations remain intact");
+            if ceiling > initial {
+                assert!(
+                    pace.credit.rate() > initial,
+                    "do not settle at the loss floor"
+                );
+                assert!(
+                    pace.credit.rate() <= 20_000_000,
+                    "retain the existing envelope"
+                );
+            } else {
+                assert_eq!(pace.credit.rate(), ceiling);
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_path_pace_unqueued_light_loss_does_not_renew_old_pressure() {
+        const CEILING: u64 = 55_000_000;
+        for (losses, first_growth_at, expected_rate) in [
+            ([1, 0, 1, 0, 0, 0], 600_000, 4_500_000),
+            ([1, 1, 1, 1, 1, 1], 700_000, 4_300_000),
+        ] {
+            let mut pace = PathPace::new(77, 0, CEILING);
+            // A real heavy-loss episode still establishes pressure and cuts
+            // the native rate to measured service before recovery can begin.
+            assert_eq!(
+                pace.observe_rate(
+                    100_000,
+                    CEILING,
+                    PathPaceSample {
+                        elapsed_us: 100_000,
+                        packets: 64,
+                        lost: 4,
+                        tx_bytes: 62_500,
+                        native_acked_delta: 0,
+                        rtt_excess: std::time::Duration::ZERO,
+                    },
+                    || false,
+                ),
+                4_000_000
+            );
+            for (index, lost) in losses.into_iter().enumerate() {
+                let now_us = (index as u64 + 2) * 100_000;
+                let rate = pace.observe_rate(
+                    now_us,
+                    CEILING,
+                    PathPaceSample {
+                        elapsed_us: 100_000,
+                        packets: 100,
+                        lost,
+                        tx_bytes: 60_000,
+                        native_acked_delta: 0,
+                        rtt_excess: std::time::Duration::from_millis(2),
+                    },
+                    || false,
+                );
+                assert_eq!(pace.last_pressure_us, Some(100_000));
+                if now_us < first_growth_at {
+                    assert_eq!(rate, 4_000_000, "keep the existing pressure cooldown");
+                } else {
+                    assert_eq!(
+                        rate, expected_rate,
+                        "recover at the original 500/600 ms boundary"
+                    );
+                    break;
+                }
+            }
+            assert_eq!(pace.credit.rate(), expected_rate);
+        }
+    }
+
+    #[test]
+    fn mixed_path_pace_keeps_queue_and_heavy_loss_brakes() {
+        for (packets, lost, tx_bytes, excess_ms, expected_rate, pressure) in [
+            (100, 1, 125_000, 10, 11_000_000, false),
+            (100, 1, 125_000, 11, 9_000_000, true),
+            (100, 5, 125_000, 2, 8_000_000, true),
+            (100, 0, 125_000, 16, 9_500_000, true),
+            (40, 0, 48_000, 11, 9_500_000, false),
+        ] {
+            let mut pace = PathPace::new(77, 0, 55_000_000);
+            assert_eq!(pace.credit.rate(), 10_000_000);
+            let sample = PathPaceSample {
+                elapsed_us: 100_000,
+                packets,
+                lost,
+                tx_bytes,
+                native_acked_delta: 0,
+                rtt_excess: std::time::Duration::from_millis(excess_ms),
+            };
+            assert_eq!(
+                pace.observe_rate(100_000, 55_000_000, sample, || false),
+                expected_rate
+            );
+            assert_eq!(pace.last_pressure_us, pressure.then_some(100_000));
+            assert_eq!(pace.queue_braked, excess_ms > 10);
+            if packets == 40 {
+                assert_eq!(
+                    pace.observe_rate(200_000, 55_000_000, sample, || false),
+                    expected_rate,
+                    "a continuing moderate queue still receives only its original gentle brake"
+                );
+            }
         }
     }
 
