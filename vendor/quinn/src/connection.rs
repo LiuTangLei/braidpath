@@ -859,7 +859,8 @@ impl Connection {
         conn.wake();
     }
 
-    /// Let pending DATAGRAMs wait for one packet's pacing credit rather than a burst.
+    /// Let this connection's STREAM and DATAGRAM traffic wait for the next
+    /// packet's pacing credit rather than a burst.
     /// BBR also bounds its initial flight once during startup, then grows on ACKs.
     /// No fixed rate or burst capacity is set. Disabled by default.
     pub fn set_low_latency_datagram_pacing(&self, enabled: bool) {

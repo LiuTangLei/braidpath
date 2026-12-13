@@ -58,6 +58,16 @@ budget is recomputed and clamped when the modeled rate changes. A deterministic
 regression covers rate-based refilling, reductions and return to window pacing.
 This does not change the application bandwidth ceiling or synthesize ACKs.
 
+The existing low-latency connection policy schedules pacing wakes for the
+next packet's credit, for both STREAM and DATAGRAM traffic. A temporarily
+empty DATAGRAM queue no longer makes a Game STREAM sender wait to refill
+the burst bucket. The rate, bucket capacity, elapsed-time credit and
+congestion-window checks are unchanged. A late wake can still send multiple
+packets using earned credit; this is not a one-packet burst limit. Ordinary
+connections retain their existing wake target.
+Window/RTT pacing uses matching integer floor credit and ceil deadlines so
+an exact timer wake can earn the final missing byte without a rounding loop.
+
 The BBR bandwidth estimator now feeds every non-application-limited delivery
 sample into its ten-round maximum filter. Previously it updated only for a new
 maximum, so lower samples could never expire a stale high estimate. Samples

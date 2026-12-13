@@ -121,7 +121,7 @@ impl Pacer {
             // refill still cannot exceed the ordinary burst capacity.
             let lead_bytes =
                 (rate as u128 * u128::from(self.timer_late_ewma_us.min(1_000)) / 1_000_000) as u64;
-            // A latency-sensitive DATAGRAM needs credit for this packet, not
+            // A latency-sensitive connection needs credit for this packet, not
             // for a full GSO burst. Keep capacity and real elapsed-time refill
             // unchanged; even this target may exceed one MTU during assembly.
             let target = if next_packet {
@@ -155,11 +155,16 @@ impl Pacer {
             return None;
         }
 
-        let elapsed_rtts = time_elapsed.as_secs_f64() / smoothed_rtt.as_secs_f64();
-        let new_tokens = window as f64 * 1.25 * elapsed_rtts;
+        // Match floor-rounded credit with the ceil-rounded deadline below.
+        // Floating-point rounding can otherwise repeatedly lose the last byte.
+        let new_tokens = time_elapsed
+            .as_nanos()
+            .saturating_mul(u128::from(window))
+            .saturating_mul(5)
+            / smoothed_rtt.as_nanos().saturating_mul(4);
         self.tokens = self
             .tokens
-            .saturating_add(new_tokens as _)
+            .saturating_add(new_tokens.min(u128::from(self.capacity)) as u64)
             .min(self.capacity);
 
         self.prev = now;
@@ -174,14 +179,12 @@ impl Pacer {
         } else {
             bytes_to_send.max(self.capacity)
         };
-        let unscaled_delay = smoothed_rtt
-            .checked_mul((target - self.tokens) as _)
-            .unwrap_or(Duration::MAX)
-            / window;
-
-        // divisions come before multiplications to prevent overflow
-        // this is the time at which the pacing window becomes empty
-        Some(self.prev + (unscaled_delay / 5) * 4)
+        let nanos = smoothed_rtt
+            .as_nanos()
+            .saturating_mul(u128::from(target - self.tokens))
+            .saturating_mul(4)
+            .div_ceil(u128::from(window) * 5);
+        Some(self.prev + Duration::from_nanos(nanos.min(u64::MAX as u128) as u64))
     }
 
     fn observe_refill(&mut self, now: Instant, refill: u64, limit: u64) {
@@ -264,7 +267,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pending_datagram_waits_for_two_mtu_credit_without_inventing_tokens() {
+    fn next_packet_waits_for_two_mtu_credit_without_inventing_tokens() {
         let now = Instant::now();
         let rtt = Duration::from_millis(100);
         let window = 1_000_000;
@@ -305,7 +308,7 @@ mod tests {
         assert_eq!(pacer.tokens, 2000);
         pacer.on_transmit(1000);
         pacer.on_transmit(1000);
-        // Removing DATAGRAM demand immediately restores the ordinary target.
+        // Disabling next-packet pacing restores the ordinary target.
         assert_eq!(
             pacer.delay(false, rtt, 1000, 1000, window, sent),
             Some(sent + Duration::from_millis(20))
@@ -326,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_datagram_without_model_rate_still_waits_for_window_credit() {
+    fn next_packet_without_model_rate_still_waits_for_window_credit() {
         let now = Instant::now();
         let rtt = Duration::from_millis(100);
         let window = 10_000;
@@ -368,6 +371,44 @@ mod tests {
         );
         assert_eq!(pacer.tokens, 2000);
         assert_eq!(pacer.capacity, 10_000);
+    }
+
+    #[test]
+    fn window_pacing_deadline_earns_the_last_byte_without_early_credit() {
+        let start = Instant::now();
+        for (window, rtt, wait) in [
+            (
+                10_000,
+                Duration::from_millis(100),
+                Duration::from_nanos(8000),
+            ),
+            (
+                23_616,
+                Duration::from_millis(160),
+                Duration::from_nanos(5421),
+            ),
+        ] {
+            let mut pacer = Pacer::new(rtt, window, 1000, start);
+            for _ in 0..9 {
+                pacer.on_transmit(1000);
+            }
+            pacer.on_transmit(1);
+            assert_eq!(pacer.tokens, 999);
+            let due = pacer.delay(true, rtt, 1000, 1000, window, start).unwrap();
+            assert_eq!(due, start + wait);
+            assert_eq!(pacer.tokens, 999);
+            assert_eq!(pacer.delay(true, rtt, 1000, 1000, window, due), None);
+            assert_eq!(pacer.tokens, 1000);
+
+            pacer.on_transmit(1);
+            let next = pacer.delay(true, rtt, 1000, 1000, window, due).unwrap();
+            let early = next - Duration::from_nanos(1);
+            let retry = pacer.delay(true, rtt, 1000, 1000, window, early).unwrap();
+            assert_eq!(pacer.tokens, 999, "an early wake cannot invent the byte");
+            assert!(retry > early);
+            assert_eq!(pacer.delay(true, rtt, 1000, 1000, window, retry), None);
+            assert_eq!(pacer.tokens, 1000);
+        }
     }
 
     #[test]

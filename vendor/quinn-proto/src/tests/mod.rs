@@ -4326,13 +4326,17 @@ fn path_changes_unblock_oversized_datagrams() {
 }
 
 #[test]
-fn game_datagram_replaces_a_late_stream_pacing_timer() {
+fn game_pacing_wakes_streams_and_datagrams_without_extra_credit() {
     let _guard = subscribe();
     for enabled in [false, true] {
         let mut pair = Pair::default();
         pair.latency = Duration::from_millis(80);
+        // Keep the real congestion controller out of the pacing-only bound.
+        // BBR's separate Game startup hint may intentionally reduce its window.
+        let mut cubic = congestion::CubicConfig::default();
+        cubic.initial_window(240_000);
         let mut transport = TransportConfig::default();
-        transport.congestion_controller_factory(Arc::new(congestion::BbrConfig::default()));
+        transport.congestion_controller_factory(Arc::new(cubic));
         let mut config = client_config();
         config.transport_config(Arc::new(transport));
         let (client_ch, server_ch) = pair.connect_with(config);
@@ -4352,12 +4356,47 @@ fn game_datagram_replaces_a_late_stream_pacing_timer() {
             late > now + Duration::from_millis(10),
             "a real STREAM burst scheduled a late pacing timer"
         );
-        let selected = pair.client_conn_mut(client_ch).stats().frame_tx.datagram;
-        // Enabling Game mode alone must not change STREAM-only pacing.
+        let before = pair.client_conn_mut(client_ch).stats();
+        let window = pair.client_conn_mut(client_ch).congestion_state().window();
+        assert_eq!(before.frame_tx.datagram, 0);
+        assert_eq!(before.datagrams_pending, 0);
+        // The connection policy also applies while only STREAM data is queued.
         pair.client_conn_mut(client_ch)
             .set_low_latency_datagram_pacing(enabled);
         pair.drive_client();
-        assert_eq!(pair.client_conn_mut(client_ch).poll_timeout(), Some(late));
+        let stream_due = pair.client_conn_mut(client_ch).poll_timeout().unwrap();
+        let unchanged = pair.client_conn_mut(client_ch).stats();
+        assert_eq!(unchanged.frame_tx.stream, before.frame_tx.stream);
+        assert_eq!(unchanged.udp_tx.datagrams, before.udp_tx.datagrams);
+        if enabled {
+            assert!(stream_due > now && stream_due < late);
+            assert!(stream_due <= now + Duration::from_millis(5));
+            pair.time = stream_due - Duration::from_micros(1);
+            pair.drive_client();
+            assert_eq!(
+                pair.client_conn_mut(client_ch).stats().udp_tx.datagrams,
+                before.udp_tx.datagrams,
+                "a wake before packet credit cannot transmit"
+            );
+        } else {
+            assert_eq!(stream_due, late, "ordinary STREAM pacing is unchanged");
+        }
+        pair.time = stream_due + Duration::from_micros(2);
+        pair.drive_client();
+        let after = pair.client_conn_mut(client_ch).stats();
+        assert!(after.frame_tx.stream > before.frame_tx.stream);
+        assert_eq!(after.frame_tx.datagram, 0);
+        assert_eq!(after.datagrams_pending, 0);
+        assert_eq!(after.frame_rx.acks, before.frame_rx.acks);
+        assert_eq!(after.path.max_pacing_rate, Some(720_000));
+        assert_eq!(
+            pair.client_conn_mut(client_ch).congestion_state().window(),
+            window
+        );
+
+        let now = pair.time;
+        let late = pair.client_conn_mut(client_ch).poll_timeout().unwrap();
+        let selected = after.frame_tx.datagram;
         let message = Bytes::from_static(b"game pacing");
         pair.client_datagrams(client_ch)
             .send_observed(message.clone(), false, Some(now))
@@ -4371,8 +4410,9 @@ fn game_datagram_replaces_a_late_stream_pacing_timer() {
         );
         assert_eq!(pair.client_conn_mut(client_ch).stats().datagrams_pending, 1);
         let due = pair.client_conn_mut(client_ch).poll_timeout().unwrap();
+        assert_eq!(due, late, "STREAM and DATAGRAM share the connection policy");
         if enabled {
-            assert!(due > now && due < late);
+            assert!(due > now);
             assert!(due <= now + Duration::from_millis(5));
         } else {
             assert_eq!(due, late, "ordinary DATAGRAMs retain the existing target");

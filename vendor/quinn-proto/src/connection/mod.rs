@@ -635,7 +635,7 @@ impl Connection {
                         None => rate,
                     });
                     if let Some(delay) = self.path.pacing.delay(
-                        self.low_latency_datagram_pacing && !self.datagrams.outgoing.is_empty(),
+                        self.low_latency_datagram_pacing,
                         smoothed_rtt,
                         bytes_to_send,
                         self.path.current_mtu(),
@@ -1582,7 +1582,8 @@ impl Connection {
         }
     }
 
-    /// Let pending DATAGRAMs wait for one packet's pacing credit rather than a burst.
+    /// Let this connection's STREAM and DATAGRAM traffic wait for the next
+    /// packet's pacing credit rather than a burst.
     /// Also request a bounded initial flight from the controller. BBR applies
     /// this once during startup; existing delivery and ACK-driven growth remain.
     /// Disabled by default. This does not set a fixed rate or burst capacity.
