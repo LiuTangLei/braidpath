@@ -1421,10 +1421,17 @@ impl WaitingSend {
     fn new(prepared: PreparedSend) -> Self {
         let writer = prepared.path.writer.clone();
         let bytes = prepared.data.len();
+        let game = prepared.game;
         Self {
             prepared,
             // Waiting queues nothing: dropping it cancels without any debit.
-            admitted: Box::pin(async move { writer.admitted(bytes).await }),
+            admitted: Box::pin(async move {
+                if game.is_some() {
+                    writer.admitted_data(bytes, game).await;
+                } else {
+                    writer.admitted(bytes).await;
+                }
+            }),
         }
     }
 
@@ -1676,6 +1683,7 @@ fn transport_ready_candidates(
     paths: &[OutPath],
     measured_payload_bytes: usize,
     admitted: u8,
+    game: Option<writer::GamePacket>,
 ) -> Vec<(u8, i32)> {
     scheduler::ready_candidates(candidates, |id| {
         // Admission itself may have filled this path's buffer. It still pays.
@@ -1694,7 +1702,7 @@ fn transport_ready_candidates(
                 .conn
                 .max_datagram_size_hint()
                 .is_some_and(|max| bytes <= max)
-            && path.writer.admits(bytes)
+            && path.writer.admits_data(bytes, game)
     })
 }
 
@@ -1759,6 +1767,13 @@ impl SendAccounting<'_> {
             } else {
                 0
             };
+        let game = self
+            .policy
+            .gaming_symbol(front)
+            .then(|| writer::GamePacket {
+                deadline: front.created + self.policy.symbol_lifetime(front),
+                repair,
+            });
         let ready_candidates = if self.policy.adaptive {
             let business_candidates = business_ready_candidates(
                 candidates,
@@ -1777,6 +1792,7 @@ impl SendAccounting<'_> {
                 self.paths,
                 measured_payload_bytes,
                 path.id,
+                game,
             ))
         } else if self.policy.quality_schedule {
             Some(transport_ready_candidates(
@@ -1784,6 +1800,7 @@ impl SendAccounting<'_> {
                 self.paths,
                 measured_payload_bytes,
                 path.id,
+                game,
             ))
         } else {
             None
@@ -3753,7 +3770,12 @@ async fn sender_with_inputs(
                     frontier.add(path.id, is_small, Gate::DatagramSize);
                     continue;
                 }
-                let blocked = !path.writer.admits(frame_bytes);
+                let lifetime = policy.symbol_lifetime(&front);
+                let game = gaming_datagram.then(|| writer::GamePacket {
+                    deadline: front.created + lifetime,
+                    repair,
+                });
+                let blocked = !path.writer.admits_data(frame_bytes, game);
                 #[cfg(test)]
                 let blocked =
                     blocked || sender_ready_tests::defer_expiry_candidate(front.record_id);
@@ -3778,11 +3800,6 @@ async fn sender_with_inputs(
                     continue;
                 };
                 debug_assert_eq!(data.len(), frame_bytes);
-                let lifetime = policy.symbol_lifetime(&front);
-                let game = gaming_datagram.then(|| writer::GamePacket {
-                    deadline: front.created + lifetime,
-                    repair,
-                });
                 if blocked {
                     wait_candidate = Some(PreparedSend {
                         path: path.clone(),

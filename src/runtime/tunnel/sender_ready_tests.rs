@@ -3396,6 +3396,145 @@ async fn writer_control_prepend_preserves_byte_accounting() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn game_writer_original_fragments_use_reserve_through_readiness_and_quinn() {
+    let pair = Pair::connect_with_send_buffer(transport::MAX_DATAGRAM_SEND_BUFFER_BYTES).await;
+    let path = pair.path();
+    path.writer.set_pace(8_000_000);
+    let now = Instant::now();
+    let original = writer::GamePacket {
+        deadline: now + Duration::from_secs(1),
+        repair: false,
+    };
+    let copy = writer::GamePacket {
+        repair: true,
+        ..original
+    };
+    // A 1200-byte UDP body also carries a seven-byte IPv4 address.
+    let records: Vec<_> = messages::split(associate::FLAG | 1, &mut 0, vec![7; 1207], 4096)
+        .unwrap()
+        .collect();
+    let mut accounting = Accounting::new();
+    accounting.enqueue(wire::plain(&records[0]).unwrap(), now);
+    let mut prepared = accounting.prepare(&path, false);
+    prepared.game = Some(original);
+    let first = prepared.data.clone();
+    let tail = wire::http_datagram(
+        path.stream,
+        &path
+            .quality
+            .lock()
+            .unwrap()
+            .wrap(&wire::plain(&records[1]).unwrap(), 0),
+    )
+    .unwrap();
+    assert_eq!((first.len(), tail.len()), (1055, 284));
+    pair.outgoing
+        .send_datagram(Bytes::from_static(b"ctl"))
+        .unwrap();
+    assert!(!path.writer.admits(first.len()));
+    assert!(!path.writer.admits_data(first.len(), Some(copy)));
+    assert!(path.writer.admits_data(first.len(), Some(original)));
+    let measured = first.len() - wire::http_datagram_overhead(path.stream).unwrap();
+    assert_eq!(
+        transport_ready_candidates(
+            &[(0, 1)],
+            std::slice::from_ref(&path),
+            measured,
+            u8::MAX,
+            Some(original)
+        ),
+        vec![(0, 1)]
+    );
+    assert!(
+        transport_ready_candidates(
+            &[(0, 1)],
+            std::slice::from_ref(&path),
+            measured,
+            u8::MAX,
+            Some(copy)
+        )
+        .is_empty()
+    );
+    let paths = Arc::new(Mutex::new(vec![path.clone()]));
+    let mut waiting = WaitingSend::new(prepared);
+    assert!(matches!(
+        waiting.poll(
+            &mut TaskContext::from_waker(Waker::noop()),
+            &paths,
+            Duration::from_secs(1),
+            |_, _, _| true
+        ),
+        Poll::Ready(SendReadiness::Admitted { .. })
+    ));
+    assert!(path.writer.admits_data(tail.len(), Some(original)));
+    assert!(path.writer.send_data(tail.clone(), Some(original)));
+    // Recreate real Quinn occupancy immediately before the writer runs. No
+    // driver can drain it before the next synchronous pop hook on this executor.
+    let conn = pair.outgoing.clone();
+    writer::test_before_pop(move || {
+        conn.send_datagram(Bytes::from_static(b"gate")).unwrap();
+        writer::test_before_pop(move || {
+            assert!(
+                conn.stats().datagrams_pending >= 2,
+                "the original must enter Quinn beside the queued control frame"
+            );
+        });
+    });
+    for expected in [
+        Bytes::from_static(b"ctl"),
+        Bytes::from_static(b"gate"),
+        first,
+        tail,
+    ] {
+        assert_eq!(pair.receive().await, expected);
+    }
+    assert_eq!(pair.outgoing.stats().datagrams_buffer_evicted, 0);
+    assert_eq!(path.writer.held(), 0);
+    // Copies cannot spend this space, and repeated originals cannot grow it.
+    for _ in 0..6 {
+        assert!(path.writer.admits_data(1000, Some(original)));
+        assert!(
+            path.writer
+                .send_data(Bytes::from(vec![7; 1000]), Some(original))
+        );
+    }
+    assert!(!path.writer.admits_data(1, Some(original)));
+    assert!(!path.writer.admits_data(1, Some(copy)));
+    assert!(!path.writer.admits(1));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn game_writer_original_reserve_respects_small_quinn_capacity() {
+    let pair = Pair::connect().await;
+    let path = pair.path();
+    path.writer.set_pace(8_000_000);
+    let original = writer::GamePacket {
+        deadline: Instant::now() + Duration::from_secs(1),
+        repair: false,
+    };
+    assert!(pair.outgoing.datagram_send_buffer_space() < 1800);
+    assert!(path.writer.admits_data(900, Some(original)));
+    assert!(
+        path.writer
+            .send_data(Bytes::from(vec![7; 900]), Some(original))
+    );
+    assert!(
+        !path.writer.admits_data(900, Some(original)),
+        "the Game reserve cannot exceed Quinn's configured capacity"
+    );
+    // Both payloads fit before handoff, but Quinn's per-datagram metadata
+    // makes the second frame wait for the first to drain instead of evicting it.
+    assert!(path.writer.admits_data(220, Some(original)));
+    assert!(
+        path.writer
+            .send_data(Bytes::from(vec![8; 220]), Some(original))
+    );
+    assert_eq!(pair.receive().await.len(), 900);
+    assert_eq!(pair.receive().await.as_ref(), &[8; 220]);
+    assert_eq!(pair.outgoing.stats().datagrams_buffer_evicted, 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn game_writer_orders_originals_before_copies_and_drops_expired_frames() {
     let pair = Pair::connect().await;
     let path = pair.path();

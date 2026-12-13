@@ -6,11 +6,14 @@
 //! one after another. Each path's writer task now moves datagrams into Quinn;
 //! the sender reads only atomics and Quinn's lock-free hints.
 //!
-//! A path holds at most `budget` bytes in its writer and in Quinn together:
+//! Ordinary datagrams and copies admit at most `budget` held bytes per path:
 //! what its pace sends in [`HOLD_US`], or a single datagram when that is less.
 //! A fast path hands Quinn several datagrams per driver poll (and per UDP send
 //! with segmentation offload); a slow path keeps one datagram in flight
 //! locally, as before.
+//! Game originals may also use the existing complete-message reserve. Copies
+//! retain the pace budget; every frame still spends earned sender credit and
+//! passes Quinn's congestion control and pacing after this local admission.
 
 use super::{Scope, quality, trace, trace_http, wire};
 use bytes::Bytes;
@@ -69,11 +72,30 @@ impl Priority {
     }
 
     fn deadline(&self) -> Option<Instant> {
+        self.game().map(|packet| packet.deadline)
+    }
+
+    fn game(&self) -> Option<GamePacket> {
         match self {
-            Self::Game(packet) => Some(packet.deadline),
+            Self::Game(packet) => Some(*packet),
             _ => None,
         }
     }
+}
+
+fn admits_with_budget(
+    held: usize,
+    bytes: usize,
+    base: usize,
+    capacity: usize,
+    game: Option<GamePacket>,
+) -> bool {
+    let budget = if game.is_some_and(|packet| !packet.repair) {
+        base.max(super::GAME_PACKET_RESERVE).min(capacity)
+    } else {
+        base
+    };
+    held == 0 || held + bytes <= budget
 }
 
 #[derive(Default)]
@@ -116,8 +138,17 @@ impl Writer {
 
     /// Whether a datagram of `bytes` may be handed over now.
     pub(super) fn admits(&self, bytes: usize) -> bool {
-        let held = self.held();
-        held == 0 || held + bytes <= self.shared.budget.load(Ordering::Relaxed)
+        self.admits_data(bytes, None)
+    }
+
+    pub(super) fn admits_data(&self, bytes: usize, game: Option<GamePacket>) -> bool {
+        admits_with_budget(
+            self.held(),
+            bytes,
+            self.shared.budget.load(Ordering::Relaxed),
+            self.capacity,
+            game,
+        )
     }
 
     /// Size the local budget from the path's pace.
@@ -167,6 +198,10 @@ impl Writer {
 
     /// Resolves once this path admits `bytes` or closes.
     pub(super) async fn admitted(&self, bytes: usize) {
+        self.admitted_data(bytes, None).await;
+    }
+
+    pub(super) async fn admitted_data(&self, bytes: usize, game: Option<GamePacket>) {
         loop {
             let drained = self.conn.datagrams_drained();
             tokio::pin!(drained);
@@ -174,7 +209,7 @@ impl Writer {
             let admitted = self.shared.admission.notified();
             tokio::pin!(admitted);
             admitted.as_mut().enable();
-            if self.admits(bytes) || self.conn.is_closed() {
+            if self.admits_data(bytes, game) || self.conn.is_closed() {
                 return;
             }
             tokio::select! {
@@ -224,9 +259,13 @@ async fn run(
                 };
                 let deadline = front.priority.deadline();
                 let in_quinn = capacity.saturating_sub(conn.datagram_send_buffer_space_hint());
-                if in_quinn > 0
-                    && in_quinn + front.data.len() > budget
-                    && deadline.is_none_or(|at| Instant::now() < at)
+                if !admits_with_budget(
+                    in_quinn,
+                    front.data.len(),
+                    budget,
+                    capacity,
+                    front.priority.game(),
+                ) && deadline.is_none_or(|at| Instant::now() < at)
                 {
                     blocked_deadline = deadline;
                     if let Some(profile) = &mut profile {
