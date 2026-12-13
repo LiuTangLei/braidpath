@@ -89,7 +89,7 @@ async fn start_metered_target(
 ) -> (SocketAddr, Task<Result<()>>, stats::Metrics) {
     let at = address();
     let metrics = stats::Metrics::new("test-proxy");
-    let task = Task(tokio::spawn(mesh::serve(mesh::ServerOptions {
+    let mut task = Task(tokio::spawn(mesh::serve(mesh::ServerOptions {
         dir: root.join(id),
         id: id.into(),
         listen: at,
@@ -106,7 +106,10 @@ async fn start_metered_target(
     })));
     timeout(Duration::from_secs(5), async {
         while !metrics.is_ready() {
-            assert!(!task.0.is_finished(), "mesh {id} exited before readiness");
+            if task.0.is_finished() {
+                let result = (&mut task.0).await;
+                panic!("mesh {id} exited before readiness at {at}: {result:#?}");
+            }
             // A readiness probe must not busy-poll alongside the socket workers.
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
