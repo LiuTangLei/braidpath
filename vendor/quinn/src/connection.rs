@@ -861,8 +861,7 @@ impl Connection {
 
     /// Let this connection's STREAM and DATAGRAM traffic wait for the next
     /// packet's pacing credit rather than a burst.
-    /// BBR also bounds its initial flight once during startup, then grows on ACKs.
-    /// No fixed rate or burst capacity is set. Disabled by default.
+    /// Rate, burst capacity and congestion control remain unchanged. Disabled by default.
     pub fn set_low_latency_datagram_pacing(&self, enabled: bool) {
         let mut conn = self.0.state.lock("set_low_latency_datagram_pacing");
         conn.inner.set_low_latency_datagram_pacing(enabled);

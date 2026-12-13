@@ -52,11 +52,6 @@ pub trait Controller: Send + Sync {
     /// Discard transient observations that must not cross that boundary.
     fn on_path_change(&mut self) {}
 
-    /// Prefer a bounded initial flight for latency-sensitive traffic.
-    /// Repeated hints must preserve delivery history and any window already
-    /// grown after the first hint. Controllers may leave their policy unchanged.
-    fn on_low_latency_mode(&mut self) {}
-
     /// Packet deliveries were confirmed
     ///
     /// `app_limited` indicates whether the connection was blocked on outgoing

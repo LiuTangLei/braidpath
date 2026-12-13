@@ -143,25 +143,9 @@ instead of 1.25 and 0.75. Neutral phases are unchanged. A path change or
 entry into ProbeRTT restores the ordinary probe cycle. Path changes also
 discard pending loss from the previous path.
 
-The authenticated Game session enables the existing low-latency connection
-policy on both ends before application writers start. That policy now gives
-BBR a one-time startup hint: its initial flight is at most ten current MTUs
-and the configured initial window, subject to the four-MTU minimum. ACKs
-continue to grow the window using the original configured startup budget;
-the smaller first flight does not shorten that budget. Actual queue pressure
-and measured loss still stop startup acceleration. Repeated hints do not cut
-the window again. A controller
-already outside Startup keeps its current window. MTU updates retain the
-bounded initial-window policy, and resets, new paths and validation rollback
-reapply the connection policy. A cloned path retains its learned state.
-The startup quota does not replace the configured model bound used by the
-steady-state RTT allowance and drain thresholds.
-Ordinary connections keep their configured initial window. No fixed pacing
-rate is introduced, and controllers without this hook retain their behavior.
-
 A minimum RTT measured before a delay increase can leave too little data
 in flight to cover an ACK interval. In ProbeBW, when the normal target is
-below the configured initial window, BBR allows up to 1.25 smoothed RTTs of measured
+below the initial window, BBR allows up to 1.25 smoothed RTTs of measured
 delivery as a window floor. Only this allowance is capped at the initial
 window. The one-tick minimum remains in place. Drain, loss recovery and
 the reduced probe cycle after burst loss skip the extra allowance. The RTT

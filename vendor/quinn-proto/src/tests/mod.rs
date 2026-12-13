@@ -4331,8 +4331,7 @@ fn game_pacing_wakes_streams_and_datagrams_without_extra_credit() {
     for enabled in [false, true] {
         let mut pair = Pair::default();
         pair.latency = Duration::from_millis(80);
-        // Keep the real congestion controller out of the pacing-only bound.
-        // BBR's separate Game startup hint may intentionally reduce its window.
+        // Use a real controller with enough window to isolate the pacing bound.
         let mut cubic = congestion::CubicConfig::default();
         cubic.initial_window(240_000);
         let mut transport = TransportConfig::default();
