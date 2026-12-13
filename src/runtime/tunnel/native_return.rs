@@ -2312,7 +2312,9 @@ impl PathPace {
                 self.last_pressure_us = Some(now_us);
             }
             (rate * 19 / 20).max(4_000_000)
-        } else if !queued && (packets >= 48 || recovery_bps.is_some()) && !probing_rtt() {
+        } else if !queued && !lossy && (packets >= 48 || recovery_bps.is_some()) && !probing_rtt() {
+            // Unqueued light loss holds rate without renewing pressure; it is
+            // not positive evidence for another increase.
             let (grown, headroom) = match self.last_pressure_us {
                 None => (rate + rate / 10, 115),
                 Some(at) if now_us.saturating_sub(at) >= 500_000 && self.loss_permille < 10 => {
@@ -5532,7 +5534,7 @@ mod tests {
             ("control_ack", 11_000_000),
             ("not_cap_limited", 11_000_000),
             ("too_few_packets", 10_000_000),
-            ("light_loss", 11_000_000),
+            ("light_loss", 10_000_000),
             ("queue", 9_500_000),
             ("old_pressure", 10_000_000),
             ("old_loss", 11_000_000),
@@ -5637,6 +5639,7 @@ mod tests {
         for (initial_rate, packets, lost, tx_bytes, expected) in [
             (4_000_000, 48, 0, 60_000, 4_400_000),
             (10_000_000, 100, 0, 125_000, 11_000_000),
+            (20_000_000, 200, 1, 250_000, 22_000_000),
             (20_000_000, 201, 1, 260_000, 22_000_000),
         ] {
             let mut pace = PathPace::new(77, 0, initial_rate);
@@ -5663,7 +5666,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_path_pace_unqueued_light_loss_keeps_bounded_progress() {
+    fn mixed_path_pace_unqueued_light_loss_holds_until_clean_progress() {
         let windows = [
             (96, 3),
             (93, 1),
@@ -5684,8 +5687,8 @@ mod tests {
             let mut pace = PathPace::new(77, 0, ceiling);
             let initial = super::super::GAME_RATE_BPS.min(ceiling);
             assert_eq!(pace.credit.rate(), initial);
-            // Busy windows with intermittent light loss and little RTT growth
-            // must not become an independent congestion episode at this layer.
+            // Busy windows with light loss and little RTT growth establish
+            // neither a congestion episode nor positive growth evidence.
             for (index, (packets, lost)) in windows.into_iter().enumerate() {
                 let previous = pace.credit.rate();
                 let rate = pace.observe_rate(
@@ -5701,7 +5704,11 @@ mod tests {
                     },
                     || false,
                 );
-                assert!(rate >= previous, "unqueued light loss must not brake");
+                if lost > 0 {
+                    assert_eq!(rate, previous, "unqueued light loss must hold rate");
+                } else if previous < ceiling {
+                    assert!(rate > previous, "a clean window can still make progress");
+                }
                 assert!(rate <= previous + previous / 10, "keep the existing ramp");
                 assert!(rate <= ceiling, "respect the configured ceiling");
                 assert_eq!(pace.last_pressure_us, None);
@@ -5726,9 +5733,9 @@ mod tests {
     #[test]
     fn mixed_path_pace_unqueued_light_loss_does_not_renew_old_pressure() {
         const CEILING: u64 = 55_000_000;
-        for (losses, first_growth_at, expected_rate) in [
-            ([1, 0, 1, 0, 0, 0], 600_000, 4_500_000),
-            ([1, 1, 1, 1, 1, 1], 700_000, 4_300_000),
+        for (losses, held_windows, expected_rate) in [
+            ([1, 0, 1, 0, 1, 0], 5, 4_500_000),
+            ([4, 4, 4, 4, 4, 4], 6, 4_300_000),
         ] {
             let mut pace = PathPace::new(77, 0, CEILING);
             // A real heavy-loss episode still establishes pressure and cuts
@@ -5749,7 +5756,7 @@ mod tests {
                 ),
                 4_000_000
             );
-            for (index, lost) in losses.into_iter().enumerate() {
+            for (index, lost) in losses.into_iter().take(held_windows).enumerate() {
                 let now_us = (index as u64 + 2) * 100_000;
                 let rate = pace.observe_rate(
                     now_us,
@@ -5765,16 +5772,32 @@ mod tests {
                     || false,
                 );
                 assert_eq!(pace.last_pressure_us, Some(100_000));
-                if now_us < first_growth_at {
-                    assert_eq!(rate, 4_000_000, "keep the existing pressure cooldown");
-                } else {
-                    assert_eq!(
-                        rate, expected_rate,
-                        "recover at the original 500/600 ms boundary"
-                    );
-                    break;
-                }
+                assert_eq!(
+                    rate, 4_000_000,
+                    "light loss at the cooldown boundary still cannot authorize growth"
+                );
             }
+            // Both cooldown boundaries were reached in a light-loss window.
+            // The following clean window uses the original 500 ms low-loss
+            // rule or 600 ms rule, without having to restart either timer.
+            assert_eq!(pace.loss_permille < 10, held_windows == 5);
+            assert_eq!(
+                pace.observe_rate(
+                    (held_windows as u64 + 2) * 100_000,
+                    CEILING,
+                    PathPaceSample {
+                        elapsed_us: 100_000,
+                        packets: 100,
+                        lost: 0,
+                        tx_bytes: 60_000,
+                        native_acked_delta: 0,
+                        rtt_excess: std::time::Duration::from_millis(2),
+                    },
+                    || false,
+                ),
+                expected_rate
+            );
+            assert_eq!(pace.last_pressure_us, Some(100_000));
             assert_eq!(pace.credit.rate(), expected_rate);
         }
     }
@@ -5782,7 +5805,7 @@ mod tests {
     #[test]
     fn mixed_path_pace_keeps_queue_and_heavy_loss_brakes() {
         for (packets, lost, tx_bytes, excess_ms, expected_rate, pressure) in [
-            (100, 1, 125_000, 10, 11_000_000, false),
+            (100, 1, 125_000, 10, 10_000_000, false),
             (100, 1, 125_000, 11, 9_000_000, true),
             (100, 5, 125_000, 2, 8_000_000, true),
             (100, 0, 125_000, 16, 9_500_000, true),
