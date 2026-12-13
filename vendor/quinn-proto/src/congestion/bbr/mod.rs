@@ -963,16 +963,11 @@ mod regression_tests {
                 bbr.on_packet_acked(now, sent, 1200, state);
                 bbr.on_ack(now, sent, 1200, false, &rtt);
             }
+            let flight = (40 - acked_packets as u64) * 1200;
             if acked_packets > 0 {
                 bbr.on_rtt_sample(now, sent, delay);
+                bbr.on_end_acks(now, flight, false, Some(acked_packets as u64 - 1));
             }
-            let flight = (40 - acked_packets as u64) * 1200;
-            bbr.on_end_acks(
-                now,
-                flight,
-                false,
-                acked_packets.checked_sub(1).map(|number| number as u64),
-            );
             assert_eq!(bbr.mode, Mode::Startup);
             assert!(bbr.acked_bytes < bbr.init_cwnd);
             (bbr, flight)
