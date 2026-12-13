@@ -105,7 +105,9 @@ impl Pacer {
         // an idle connection could spend its old balance, then refill another
         // whole bucket at the same instant. Below capacity, keep the old clock
         // so frequent packet polls do not discard fractional-byte credit.
-        if next_packet && self.tokens >= bytes_to_send {
+        // Windows may report zero elapsed time for a slightly earlier instant,
+        // so compare timestamps directly before moving the bucket's clock.
+        if next_packet && self.tokens >= bytes_to_send && now >= self.prev {
             if let Some(elapsed) = now.checked_duration_since(self.prev) {
                 let refill = match self.rate {
                     Some(rate) => {

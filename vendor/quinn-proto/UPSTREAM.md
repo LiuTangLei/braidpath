@@ -69,6 +69,9 @@ For Game pacing, elapsed credit that would fill the bucket is settled before
 spending a residual balance. Otherwise an idle connection could spend its old
 balance and refill a second full bucket at the same timestamp. Partial credit
 keeps its existing clock until refill is needed, preserving sub-byte time.
+The full-bucket precheck also compares the instants directly: Windows can
+treat a tiny negative checked duration as zero, which must not move its clock
+backward.
 This applies to both modeled-rate and window/RTT pacing and does not change
 ordinary burst accounting.
 Window/RTT pacing uses matching integer floor credit and ceil deadlines so
