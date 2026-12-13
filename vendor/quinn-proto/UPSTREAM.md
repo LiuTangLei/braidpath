@@ -61,10 +61,16 @@ This does not change the application bandwidth ceiling or synthesize ACKs.
 The existing low-latency connection policy schedules pacing wakes for the
 next packet's credit, for both STREAM and DATAGRAM traffic. A temporarily
 empty DATAGRAM queue no longer makes a Game STREAM sender wait to refill
-the burst bucket. The rate, bucket capacity, elapsed-time credit and
-congestion-window checks are unchanged. A late wake can still send multiple
+the burst bucket. The rate, bucket capacity and congestion-window checks
+are unchanged. A late wake can still send multiple
 packets using earned credit; this is not a one-packet burst limit. Ordinary
 connections retain their existing wake target.
+For Game pacing, elapsed credit that would fill the bucket is settled before
+spending a residual balance. Otherwise an idle connection could spend its old
+balance and refill a second full bucket at the same timestamp. Partial credit
+keeps its existing clock until refill is needed, preserving sub-byte time.
+This applies to both modeled-rate and window/RTT pacing and does not change
+ordinary burst accounting.
 Window/RTT pacing uses matching integer floor credit and ceil deadlines so
 an exact timer wake can earn the final missing byte without a rounding loop.
 

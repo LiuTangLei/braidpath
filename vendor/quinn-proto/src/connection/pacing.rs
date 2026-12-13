@@ -101,6 +101,41 @@ impl Pacer {
             self.last_mtu = mtu;
         }
 
+        // Settle a full bucket before spending saved packet credit. Otherwise
+        // an idle connection could spend its old balance, then refill another
+        // whole bucket at the same instant. Below capacity, keep the old clock
+        // so frequent packet polls do not discard fractional-byte credit.
+        if next_packet && self.tokens >= bytes_to_send {
+            if let Some(elapsed) = now.checked_duration_since(self.prev) {
+                let refill = match self.rate {
+                    Some(rate) => {
+                        Some(elapsed.as_nanos().saturating_mul(u128::from(rate)) / 1_000_000_000)
+                    }
+                    None if window <= u64::from(u32::MAX) && !smoothed_rtt.is_zero() => Some(
+                        elapsed
+                            .as_nanos()
+                            .saturating_mul(u128::from(window))
+                            .saturating_mul(5)
+                            / smoothed_rtt.as_nanos().saturating_mul(4),
+                    ),
+                    None => None,
+                };
+                if let Some(refill) =
+                    refill.filter(|refill| *refill >= u128::from(self.capacity - self.tokens))
+                {
+                    if self.rate.is_some() {
+                        self.observe_refill(
+                            now,
+                            refill.min(u128::from(u64::MAX)) as u64,
+                            self.capacity,
+                        );
+                    }
+                    self.tokens = self.capacity;
+                    self.prev = now;
+                }
+            }
+        }
+
         // if we can already send a packet, there is no need for delay
         if self.tokens >= bytes_to_send {
             return None;
@@ -265,6 +300,116 @@ const MAX_BURST_SIZE: u64 = 256;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_packet_idle_credit_cannot_spend_two_buckets_at_one_instant() {
+        let start = Instant::now();
+        let rtt = Duration::from_millis(100);
+        let window = 10_000;
+        let mtu = 1000;
+        for rate in [Some(125_000), None] {
+            for next_packet in [true, false] {
+                for remaining_packets in [0, 3, 10] {
+                    let mut pacer = Pacer::new(rtt, window, mtu, start);
+                    pacer.set_rate(rate);
+                    // Even a full bucket must not move its clock backwards.
+                    assert_eq!(
+                        pacer.delay(
+                            next_packet,
+                            rtt,
+                            mtu.into(),
+                            mtu,
+                            window,
+                            start - Duration::from_nanos(1),
+                        ),
+                        None
+                    );
+                    assert_eq!(pacer.prev, start);
+                    for _ in remaining_packets..10 {
+                        pacer.on_transmit(mtu);
+                    }
+                    let now = start + Duration::from_secs(1);
+                    // Ordinary batching retains its existing accounting path.
+                    let packets = if next_packet {
+                        10
+                    } else {
+                        10 + remaining_packets
+                    };
+                    for _ in 0..packets {
+                        assert_eq!(
+                            pacer.delay(next_packet, rtt, mtu.into(), mtu, window, now),
+                            None
+                        );
+                        pacer.on_transmit(mtu);
+                    }
+                    assert_eq!(pacer.capacity, 10_000);
+                    assert_eq!(pacer.tokens, 0);
+                    assert_eq!(pacer.prev, now);
+                    assert!(
+                        pacer
+                            .delay(next_packet, rtt, mtu.into(), mtu, window, now)
+                            .is_some()
+                    );
+                    assert_eq!(pacer.tokens, 0, "the same instant earns no new credit");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn next_packet_keeps_fractional_time_while_the_bucket_is_not_full() {
+        let start = Instant::now();
+        let rtt = Duration::from_millis(100);
+        let window = 10_000;
+        for rate in [Some(125_000), None] {
+            let mut pacer = Pacer::new(rtt, window, 1000, start);
+            pacer.set_rate(rate);
+            pacer.on_transmit(7000);
+            // Both rate sources earn one byte every eight microseconds. These
+            // successful polls must retain their sub-byte elapsed time.
+            for micros in 1..8 {
+                let now = start + Duration::from_micros(micros);
+                assert_eq!(pacer.delay(true, rtt, 1000, 1000, window, now), None);
+                assert_eq!(pacer.tokens, 3000);
+                assert_eq!(pacer.prev, start);
+            }
+            let now = start + Duration::from_micros(8);
+            assert_eq!(pacer.delay(true, rtt, 3000, 1000, window, now), None);
+            assert_eq!(pacer.prev, start, "one byte does not fill the bucket");
+            pacer.on_transmit(3000);
+            assert_eq!(pacer.delay(true, rtt, 1, 1000, window, now), None);
+            assert_eq!(
+                pacer.tokens, 1,
+                "the original eight microseconds earn one byte"
+            );
+            pacer.on_transmit(1);
+            assert_eq!(
+                pacer.delay(true, rtt, 1, 1000, window, now),
+                Some(now + Duration::from_micros(8))
+            );
+            assert_eq!(pacer.tokens, 0);
+        }
+    }
+
+    #[test]
+    fn next_packet_idle_refill_keeps_unpaced_window_boundaries() {
+        let start = Instant::now();
+        for (rtt, window) in [
+            (Duration::ZERO, 10_000),
+            (Duration::from_millis(100), u64::from(u32::MAX) + 1),
+        ] {
+            let mut pacer = Pacer::new(rtt, window, 1000, start);
+            let now = start + Duration::from_secs(1);
+            assert_eq!(pacer.delay(true, rtt, 1000, 1000, window, now), None);
+            assert_eq!(pacer.prev, start);
+            while pacer.tokens > 0 {
+                pacer.on_transmit(1000);
+            }
+            assert_eq!(pacer.delay(true, rtt, 1000, 1000, window, now), None);
+            assert_eq!(pacer.tokens, 0);
+            assert_eq!(pacer.prev, start);
+        }
+    }
 
     #[test]
     fn next_packet_waits_for_two_mtu_credit_without_inventing_tokens() {
