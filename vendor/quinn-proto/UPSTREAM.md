@@ -121,10 +121,13 @@ was application-limited. If bandwidth misses the existing 25% growth target
 in such a round, BBR enters drain. A path change or RTT probe clears both
 queue observations. The delivery-rate filter keeps its original sampling rules.
 
-Once the initial window has been acknowledged and a bandwidth estimate
-exists, BBR checks loss reported between ACK batches. If the lost bytes
-reach both 2% of the current congestion window and four current MTUs,
-startup enters drain even between packet rounds. On that path, subsequent
+Once acknowledged delivery provides a bandwidth estimate, BBR checks loss
+reported between ACK batches. If the lost bytes reach both 2% of the current
+congestion window and four current MTUs, startup enters drain even between
+packet rounds. It does not wait for an entire initial window to be confirmed:
+a short queue can overflow before that much data is delivered. A callback
+regression covers partial first-flight delivery, both loss thresholds and
+the absence of a bandwidth sample. On that path, subsequent
 ProbeBW cycles use gains of 1.125 and 0.875 for the high and low phases
 instead of 1.25 and 0.75. Neutral phases are unchanged. A path change or
 entry into ProbeRTT restores the ordinary probe cycle. Path changes also
@@ -155,19 +158,6 @@ original target. The current ACK batch must cover the excess and the
 remaining flight must fit the reduced rate over a smoothed RTT. A loss
 in that batch, recovery or reduced probing disables this allowance.
 The ordinary early exit at the original target remains immediate.
-
-A larger delay step can leave the reduced flight itself above the old
-target. Under the same four-RTT, loss and recovery gates, a normal probe
-can instead return to neutral after confirming delivery near the reduced
-rate (within 1/8, at least eight MTUs) for one to three smoothed RTTs.
-Samples must come from packets sent at least one smoothed RTT into the
-phase. RTT must exceed the minimum by at least max(10 ms, one third of
-that minimum), stay within 1/8 of the first observation, and have no
-sample gap over one smoothed RTT. A path change discards the observations;
-the rate check counts only delivery from the current path generation.
-The reduced-rate flight bound still applies. This is a heuristic, not a
-classification of propagation versus queue delay. It does not raise the
-window or replace the RTT minimum.
 
 The controller interface also exposes whether BBR is currently in its native
 RTT-probe phase. Other controllers return false. This is phase telemetry only;
