@@ -282,7 +282,7 @@ impl UdpTarget {
                     frame.put_u8(1);
                     frame.extend_from_slice(&self.header[3..]);
                     frame.extend_from_slice(&data);
-                    if !s.dgrams.send(id, frame.freeze(), time) {
+                    if !s.send_datagram(id, frame.freeze(), time) {
                         s.count.expired.fetch_add(1, Relaxed);
                     }
                 }

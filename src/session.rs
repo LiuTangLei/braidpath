@@ -9,11 +9,13 @@ use wire::Id;
 
 #[derive(Default)]
 pub struct Counters {
+    pub late_stripes: AtomicU64,
     pub rescued: AtomicU64,
     pub open_retries: AtomicU64,
     pub expired: AtomicU64,
     pub delivered: AtomicU64,
     pub recovered: AtomicU64,
+    pub repaired_stream_bytes: AtomicU64,
     pub rejected: AtomicU64,
     pub last_stream_error: Mutex<Option<String>>,
 }
@@ -25,6 +27,8 @@ pub struct Session {
     pub paths: Paths,
     pub budget: Arc<Budget>,
     pub streams: Mutex<stream::Flows>,
+    pub registered: tokio::sync::Notify,
+    pub capacity: Arc<tokio::sync::Notify>,
     pub slots: Arc<Semaphore>,
     pub bytes: Arc<Semaphore>,
     pub received: Arc<Semaphore>,
@@ -54,6 +58,8 @@ impl Session {
             paths: Paths::default(),
             budget,
             streams: Mutex::default(),
+            registered: tokio::sync::Notify::new(),
+            capacity: Arc::default(),
             slots: Arc::new(Semaphore::new(512)),
             received: Arc::new(Semaphore::new(96 << 20)),
             // Even when every selective receipt has been spent, leave the
@@ -80,6 +86,7 @@ impl Session {
             !self.stop.is_cancelled() && paths.len() < 8,
             "session full or closed"
         );
+        self.budget.routes.join(&path, &self.capacity);
         paths.push(path.clone());
         drop(paths);
         let s = self.clone();
@@ -135,11 +142,13 @@ impl Session {
         json!({"mode":if self.game{"game"}else{"default"},"paths":self.paths.status(),
             "streams":self.streams.lock().len(),"udp_flows":self.dgrams.len(),
             "open_retries":self.count.open_retries.load(Relaxed),
+            "late_stripes":self.count.late_stripes.load(Relaxed),
             "pending_receive_bytes":(96<<20)-self.received.available_permits(),
             "stream_bytes_in_flight":send_limit(self.game)-self.bytes.available_permits(),
             "rescued_bytes_tx":self.count.rescued.load(Relaxed),"expired":self.count.expired.load(Relaxed),
             "datagrams_delivered":self.count.delivered.load(Relaxed),
             "recovered_fragments":self.count.recovered.load(Relaxed),
+            "repaired_stream_bytes":self.count.repaired_stream_bytes.load(Relaxed),
             "last_stream_error":*self.count.last_stream_error.lock(),
             "rejected":self.count.rejected.load(Relaxed)})
     }

@@ -5,7 +5,7 @@ use crate::{
     net::{Dialer, Uplink},
     path::{Budget, Path},
     session::Session,
-    wire::{Id, Reply, Request, Target},
+    wire::{Id, Reply, Request},
 };
 use bytes::{BufMut, BytesMut};
 use parking_lot::Mutex;
@@ -227,6 +227,7 @@ impl Setup {
                 }
                 routes.push(Route {
                     hosts,
+                    standby: false,
                     name: name.clone(),
                     relay: relay.clone(),
                     label: label.clone(),
@@ -299,12 +300,21 @@ async fn rank_members(
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Route {
     hosts: Vec<SocketAddr>,
+    standby: bool,
     name: String,
     relay: Option<String>,
     label: String,
     uplink: Uplink,
 }
 impl Route {
+    // A scheduling hint shared by sockets for the same route. It has
+    // no role in authentication, admission or bandwidth accounting.
+    fn route_id(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut id = DefaultHasher::new();
+        (&self.hosts, &self.relay, self.uplink.group).hash(&mut id);
+        id.finish()
+    }
     fn key(&self) -> String {
         format!("{}@{}", self.label, self.uplink.group)
     }
@@ -353,14 +363,21 @@ impl Link {
             "session":self.current.borrow().as_ref().filter(|s|!s.stop.is_cancelled()).map(|s|s.status())})
     }
 
-    async fn connect(&self, r: &Route) -> Result<(Connection, Option<Connection>)> {
+    async fn connect(&self, r: &Route, race: bool) -> Result<(Connection, Option<Connection>)> {
         let name = r
             .relay
             .as_ref()
             .map(|id| node_name(id))
             .unwrap_or_else(|| r.name.clone());
         let mut probes = JoinSet::new();
-        for &addr in &r.hosts {
+        // A different UDP source port can traverse a different equal-cost
+        // route. Race the authenticated handshakes once and keep the first
+        // successful socket. Real entrances take precedence over this probe.
+        let second = r
+            .hosts
+            .first()
+            .filter(|_| race && r.hosts.len() == 1 && r.relay.is_none());
+        for &addr in r.hosts.iter().chain(second) {
             let (dial, uplink, name) = (self.dial.clone(), r.uplink.clone(), name.clone());
             probes.spawn(async move { dial.dial(addr, &name, &uplink).await });
         }
@@ -389,8 +406,8 @@ impl Link {
         Ok((self.dial.dial(host, &r.name, &r.uplink).await?, Some(conn)))
     }
 
-    async fn route(&self, r: &Route) -> Result<()> {
-        let (conn, lease) = self.connect(r).await?;
+    async fn route(&self, r: &Route, race: bool) -> Result<()> {
+        let (conn, lease) = self.connect(r, race).await?;
         // Once the last path is lost we cannot know which packets a still
         // running exit remembers. Never reuse that group's sequence space.
         let group = {
@@ -406,16 +423,25 @@ impl Link {
             });
             *current
         };
+        let route = r.route_id();
         let request = Request::Attach {
+            route,
             group,
             game: self.game,
+            standby: r.standby,
         };
         let Reply::Attached { epoch } =
             wire::exchange(&conn, &self.setup.key.access, request).await?
         else {
             bail!("no session");
         };
-        let path = Path::new(conn.clone(), r.uplink.group, r.label.clone());
+        let path = Path::new(
+            conn.clone(),
+            r.uplink.group,
+            r.label.clone(),
+            route,
+            r.standby,
+        );
         let mut result = Ok(());
         {
             let current = self.group.lock();
@@ -477,7 +503,32 @@ impl Link {
         let mut tasks = HashMap::<Route, JoinHandle<Result<()>>>::new();
         let mut retry = HashMap::<Route, (Instant, Duration)>::new();
         loop {
-            let desired = self.setup.routes(&self.exit);
+            let mut desired = self.setup.routes(&self.exit);
+            // Real routes and leases take priority. Game traffic can
+            // keep spare sockets on several entrances so a transient
+            // queue on one UDP tuple does not eliminate a whole route.
+            let limit = self
+                .setup
+                .paths
+                .min(if self.game && !self.setup.budget.limited {
+                    4
+                } else {
+                    2
+                });
+            if desired.len() < limit && (self.game || !self.setup.budget.limited) {
+                let companions: Vec<_> = desired
+                    .iter()
+                    .filter(|r| r.relay.is_none())
+                    .cycle()
+                    .take(limit - desired.len())
+                    .cloned()
+                    .collect();
+                for (i, mut companion) in companions.into_iter().enumerate() {
+                    companion.label.push_str(&format!(":copy-{}", i + 1));
+                    companion.standby = !self.game && !self.udp;
+                    desired.push(companion);
+                }
+            }
             let now = Instant::now();
             retry.retain(|r, _| desired.contains(r));
             let retired: Vec<_> = tasks
@@ -519,6 +570,7 @@ impl Link {
                     )
                 });
                 candidates.truncate(self.setup.paths);
+                let race = !self.setup.budget.limited && 2 * candidates.len() <= self.setup.paths;
                 tasks.retain(|r, t| {
                     if candidates.contains(&r) {
                         true
@@ -535,7 +587,7 @@ impl Link {
                     let route = r.clone();
                     tasks.insert(
                         route.clone(),
-                        tokio::spawn(async move { link.route(&route).await }),
+                        tokio::spawn(async move { link.route(&route, race).await }),
                     );
                 }
             }
@@ -752,19 +804,7 @@ async fn accept(
             }
             tcp.set_nodelay(true)?;
             let session = link.get().await?;
-            let mut first = [0; 1024];
-            // Give the local socket one reactor turn. Server-first protocols
-            // must still connect without the client writing anything.
-            tokio::task::yield_now().await;
-            let n = match tcp.try_read(&mut first) {
-                Ok(n) => n,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
-                Err(e) => return Err(e.into()),
-            };
-            stream::open(&session, Target::Fixed, &first[..n])
-                .await?
-                .forward(tcp)
-                .await
+            stream::fixed(&session, tcp).await
         });
     }
 }
@@ -839,7 +879,7 @@ async fn fixed_udp(socket: tokio::net::UdpSocket, link: Arc<Link>) -> Result<()>
         let mut frame = BytesMut::with_capacity(n + 1);
         frame.put_u8(0);
         frame.extend_from_slice(&buf[..n]);
-        if !s.dgrams.send(id, frame.freeze(), start) {
+        if !s.send_datagram(id, frame.freeze(), start) {
             s.count.expired.fetch_add(1, Relaxed);
         }
     }

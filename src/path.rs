@@ -22,9 +22,8 @@ impl Bucket {
             next: Instant::now(),
         }
     }
-    fn wait(&self, now: Instant) -> Duration {
-        self.next
-            .saturating_duration_since(now + Duration::from_millis(2))
+    fn wait(&self, now: Instant, burst: Duration) -> Duration {
+        self.next.saturating_duration_since(now + burst)
     }
     fn charge(&mut self, n: usize, now: Instant) {
         self.next = self.next.max(now) + Duration::from_secs_f64(n as f64 * 8. / self.bps as f64);
@@ -39,12 +38,14 @@ struct Limits {
 
 #[derive(Default)]
 pub struct Budget {
+    pub routes: congestion::Routes,
     limits: Mutex<Limits>,
     pub limited: bool,
 }
 impl Budget {
     pub fn new(rate: Option<u64>, groups: Vec<Option<u64>>) -> Arc<Self> {
         Arc::new(Self {
+            routes: congestion::Routes::default(),
             limited: rate.is_some() || groups.iter().any(Option::is_some),
             limits: Mutex::new(Limits {
                 all: rate.map(Bucket::new),
@@ -64,21 +65,48 @@ impl Budget {
     }
     // A charge is atomic across the shared client/server and the uplink.
     pub fn charge(&self, group: usize, n: usize) -> Duration {
+        self.charge_at(
+            group,
+            n,
+            Instant::now(),
+            Duration::from_millis(2),
+            Duration::ZERO,
+        )
+    }
+    // Debit both directions atomically. A short burst may be forwarded
+    // immediately, then at most four milliseconds of future service can
+    // be reserved. A full queue never consumes additional credit.
+    pub fn reserve_relay(&self, n: usize) -> Option<Instant> {
+        let now = Instant::now();
+        self.relay_at(n, now)
+    }
+    fn relay_at(&self, n: usize, now: Instant) -> Option<Instant> {
+        let queue = Duration::from_millis(4);
+        let wait = self.charge_at(0, n, now, Duration::from_millis(8), queue);
+        (wait <= queue).then(|| now + wait)
+    }
+    fn charge_at(
+        &self,
+        group: usize,
+        n: usize,
+        now: Instant,
+        burst: Duration,
+        queue: Duration,
+    ) -> Duration {
         if !self.limited || n == 0 {
             return Duration::ZERO;
         }
         let mut limits = self.limits.lock();
-        let now = Instant::now();
         let Limits { all, groups } = &mut *limits;
         let mut buckets = all
             .iter_mut()
             .chain(groups.get_mut(group).and_then(Option::as_mut));
         let delay = buckets
             .by_ref()
-            .map(|b| b.wait(now))
+            .map(|b| b.wait(now, burst))
             .max()
             .unwrap_or_default();
-        if delay.is_zero() {
+        if delay <= queue {
             for b in all
                 .iter_mut()
                 .chain(groups.get_mut(group).and_then(Option::as_mut))
@@ -106,10 +134,21 @@ pub struct Estimate {
     samples: u64,
     queue: f64,
     rate: f64,
-    last_rx: Instant,
+    unanswered: Option<Instant>,
     cwnd: u64,
 }
 impl Estimate {
+    pub fn can_protect_stream(&self, bytes: usize, flight: u64, base: Duration) -> bool {
+        self.loss >= 0.035
+            && !self.silent()
+            && !self.standing_queue(base)
+            && self.queue < 0.005
+            && self.cwnd >= 3 * bytes as u64
+            // The application flight includes waiting for delivery
+            // receipts, which can take several RTTs on a lossy route.
+            && flight <= self.cwnd * 3
+            && self.rate * self.rtt.as_secs_f64() < self.cwnd as f64 * 0.80
+    }
     pub fn standing_queue(&self, floor: Duration) -> bool {
         // A retransmitted handshake inflates the smoothed RTT before
         // there is enough application traffic to demonstrate congestion.
@@ -127,7 +166,8 @@ impl Estimate {
         }
     }
     pub fn silent(&self) -> bool {
-        self.last_rx.elapsed() > Duration::from_millis(110).max(self.rtt * 3)
+        self.unanswered
+            .is_some_and(|since| since.elapsed() > Duration::from_millis(110).max(self.rtt * 3))
     }
 
     fn cost(self, flight: u64, bytes: usize, urgent: bool) -> f64 {
@@ -135,7 +175,14 @@ impl Estimate {
         let stale = self.silent();
         let serialized = (flight as f64 + bytes as f64) / self.rate;
         let backlog = (serialized - rtt).max(0.);
-        let cost = rtt * 0.5 + self.queue + backlog + self.loss * (rtt + 0.025);
+        // Small exchanges can take a second route immediately. Account
+        // for the short stagger, rather than an entire recovery RTT.
+        let recovery = if urgent {
+            0.005 + self.loss * rtt
+        } else {
+            rtt + 0.025
+        };
+        let cost = rtt * 0.5 + self.queue + backlog + self.loss * recovery;
         let tie_break = if urgent {
             0.
         } else {
@@ -147,24 +194,38 @@ impl Estimate {
 
 pub struct Path {
     pub conn: Connection,
+    pub route: u64,
+    pub standby: bool,
     pub group: usize,
     pub label: String,
+    pub window: Arc<AtomicU64>,
     pub flight: AtomicU64,
     pub data: AtomicU64,
     pub repairs: AtomicU64,
     pub estimate: RwLock<Estimate>,
     udp_empty: usize,
+    udp_active: std::sync::Once,
     ready: Mutex<Instant>,
 }
 impl Path {
-    pub fn new(conn: Connection, group: usize, label: String) -> Arc<Self> {
+    pub fn new(
+        conn: Connection,
+        group: usize,
+        label: String,
+        route: u64,
+        standby: bool,
+    ) -> Arc<Self> {
         let rtt = conn.rtt().max(Duration::from_micros(100));
         Arc::new(Self {
             udp_empty: conn.datagram_send_buffer_space(),
+            udp_active: std::sync::Once::new(),
             ready: Mutex::new(Instant::now()),
             conn,
+            route,
+            standby,
             group,
             label,
+            window: Arc::new(AtomicU64::new(12000)),
             flight: 0.into(),
             data: 0.into(),
             repairs: 0.into(),
@@ -174,7 +235,7 @@ impl Path {
                 samples: 0,
                 queue: 0.,
                 rate: 4e6,
-                last_rx: Instant::now(),
+                unanswered: None,
                 cwnd: 12000,
             }),
         })
@@ -188,12 +249,14 @@ impl Path {
         space >= bytes && queued <= limit as usize + 4608
     }
     pub fn account_udp(&self, bytes: usize) {
+        self.udp_active
+            .call_once(|| congestion::mark_datagrams(&self.conn));
         let now = Instant::now();
         let duration = Duration::from_secs_f64(bytes as f64 / self.estimate.read().rate);
         let mut ready = self.ready.lock();
         *ready = ((*ready).max(now) + duration).min(now + Duration::from_millis(20));
     }
-    fn udp_arrival(&self, now: Instant) -> f64 {
+    pub fn udp_arrival(&self, now: Instant) -> f64 {
         let e = *self.estimate.read();
         let wait = self.ready.lock().saturating_duration_since(now);
         e.cost(0, 0, true) + wait.as_secs_f64()
@@ -201,7 +264,7 @@ impl Path {
     pub fn status(&self) -> serde_json::Value {
         let s = self.conn.stats();
         let e = *self.estimate.read();
-        json!({"path":self.label,"uplink":self.group,"remote":self.conn.remote_address(),
+        json!({"path":self.label,"uplink":self.group,"route":self.route,"remote":self.conn.remote_address(),"standby":self.standby,
             "rtt_us":e.rtt.as_micros(),"base_us":self.conn.min_rtt().as_micros(),
             "loss":e.loss,"queue_us":(e.queue*1e6) as u64,"flight":self.flight.load(Relaxed),
             "controller":congestion::snapshot(self.conn.congestion_state()),
@@ -221,8 +284,16 @@ impl Path {
             let now = Instant::now();
             let next = self.conn.stats();
             let mut e = self.estimate.write();
+            // An idle route has no ACK to return. Age only outstanding
+            // traffic, otherwise a healthy idle backup loses every race
+            // between the 300 ms keepalives.
             if next.udp_rx.datagrams != last.udp_rx.datagrams {
-                e.last_rx = now;
+                e.unanswered = None;
+            } else if next.frame_tx.datagram != last.frame_tx.datagram
+                || next.frame_tx.stream != last.frame_tx.stream
+                || next.frame_tx.ping != last.frame_tx.ping
+            {
+                e.unanswered.get_or_insert(time);
             }
             let rtt = next.path.rtt.max(Duration::from_micros(100));
             let floor = self.conn.min_rtt();
@@ -272,29 +343,33 @@ pub struct Paths(pub RwLock<Vec<Arc<Path>>>);
 impl Paths {
     pub fn pipeline(&self, chunk: usize, game: bool) -> usize {
         // Bound both userspace queueing and the amount a failed path strands.
-        self.0
-            .read()
+        let paths = self.0.read();
+        let active = |p: &&Arc<Path>| !p.estimate.read().silent();
+        let primary = paths.iter().filter(active).any(|p| !p.standby);
+        paths
             .iter()
+            .filter(active)
+            .filter(|p| !p.standby || !primary)
             .map(|p| {
-                let e = p.estimate.read();
+                let window = p.window.load(Relaxed);
                 (if game {
-                    e.cwnd as usize
+                    window as usize
                 } else {
                     // Keep spare credit for native loss recovery. Selective
                     // receipts also have a bounded reassembly window.
-                    (e.cwnd as f64 * (2. + (e.loss * 35.).min(3.))) as usize
+                    (window as f64 * (2. + (p.estimate.read().loss * 35.).min(3.))) as usize
                 }) + chunk * 2
             })
             .sum::<usize>()
             .max(chunk)
     }
-    pub fn datagram(&self, bytes: usize, game: bool, except: Option<usize>) -> Option<Arc<Path>> {
+    pub fn datagram(&self, bytes: usize, game: bool, except: &[usize]) -> Option<Arc<Path>> {
         let now = Instant::now();
         self.0
             .read()
             .iter()
             .filter(|p| {
-                Some(p.conn.stable_id()) != except
+                !except.contains(&p.conn.stable_id())
                     && p.udp_room(bytes, game)
                     && p.conn.close_reason().is_none()
             })
@@ -303,14 +378,30 @@ impl Paths {
     }
     pub fn choose(&self, bytes: usize, urgent: bool, except: Option<usize>) -> Option<Arc<Path>> {
         let paths = self.0.read();
+        let previous = except.and_then(|id| paths.iter().find(|p| p.conn.stable_id() == id));
+        // One direct route can have a second socket to protect small
+        // exchanges. Do not let two bulk controllers fill the same queue.
+        let primary = !urgent
+            && paths.iter().any(|p| {
+                !p.standby
+                    && Some(p.conn.stable_id()) != except
+                    && !p.estimate.read().silent()
+                    && p.conn.close_reason().is_none()
+            });
         paths
             .iter()
+            .filter(|p| !p.standby || !primary)
             .filter(|p| Some(p.conn.stable_id()) != except && p.conn.close_reason().is_none())
             .min_by(|a, b| {
                 let cost = |p: &Path| {
-                    p.estimate
-                        .read()
-                        .cost(p.flight.load(Relaxed), bytes, urgent)
+                    let shared = previous.is_some_and(|prior| prior.route == p.route);
+                    let estimate = *p.estimate.read();
+                    estimate.cost(p.flight.load(Relaxed), bytes, urgent)
+                        + if shared {
+                            estimate.rtt.as_secs_f64().max(0.020)
+                        } else {
+                            0.
+                        }
                 };
                 cost(a).total_cmp(&cost(b))
             })
@@ -325,6 +416,25 @@ impl Paths {
 mod tests {
     use super::*;
     #[test]
+    fn relay_burst_is_debited_against_future_admission() {
+        let budget = Budget::new(Some(8_000_000), vec![]);
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        for _ in 0..9 {
+            assert_eq!(budget.relay_at(1000, start), Some(start));
+        }
+        for i in 1..=4 {
+            assert_eq!(budget.relay_at(1000, start), Some(start + ms(i)));
+        }
+        assert_eq!(budget.relay_at(1000, start), None);
+        assert_eq!(budget.relay_at(1000, start + ms(1)), Some(start + ms(5)));
+        // Deferred bytes count against the same budget as local traffic.
+        assert_eq!(
+            budget.charge_at(0, 1000, start, ms(2), Duration::ZERO),
+            ms(12)
+        );
+    }
+    #[test]
     fn queue_changes_arrival_order() {
         let fast = Estimate {
             rtt: Duration::from_millis(10),
@@ -332,7 +442,7 @@ mod tests {
             loss: 0.,
             samples: 0,
             rate: 1e6,
-            last_rx: Instant::now(),
+            unanswered: None,
             cwnd: 12000,
         };
         let slow = Estimate {

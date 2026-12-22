@@ -10,7 +10,7 @@ const MAX: usize = 12;
 const LIMIT: usize = PART + 20;
 const WINDOW: u64 = 512;
 
-fn mul(mut x: u8, mut y: u8) -> u8 {
+pub(crate) fn mul(mut x: u8, mut y: u8) -> u8 {
     let mut out = 0;
     while y != 0 {
         if y & 1 != 0 {
@@ -21,7 +21,7 @@ fn mul(mut x: u8, mut y: u8) -> u8 {
     }
     out
 }
-fn inverse(x: u8) -> u8 {
+pub(crate) fn inverse(x: u8) -> u8 {
     debug_assert_ne!(x, 0);
     let mut y = x;
     for _ in 0..6 {

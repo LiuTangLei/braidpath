@@ -15,6 +15,7 @@ use tokio::net::UdpSocket;
 const ALPN: &[u8] = b"braidpath/1";
 const H3: &[u8] = b"h3";
 pub const INITIAL_RTT: Duration = Duration::from_millis(80);
+pub const ACK_DELAY: Duration = Duration::from_millis(8);
 
 #[derive(Clone, Default, Debug, PartialEq, Eq, Hash)]
 pub struct Uplink {
@@ -54,17 +55,30 @@ pub fn socket(addr: SocketAddr, device: Option<&str>) -> Result<std::net::UdpSoc
 pub fn udp(addr: SocketAddr) -> Result<UdpSocket> {
     Ok(UdpSocket::from_std(socket(addr, None)?)?)
 }
+// Discover the usable UDP size independently in each direction. The
+// first binary-search candidate from QUIC's 1200 byte minimum fits a
+// 1500 byte IPv4 link. Larger frames require end-to-end probe ACKs.
+const MAX_PROBE: u16 = 2 * (1500 - 20 - 8) - 1200;
+fn endpoint() -> Result<quinn::EndpointConfig> {
+    let mut cfg = quinn::EndpointConfig::default();
+    cfg.max_udp_payload_size(MAX_PROBE)?;
+    Ok(cfg)
+}
 fn transport(game: bool) -> Arc<TransportConfig> {
     let mut t = TransportConfig::default();
+    let mut discovery = quinn::MtuDiscoveryConfig::default();
+    discovery.upper_bound(MAX_PROBE);
+    t.mtu_discovery_config(Some(discovery));
     let mut ack = quinn::AckFrequencyConfig::default();
+    // Leave enough time for an interactive reply to carry its own ACK.
+    // Busy streams still trigger feedback every three packets.
     ack.ack_eliciting_threshold(2u32.into())
-        .max_ack_delay(Some(Duration::from_millis(2)));
+        .max_ack_delay(Some(ACK_DELAY));
     t.max_concurrent_bidi_streams(1024u32.into())
         .max_concurrent_uni_streams(8u32.into())
         .stream_receive_window((128u32 << 10).into())
         .receive_window((32u32 << 20).into())
         .send_window(16 << 20)
-        .send_fairness(false)
         .initial_rtt(INITIAL_RTT)
         .max_idle_timeout(Some(Duration::from_secs(12).try_into().unwrap()))
         .keep_alive_interval(Some(Duration::from_secs(2)))
@@ -86,7 +100,7 @@ pub fn server(addr: SocketAddr, id: &credentials::Identity) -> Result<Endpoint> 
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     server.transport_config(transport(false));
     Ok(Endpoint::new(
-        Default::default(),
+        endpoint()?,
         Some(server),
         socket(addr, None)?,
         Arc::new(quinn::TokioRuntime),
@@ -127,7 +141,7 @@ impl Dialer {
             "different address families"
         );
         let endpoint = Endpoint::new(
-            Default::default(),
+            endpoint()?,
             None,
             socket(local, uplink.device.as_deref())?,
             Arc::new(quinn::TokioRuntime),

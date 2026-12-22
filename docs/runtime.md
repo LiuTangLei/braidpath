@@ -99,8 +99,13 @@ braidpath mesh-client --connect 192.0.2.20:7443 --connection-key local/client-ke
 
 `--paths` 默认 4，范围 1–8，按出口、模式及 TCP/UDP 分别计算。只有 UDP 或只有 TCP 的固定转发只建所需连接。双用途代理会分别维护 TCP 和 UDP 连接。每个通过中继建立的连接占用一个动态端口和一条授权控制连接。为所有客户端、出口和模式预留足够的中继端口。端口租约随控制连接释放。
 
+只有一个直达入口且客户端没有设置发送上限时，默认模式最多保留两条连接，游戏模式最多保留四条，均受 `--paths` 限制。默认 TCP 中标记为 `standby` 的连接优先给小请求和故障接替使用。设置限速后，游戏模式最多保留两条直达连接。需要严格限制连接数时用 `--paths 1`，这会失去独立队列提供的保护。握手阶段还可能出现短时并行尝试。
+
 - 重复 `--source-ip` 指定本地源 IP，或在 Linux 重复 `--interface` 绑定设备。两种方式互斥。绑定设备需要相应的系统权限。路径数至少覆盖所选网卡数。源地址所用 IP 族应与入口匹配。
 - `--rate-bps` 设置客户端发送总上限。重复 `--group-rate-bps 0:10000000` 指定按出现顺序从 0 开始编号的上行接口上限。服务端用 `--max-rate-bps` 控制发送总量。未指定时自动适应。最小配置为 8000 bit/s。限速按提交的载荷或转发数据计费，允许短突发。协议开销、确认和原生重传会使网卡流量更大。
 - 使用 `--stats-file` 原子更新最新 JSON，或用 `--stats-jsonl` 按 `--stats-interval-ms` 追加采样，默认间隔为 1000 毫秒。自行轮换日志。Unix 客户端可用 `--status-socket local/status.sock` 和 `braidpath client-status --socket local/status.sock` 实时查询。
 - 检查 `links[].traffic`、`session.paths`、`rtt_us`、`queue_us`、`loss`、`cwnd`、`tx_bytes`、`rx_bytes`、`protection_tx` 和 `rescued_bytes_tx`。估算损失和排队是调度输入，实际到达率要从两端应用记录计算。连接更新后路径计数重新开始。时间戳为 UTC Unix 毫秒。
-- `open_retries` 统计通过其他路径重试建连的次数。`last_stream_error` 记录最近一次入站流错误。`controller` 下的 `startup`、`baseline_us`、`delivered_bps` 和 `train_bps` 用于排查启动速度和窗口变化。样本不足时部分估计会为空。
+- `open_retries` 统计附加建连请求，包含并发提交和延迟重试。`late_stripes` 统计到达时流已关闭的分片。`last_stream_error` 记录最近一次入站流错误。路径上的 `protection_tx` 含 UDP 副本、纠错及 TCP 附加校验。`repaired_stream_bytes` 为接收端利用校验提前补齐的原始字节数。
+- 中继的 `dropped` 合计上下行限速丢弃 `limited_up`、`limited_down`、队列已满 `queue_full`、映射超限 `peer_limit` 与转发任务错误 `peer_errors`。这些事件不等同于网络丢包。上下行的 `deferred_up`、`deferred_down` 记录进入延迟发送的次数。
+- 同一会话里 `route` 相同的路径使用相同的入口、上行和中继组合。不同编号仍可能共享底层瓶颈。
+- `controller.mtu` 表示当前 QUIC 的 UDP 载荷上限。`controller` 下的 `startup`、`baseline_us`、`delivered_bps` 和 `train_bps` 用于排查启动速度和窗口变化。样本不足时部分估计会为空。`standing_us` 为持续排队的估计值，`variation_us` 为控制器近期观测到的波动。`warm_bytes` 和 `probe_bytes` 分别记录复用近期交付速率和首次 UDP 突发获得的额外窗口字节数。

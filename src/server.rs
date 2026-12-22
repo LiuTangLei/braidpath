@@ -56,7 +56,14 @@ impl Server {
         json!({"version":env!("CARGO_PKG_VERSION"),"unix_ms":status::now_ms(),
             "node":self.mesh.as_ref().map(|m|&m.me),"sessions":paths,"relay":self.relay.report()})
     }
-    fn attach(&self, group: Id, game: bool, conn: Connection) -> Result<Arc<Session>> {
+    fn attach(
+        &self,
+        group: Id,
+        game: bool,
+        route: u64,
+        standby: bool,
+        conn: Connection,
+    ) -> Result<Arc<Session>> {
         let mut sessions = self.sessions.lock();
         sessions.retain(|_, s| s.upgrade().is_some_and(|s| !s.stop.is_cancelled()));
         let session = if let Some(session) = sessions.get(&group).and_then(Weak::upgrade) {
@@ -73,7 +80,7 @@ impl Server {
             sessions.insert(group, Arc::downgrade(&s));
             s
         };
-        session.attach(Path::new(conn, 0, "incoming".into()))?;
+        session.attach(Path::new(conn, 0, "incoming".into(), route, standby))?;
         Ok(session)
     }
     async fn accept(&self, conn: Connection) -> Result<()> {
@@ -93,8 +100,14 @@ impl Server {
         if !valid {
             return reply(tx, Reply::Denied).await;
         }
-        if let Request::Attach { group, game } = request {
-            let session = self.attach(group, game, conn.clone())?;
+        if let Request::Attach {
+            group,
+            game,
+            route,
+            standby,
+        } = request
+        {
+            let session = self.attach(group, game, route, standby, conn.clone())?;
             wire::send(
                 &mut tx,
                 &Reply::Attached {

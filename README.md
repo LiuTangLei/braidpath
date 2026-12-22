@@ -8,10 +8,12 @@ This tree contains the 1.0 implementation. Build from source for evaluation. Bot
 
 | Mode | Behavior |
 | --- | --- |
-| Default | Stripe reliable data across paths. Use delay and delivered service to control the sending window. Protect fixed UDP with adaptive erasure coding. Order SOCKS UDP separately for each destination. |
-| Game | Send UDP immediately, stagger redundant copies, and discard overdue work on admission. Limit TCP in flight to prioritize small exchanges. Use a separate Game listener for each selected exit. |
+| Default | Distribute bulk transfers over available routes. Prioritize small requests and missing data, adjust the window from delivery and delay measurements, and protect fixed UDP according to loss. SOCKS UDP stays ordered per destination. |
+| Game | Send the original immediately and use another available queue for a simultaneous copy. Stagger further copies as needed. Discard overdue work on admission and restrict TCP in flight. Use a separate Game listener per exit. |
 
 TCP and UDP use independent QUIC connections. Both share the configured traffic ceilings. Real gains depend on route diversity, propagation delay, access capacity and endpoint load. The measurement tools report completion, goodput and latency together.
+
+With one direct entrance, spare path slots can keep small exchanges moving while a transfer is busy. Multiple sockets can share a physical bottleneck. Copies and repair traffic cost bandwidth. Use `--paths 1` for one connection per exit, mode and traffic type.
 
 ## Build
 

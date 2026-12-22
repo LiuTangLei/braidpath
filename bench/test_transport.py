@@ -5,6 +5,7 @@ import os
 import socket
 import socketserver
 import struct
+import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -33,6 +34,84 @@ class Transport(unittest.TestCase):
         msg = os.urandom(size)
         sock.sendall(msg)
         self.assertEqual(exact(sock, size), msg)
+
+    def test_game_uses_two_direct_queues_but_delivers_once(self):
+        lab = self.lab
+        lab.single()
+        client = lab.client(game=True, extra=["--paths", "2"])
+        lab.ready()
+
+        def paths():
+            return {
+                link["traffic"]: (link["session"] or {}).get("paths", [])
+                for link in lab.state()["links"]
+            }
+
+        until(lambda: all(len(paths()[kind]) == 2 for kind in ("udp", "tcp")))
+        with tcp(lab.fixed) as sock:
+            for size in [1, 127, 2048, 5000]:
+                self.exchange(sock, size)
+            sock.shutdown(socket.SHUT_WR)
+            self.assertEqual(exact(sock, 3), b"END")
+            self.assertEqual(sock.recv(1), b"")
+        until(lambda: all(p["payload_tx"] > 0 for p in paths()["tcp"]))
+        with udp() as sock:
+            for i in range(16):
+                msg = struct.pack("!Q", i)
+                sock.sendto(msg, (IP, lab.forward))
+                self.assertEqual(sock.recv(1024), msg)
+            until(lambda: all(p["payload_tx"] + p["protection_tx"] > 0 for p in paths()["udp"]))
+            sock.settimeout(0.05)
+            with self.assertRaises(socket.timeout):
+                sock.recv(1024)
+        lab.kill(client)
+        lab.client(game=True, extra=["--paths", "1"])
+        lab.ready()
+        self.assertEqual(len(paths()["udp"]), 1)
+        self.assertEqual(len(paths()["tcp"]), 1)
+
+    def test_game_keeps_both_entrances_when_using_spare_slots(self):
+        lab = self.lab
+        lab.single()
+        relay = port(True)
+        proc = lab.start(
+            "relay", "--listen", addr(relay), "--target", addr(lab.entry), "--allow-source", IP
+        )
+        lab.client([lab.entry, relay], game=True, extra=["--paths", "4"])
+        for link in lab.ready(4)["links"]:
+            endpoints = [p["remote"] for p in link["session"]["paths"]]
+            self.assertCountEqual(endpoints, [addr(lab.entry), addr(relay)] * 2)
+        with udp() as sock:
+            for i in range(12):
+                if i == 6:
+                    lab.kill(proc)
+                data = struct.pack("!I", i) + bytes(124)
+                sock.sendto(data, (IP, lab.forward))
+                self.assertEqual(sock.recv(1024), data)
+                time.sleep(0.008)
+            sock.settimeout(0.05)
+            with self.assertRaises(socket.timeout):
+                sock.recv(1024)
+
+    def test_single_entrance_keeps_default_backup_free_of_bulk(self):
+        lab = self.lab
+        lab.single()
+        lab.client()
+        lab.ready(2)
+
+        def sent():
+            link = next(v for v in lab.state()["links"] if v["traffic"] == "tcp")
+            return {p["standby"]: p["payload_tx"] for p in link["session"]["paths"]}
+
+        with tcp(lab.fixed) as sock:
+            self.exchange(sock, 128)
+            until(lambda: all(sent().get(backup, 0) >= 128 for backup in (False, True)))
+            self.exchange(sock, 256 * 1024)
+            sock.shutdown(socket.SHUT_WR)
+            self.assertEqual(exact(sock, 3), b"END")
+            self.assertEqual(sock.recv(1), b"")
+        until(lambda: sent()[False] >= 250 * 1024)
+        self.assertLess(sent()[True], 8192)
 
     def socks(self, p):
         with tcp(p) as sock:
@@ -108,10 +187,14 @@ class Transport(unittest.TestCase):
 
     def test_open_receipt_loss_does_not_repeat_first_write(self):
         connections = []
+        first_byte = threading.Event()
 
         class CountedEcho(Echo):
             def handle(self):
                 connections.append(self.client_address)
+                self.request.settimeout(5)
+                if self.request.recv(1, socket.MSG_PEEK):
+                    first_byte.set()
                 super().handle()
 
         with Lab() as lab:
@@ -122,15 +205,18 @@ class Transport(unittest.TestCase):
             lab.client([p.port for p in paths])
             lab.ready(2)
             # Both requests can reach the exit. Withhold only the replies
-            # until the client confirms that it tried the alternate path.
+            # until the alternate has been tried. The target must see the
+            # start of a large write without a second flight of credit.
             for p in paths:
                 p.channels[1].enabled = False
             with tcp(lab.fixed) as sock:
-                sock.sendall(b"first")
+                first_write = b"first" + os.urandom(65536)
+                sock.sendall(first_write)
+                self.assertTrue(first_byte.wait(1.5))
                 until(lambda: lab.state()["links"][0]["session"]["open_retries"], 1.5)
                 for p in paths:
                     p.channels[1].enabled = True
-                self.assertEqual(exact(sock, 5), b"first")
+                self.assertEqual(exact(sock, len(first_write)), first_write)
                 self.exchange(sock, 65536)
                 sock.shutdown(socket.SHUT_WR)
                 self.assertEqual(exact(sock, 3), b"END")
