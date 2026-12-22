@@ -822,14 +822,15 @@ impl Window {
         let rate = self.acked as f64 / elapsed;
 
         if let Some(service) = self.service.get() {
-            // A busy low-capacity route needs fewer packets most when
-            // congestion has already invalidated its warm-start credit.
-            if active && self.acked >= 4 * self.mtu && !self.datagrams.load(Relaxed) {
+            // Low demand on an interactive stream says nothing about
+            // the rate available to another connection on this route.
+            let bulk = self.acked - self.small_acked;
+            if active && bulk >= 4 * self.mtu && !self.datagrams.load(Relaxed) {
                 *service.narrow.lock() = (rate < SHARED_QUEUE_RATE).then_some(now);
             }
             if severe {
                 service.record(now, self.base, 0.);
-            } else if active && self.acked >= 16 * self.mtu && self.loss_fraction < 0.05 {
+            } else if active && bulk >= 16 * self.mtu && self.loss_fraction < 0.05 {
                 service.record(now, self.base, rate);
             }
         }
@@ -1496,6 +1497,25 @@ mod tests {
         w.finish_round(now + w.base * 5);
         assert_eq!(pace.load(Relaxed), 0);
     }
+    #[test]
+    fn only_bulk_delivery_can_report_the_capacity_of_a_shared_route() {
+        let start = Instant::now();
+        let service = Arc::new(Service::default());
+        let mut w = Window::new(start, 1200);
+        assert!(w.service.set(service.clone()).is_ok());
+        w.base = Duration::from_millis(24);
+        w.cwnd = 24_000;
+        for round in 1..=2 {
+            w.acked = w.cwnd;
+            w.small_acked = if round == 1 { w.acked } else { 0 };
+            w.mean = w.base;
+            w.round_min = w.base;
+            w.finish_round(start + w.base * round);
+            assert_eq!(service.narrow.lock().is_some(), round == 2);
+            assert_eq!(service.sample.lock().is_some(), round == 2);
+        }
+    }
+
     #[test]
     fn warm_credit_needs_recent_matching_deliveries_and_demand() {
         let now = Instant::now();

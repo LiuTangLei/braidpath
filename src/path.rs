@@ -249,6 +249,18 @@ impl LossWindow {
     }
 }
 
+// A burst of short requests can fill an interval without exercising
+// link capacity. Use the datagram count, not the number of socket reads,
+// so receive batching cannot turn it into a bulk sample.
+fn received_bulk(last: &quinn::ConnectionStats, next: &quinn::ConnectionStats) -> Option<u64> {
+    let bytes = next.udp_rx.bytes.saturating_sub(last.udp_rx.bytes);
+    let packets = next.udp_rx.datagrams.saturating_sub(last.udp_rx.datagrams);
+    (bytes >= 8 * 1024
+        && bytes >= packets * u64::from(next.path.current_mtu) / 2
+        && next.frame_rx.stream.saturating_sub(last.frame_rx.stream) >= 4)
+        .then_some(bytes)
+}
+
 // A cumulative application delivery clock per path. Compare times on
 // the peer only. A burst of ACKs cannot make the elapsed time disappear.
 #[derive(Default)]
@@ -424,8 +436,7 @@ impl Path {
                 next.path.rtt,
             );
             self.service.store(rate, Relaxed);
-            let rx = next.udp_rx.bytes.saturating_sub(last.udp_rx.bytes);
-            if rx >= 8 * 1024 && next.frame_rx.stream.saturating_sub(last.frame_rx.stream) >= 4 {
+            if let Some(rx) = received_bulk(&last, &next) {
                 routes.receiving(self, now, rx as f64 / interval_secs);
             }
             let mut e = self.estimate.write();
@@ -730,6 +741,24 @@ impl Paths {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_tcp_exchanges_do_not_suppress_udp_protection() {
+        let mut last = quinn::ConnectionStats::default();
+        last.udp_rx.datagrams = 500;
+        last.udp_rx.bytes = 80_000;
+        let mut next = last;
+        next.path.current_mtu = 1400;
+        next.frame_rx.stream = 12;
+        next.udp_rx.bytes += 12_000;
+        next.udp_rx.ios += 2;
+        next.udp_rx.datagrams += 75;
+        assert_eq!(received_bulk(&last, &next), None);
+        next.udp_rx.datagrams = last.udp_rx.datagrams + 10;
+        assert_eq!(received_bulk(&last, &next), Some(12_000));
+        next.frame_rx.stream = 0;
+        assert_eq!(received_bulk(&last, &next), None);
+    }
+
     #[test]
     fn late_losses_are_weighted_by_resolved_bytes_across_idle_intervals() {
         let mut loss = LossWindow::default();
