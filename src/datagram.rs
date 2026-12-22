@@ -450,7 +450,7 @@ impl Session {
                 // two full datagrams back to back on different source ports.
                 let original = frame.len();
                 let mut output = frame.clone();
-                if !self.game && len <= 384 {
+                if !self.game && len <= 384 && (!shared || narrow) {
                     // Copies on one route can be lost together, before the
                     // first ACK even reports a change in capacity. Spread
                     // those copies over time when messages keep arriving.
@@ -480,6 +480,18 @@ impl Session {
         }
         self.dgrams.tx.try_send(Outgoing::Message(msg)).is_ok()
     }
+    // Multiple sockets on the same route can lose every immediate copy
+    // together. Carry recent bodies on one already scheduled backup, never
+    // on the first packet and never recursively on the following copies.
+    fn companion(&self, p: &Path, msg: &Message, frame: &Bytes) -> Bytes {
+        let packed = self.dgrams.recent.lock().pack(msg.start, frame.clone(), 2);
+        if p.udp_room(packed.len(), self.game) {
+            packed
+        } else {
+            frame.clone()
+        }
+    }
+
     fn interactive_copies(
         &self,
         [path, alt]: [Arc<Path>; 2],
@@ -490,12 +502,16 @@ impl Session {
         busy: bool,
     ) {
         let deadline = msg.deadline(self.game);
-        let send = |p: &Path| {
-            if Instant::now() >= deadline || !submit(self, p, frame.clone(), true) {
+        let send = |p: &Path, packet: Bytes| {
+            if Instant::now() >= deadline || !submit(self, p, packet, true) {
                 self.count.expired.fetch_add(1, Relaxed);
             }
         };
-        send(&alt);
+        if path.route == alt.route && !busy && msg.data.len() <= 384 {
+            send(&alt, self.companion(&alt, msg, &frame));
+        } else {
+            send(&alt, frame.clone());
+        }
         if busy || msg.data.len() > 384 {
             return;
         }
@@ -509,7 +525,7 @@ impl Session {
         let third = alternative(self, &path, frame.len(), &[&alt])
             .filter(|p| self.game || protect || (p.route != path.route && p.route != alt.route));
         if let Some(p) = &third {
-            send(p);
+            send(p, frame.clone());
         }
         if (self.game && sparse) || protect {
             let schedule = |spare, delay| {
@@ -533,7 +549,7 @@ impl Session {
                 && let Some(p) = &fourth
                 && (protect || p.route != path.route)
             {
-                send(p);
+                send(p, frame.clone());
             }
             let spare = fourth.filter(|p| match p.extra_us().zip(path.extra_us()) {
                 Some((extra, first)) => extra <= first + 1300,
@@ -748,11 +764,8 @@ impl Sender<'_> {
             self.last = p.conn.stable_id();
             if game {
                 let diverse = alternative(self.s, &p, frame.len(), &[]).is_some();
-                let n = copies(
-                    loss,
-                    health.standing_queue(p.conn.min_rtt()),
-                    msg.data.len(),
-                );
+                let busy = health.standing_queue(p.conn.min_rtt());
+                let n = copies(loss, busy, msg.data.len());
                 let first = if diverse { 0 } else { 1100 };
                 let delays = if n == 4 {
                     [first, 2700, 4400, 6000]
@@ -761,11 +774,21 @@ impl Sender<'_> {
                 };
                 for (j, delay) in delays[..n].iter().enumerate() {
                     if self.copies[j].len() < 512 {
+                        let data = if j == 0
+                            && !diverse
+                            && !busy
+                            && !self.s.budget.limited
+                            && msg.data.len() <= 384
+                        {
+                            self.s.companion(&p, &msg, &frame)
+                        } else {
+                            frame.clone()
+                        };
                         self.copies[j].push_back(CopyFrame {
                             due: msg.start + Duration::from_micros(*delay),
                             deadline,
                             route: CopyRoute::Choose((j % 2 == 0).then(|| p.clone())),
-                            data: frame.clone(),
+                            data,
                         });
                     }
                 }
@@ -1095,6 +1118,57 @@ mod tests {
         assert_eq!(ids, [1, 2, 3, 4]);
         let late = history.pack(start + Duration::from_millis(50), packets[0].clone(), 2);
         assert_eq!(late, packets[0]);
+    }
+
+    #[tokio::test]
+    async fn a_game_companion_can_recover_an_entire_missing_burst() -> Result<()> {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+        let listener = net::server(
+            "127.0.0.1:0".parse()?,
+            &credentials::Identity {
+                cert: cert.cert.pem(),
+                key: cert.signing_key.serialize_pem(),
+                token: String::new(),
+            },
+        )?;
+        let dialer = net::Dialer::new(&cert.cert.pem(), net::Traffic::Datagram { game: true })?;
+        let addr = listener.endpoint.local_addr()?;
+        let uplink = net::Uplink::default();
+        let s = Session::new([9; 16], true, None, path::Budget::new(None, vec![]));
+        let mut peers = Vec::new();
+        for _ in 0..2 {
+            let (local, peer) = tokio::try_join!(dialer.dial(addr, "localhost", &uplink), async {
+                Ok(listener.endpoint.accept().await.context("closed")?.await?)
+            })?;
+            s.attach(Path::new(local, 0, "same".into(), 1, false))?;
+            peers.push(peer);
+        }
+        let mut received = s.dgrams.subscribe(7)?;
+        for n in 1..=3 {
+            assert!(s.send_datagram(7, Bytes::from(vec![n; 128]), Instant::now()));
+        }
+        // Discard the first two messages on both sockets. Only a companion
+        // to the third message can deliver their bodies in the same frame.
+        let packet = timeout(Duration::from_secs(3), async {
+            loop {
+                let packet = tokio::select! {
+                    p=peers[0].read_datagram()=>p?,
+                    p=peers[1].read_datagram()=>p?,
+                };
+                if packet.first() == Some(&3) && packet.len() == 1 + 3 * (20 + 128) {
+                    break Ok::<_, anyhow::Error>(packet);
+                }
+            }
+        })
+        .await??;
+        s.receive_datagram(packet.clone());
+        s.receive_datagram(packet);
+        for n in 1..=3 {
+            assert_eq!(&received.try_recv()?[..], &[n; 128]);
+        }
+        assert!(received.try_recv().is_err());
+        s.stop.cancel();
+        Ok(())
     }
     #[test]
     fn reassembly_out_of_order_exactly_once() {

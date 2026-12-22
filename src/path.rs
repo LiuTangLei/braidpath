@@ -495,10 +495,15 @@ fn credit(window: u64, estimate: Estimate, striped: bool) -> u64 {
     window * 2 + (window as f64 * (loss * 35.).min(3.)) as u64
 }
 
-// Distribute the first few flights in fractions of a window. A 64 KiB
-// stripe can otherwise pin the head of a stream for several slow RTTs.
-fn stripe_size(available: usize, window: u64) -> usize {
-    let quantum = (window as usize / 2).next_multiple_of(4096).max(8192);
+// On a single path the application waits for each whole stripe. Aim for
+// one ACK interval of service per stripe. Striped transfers instead need
+// enough bytes per sequence slot to keep every active path in flight.
+fn stripe_size(available: usize, window: u64, single_rate: Option<f64>) -> usize {
+    let mut quantum = window as usize / 2;
+    if let Some(rate) = single_rate {
+        quantum = quantum.min((rate * crate::net::ACK_DELAY.as_secs_f64()) as usize);
+    }
+    let quantum = quantum.next_multiple_of(4096).max(8192);
     if available <= quantum + 2048 {
         available
     } else {
@@ -575,7 +580,11 @@ impl Paths {
                 } else {
                     e.rate.clamp(pace * 0.8, pace * 1.25)
                 };
-                let size = stripe_size(bytes, if distant { window / 4 } else { window });
+                let size = stripe_size(
+                    bytes,
+                    if distant { window / 4 } else { window },
+                    (!striped).then_some(e.rate),
+                );
                 Some((p, e.cost(flight, size, false), flight, size))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))?;
@@ -703,6 +712,20 @@ mod tests {
             0
         );
     }
+    #[test]
+    fn a_slow_single_route_can_commit_before_a_large_window_drains() {
+        let block = crate::wire::BLOCK;
+        let window = 4 * block as u64;
+        let slow = stripe_size(block, window, Some(1_000_000.));
+        assert!(slow < block && slow > 2048);
+        assert_eq!(stripe_size(block, window, None), block);
+        assert_eq!(stripe_size(block, window, Some(20_000_000.)), block);
+        assert_eq!(
+            stripe_size(slow + 100, window, Some(1_000_000.)),
+            slow + 100
+        );
+    }
+
     #[test]
     fn relay_burst_is_debited_against_future_admission() {
         let budget = Budget::new(Some(8_000_000), vec![]);
