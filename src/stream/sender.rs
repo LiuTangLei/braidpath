@@ -66,7 +66,8 @@ impl Record {
             .choose(self.data.len(), self.data.len() <= 2048, &exclude)
     }
 
-    // Several connections on one route can lose their first flight together.
+    // Different entrances can still share the first or last link.
+    // Spatial redundancy must not consume the temporal recovery budget.
     // Space the remaining attempts over the original RTT. Charge attempts to
     // this record so later writes cannot replenish an older record's budget.
     fn tail_probe(&self, s: &Session, e: path::Estimate, age: Duration) -> Option<Arc<Path>> {
@@ -76,7 +77,6 @@ impl Record {
             || self.tail_probes >= 2
             || age < self.round * (1 + u32::from(self.tail_probes)) / 4
             || age >= self.round
-            || self.copies.iter().any(|p| p.route != self.path.route)
         {
             return None;
         }

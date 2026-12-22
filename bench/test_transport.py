@@ -737,6 +737,12 @@ class Transport(unittest.TestCase):
         until(drained)
 
     def test_shared_outage_keeps_the_request_before_its_fin(self):
+        self.check_shared_outage(1, 2)
+
+    def test_separate_entrances_can_lose_the_same_first_flight(self):
+        self.check_shared_outage(3, 3)
+
+    def check_shared_outage(self, entrances, connections):
         lab = self.lab
         listener = lab.enter_context(socket.socket())
         listener.bind((IP, 0))
@@ -744,11 +750,10 @@ class Transport(unittest.TestCase):
         listener.settimeout(8)
         lab.tcp_port = listener.getsockname()[1]
         lab.single()
-        path = Shaper(lab, lab.entry, SimpleNamespace(
-            delay_ms=56, mbps=100, queue_ms=20, loss=0
-        ), 17)
-        lab.client([path.port], game=True, extra=["--paths", "2"])
-        lab.ready(2)
+        link = SimpleNamespace(delay_ms=56, mbps=100, queue_ms=20, loss=0)
+        paths = [Shaper(lab, lab.entry, link, 17 + i) for i in range(entrances)]
+        lab.client([p.port for p in paths], game=True, extra=["--paths", str(connections)])
+        lab.ready(connections)
 
         def local():
             return next(x["session"] for x in lab.state()["links"] if x["traffic"] == "tcp")
@@ -757,15 +762,17 @@ class Transport(unittest.TestCase):
             peer.settimeout(6)
             peer.sendall(b"ready")
             self.assertEqual(exact(app, 5), b"ready")
-            # Both QUIC connections share this uplink. Discard the entire
-            # first flight, including simultaneous copies and the FIN.
-            upstream = path.channels[0]
+            # A shared outage drops the first flight on all entrances.
+            upstream = [p.channels[0] for p in paths]
             payload = os.urandom(128)
-            upstream.enabled = False
+            for lane in upstream:
+                lane.enabled = False
             app.sendall(payload)
             app.shutdown(socket.SHUT_WR)
-            until(lambda: upstream.stats["blackhole"] >= 3)
-            upstream.enabled = True
+            until(lambda: all(lane.stats["blackhole"] for lane in upstream)
+                  and sum(lane.stats["blackhole"] for lane in upstream) >= connections + 1)
+            for lane in upstream:
+                lane.enabled = True
             self.assertEqual(exact(peer, len(payload)), payload)
             self.assertEqual(peer.recv(1), b"")
             peer.shutdown(socket.SHUT_WR)
