@@ -1,3 +1,4 @@
+pub mod egress;
 use crate::*;
 use bytes::{Buf, Bytes};
 use quinn::{
@@ -56,10 +57,25 @@ pub fn socket(addr: SocketAddr, device: Option<&str>) -> Result<std::net::UdpSoc
 pub fn udp(addr: SocketAddr) -> Result<UdpSocket> {
     Ok(UdpSocket::from_std(socket(addr, None)?)?)
 }
+// A shared Windows UDP listener may receive WSAECONNRESET for an
+// earlier reply to a client that has already closed its port. This
+// only concerns that datagram. Connected upstream sockets still
+// propagate their own failures to the owning flow.
+pub async fn recv_shared(
+    socket: &UdpSocket,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr)> {
+    loop {
+        match socket.recv_from(buf).await {
+            Err(e) if cfg!(windows) && e.raw_os_error() == Some(10054) => continue,
+            result => return result,
+        }
+    }
+}
 // Discover the usable UDP size independently in each direction. The
 // first binary-search candidate from QUIC's 1200 byte minimum fits a
 // 1500 byte IPv4 link. Larger frames require end-to-end probe ACKs.
-const MAX_PROBE: u16 = 2 * (1500 - 20 - 8) - 1200;
+pub const MAX_PROBE: u16 = 2 * (1500 - 20 - 8) - 1200;
 fn endpoint() -> Result<quinn::EndpointConfig> {
     let mut cfg = quinn::EndpointConfig::default();
     cfg.max_udp_payload_size(MAX_PROBE)?;
@@ -160,12 +176,7 @@ fn listen(socket: std::net::UdpSocket, id: &credentials::Identity) -> Result<Lis
     );
     let endpoint = {
         let _scope = receiver.0.as_ref().map(tokio::runtime::Runtime::enter);
-        Endpoint::new(
-            endpoint()?,
-            Some(server),
-            socket,
-            Arc::new(quinn::TokioRuntime),
-        )?
+        Endpoint::new(endpoint()?, Some(server), socket, Arc::new(egress::Driver))?
     };
     Ok(Listener {
         endpoint,
@@ -210,7 +221,7 @@ impl Dialer {
             endpoint()?,
             None,
             socket(local, uplink.device.as_deref())?,
-            Arc::new(quinn::TokioRuntime),
+            Arc::new(egress::Driver),
         )?;
         Ok(timeout(
             Duration::from_secs(4),

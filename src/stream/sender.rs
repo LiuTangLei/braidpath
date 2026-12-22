@@ -109,6 +109,32 @@ impl Write<'_> {
         let n = self.data.len();
         s.budget.acquire(p.group, n).await;
         let mut tx = p.conn.open_uni().await?;
+        let health = *p.estimate.read();
+        let eligible = !self.replacement && !s.game && !s.budget.limited && n >= repair::MIN;
+        let kind = if eligible
+            && health.can_protect_stream(
+                n,
+                p.flight.load(Relaxed).saturating_sub(n as u64),
+                p.conn.min_rtt(),
+            ) {
+            wire::TAIL_REPAIR
+        } else if eligible
+            && health.loss < 0.15
+            && n >= 8 * usize::from(net::MAX_PROBE)
+            && s.streams.lock().len() == 1
+            && s.paths
+                .0
+                .read()
+                .iter()
+                .filter(|q| !q.standby)
+                .nth(1)
+                .is_some()
+            && p.protection.spend(n as u64)
+        {
+            wire::PATH_REPAIR
+        } else {
+            wire::CHUNK
+        };
         let priority = if n <= 2048 {
             10
         } else if self.replacement {
@@ -117,42 +143,49 @@ impl Write<'_> {
             -i32::try_from(tx.id().index()).unwrap_or(i32::MAX)
         };
         tx.set_priority(priority)?;
-        let health = *p.estimate.read();
-        let parity = !self.replacement
-            && n >= repair::MIN
-            && !s.game
-            && !s.budget.limited
-            && health.can_protect_stream(
-                n,
-                p.flight.load(Relaxed).saturating_sub(n as u64),
-                p.conn.min_rtt(),
-            );
-        let mut h = BytesMut::with_capacity(repair::HEADER);
-        h.put_u8(if parity { wire::PROTECTED } else { wire::CHUNK });
+        let mut h = BytesMut::with_capacity(repair::prefix(kind));
+        h.put_u8(kind);
         h.put_u64(id);
         h.put_u64(self.sequence);
         h.put_u32(n as u32);
+        if kind == wire::PATH_REPAIR {
+            let prior = p
+                .protection
+                .previous(tx.id().index(), h[1..].try_into().unwrap());
+            h.extend_from_slice(&prior);
+        }
         tx.write_all_chunks(&mut [h.freeze(), self.data.clone()])
             .await?;
         p.data.fetch_add(n as u64, Relaxed);
         if self.replacement {
             s.count.rescued.fetch_add(n as u64, Relaxed);
         }
-        if parity {
-            // Only protect a still-outstanding tail when the source pauses.
-            let end = self.end;
-            let mut idle = paused.subscribe();
-            let protect = tokio::select! {
-                tail=idle.wait_for(|&through|through>=end)=>tail.is_ok_and(|through|*through-end<512*1024),
-                _=sleep(health.rtt.min(Duration::from_millis(120)))=>false,
+        if kind != wire::CHUNK {
+            let layout = repair::Layout::decode(kind, n)?;
+            let protect = if kind == wire::TAIL_REPAIR {
+                // Only protect a still-outstanding tail when the source pauses.
+                let end = self.end;
+                let mut idle = paused.subscribe();
+                tokio::select! {
+                    tail=idle.wait_for(|&through|through>=end)=>tail.is_ok_and(|through|*through-end<512*1024),
+                    _=sleep(health.rtt.min(Duration::from_millis(120)))=>false,
+                }
+            } else {
+                true
             };
+            // Short rows and the tail use both checks. For a larger
+            // stripe, add the second only when the recent loss rate
+            // predicts at least a quarter-packet of missing data.
+            let double = kind == wire::TAIL_REPAIR
+                || health.loss * n as f64 >= 0.25 * f64::from(net::MAX_PROBE)
+                || n < 2 * repair::MIN;
             if protect
                 && let Ok(credit) = s
                     .bulk
                     .clone()
-                    .try_acquire_many_owned(repair::overhead(n) as u32)
+                    .try_acquire_many_owned(layout.cost(double) as u32)
             {
-                let mut pieces = [repair::parity(&self.data)];
+                let mut pieces = [layout.parity(&self.data, double)];
                 match tx.write_all_chunks(&mut pieces).await {
                     Ok(()) => {}
                     Err(quinn::WriteError::Stopped(code)) if code == repair::COMPLETE.into() => {}
@@ -201,9 +234,13 @@ impl Ledger {
                     && self.records.get(&sent).is_some_and(|r| r.data.is_empty())),
             "premature FIN receipt"
         );
+        let mut held = 0;
         self.records.retain(|&seq, r| {
             if !report.covers(seq, r.data.is_empty()) {
                 return true;
+            }
+            if seq > cursor {
+                held += r.data.len() as u64;
             }
             self.accepted += r.data.len() as u64;
             // One complete record earns service on exactly one route.
@@ -213,6 +250,22 @@ impl Ledger {
             }
             false
         });
+        // Selective receipts are consumed above. Repeated snapshots
+        // cannot charge the same bytes to this or a different path.
+        if held > 0
+            && !self.blocked
+            && !report.blocked
+            && let Some(first) = self.records.get(&cursor)
+            && first.copies.is_empty()
+            // Waiting for one RTT is normal when paths have unequal delay.
+            // Demand evidence that the head has missed a delivery round.
+            && first.issued.elapsed() >= first.round + first.round / 4
+        {
+            first
+                .path
+                .protection
+                .observe(held, first.path.window.load(Relaxed));
+        }
         if cursor != self.through || report.blocked || self.blocked {
             self.gap_since = None;
             self.progress = Some(Instant::now());

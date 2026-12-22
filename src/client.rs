@@ -903,7 +903,7 @@ async fn fixed_udp(socket: tokio::net::UdpSocket, link: Arc<Link>) -> Result<()>
     let mut reap = tokio::time::interval(Duration::from_secs(10));
     loop {
         let (n, peer) = tokio::select! {
-            received = socket.recv_from(&mut buf) => received?,
+            received = crate::net::recv_shared(&socket, &mut buf) => received?,
             _ = reap.tick() => {
                 if let Some(s) = link.current.borrow().as_ref() {
                     flows.retain(|_, (id, time): &mut (u64, Instant)| {

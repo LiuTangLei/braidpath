@@ -429,7 +429,14 @@ impl Session {
                     // Copies on one route can be lost together, before the
                     // first ACK even reports a change in capacity. Spread
                     // those copies over time when messages keep arriving.
-                    let depth = policy(loss).1.max(u8::from(narrow && busy));
+                    // More copies increase queue loss when the same narrow
+                    // route already carries a bulk stream. Retain one
+                    // previous message for recovery on the next arrival.
+                    let depth = if narrow && health.standing_queue(path.conn.min_rtt()) {
+                        1
+                    } else {
+                        policy(loss).1.max(u8::from(narrow && busy))
+                    };
                     let packed = self.dgrams.recent.lock().pack(start, frame.clone(), depth);
                     if path.udp_room(packed.len(), false) {
                         output = packed;

@@ -146,12 +146,13 @@ impl Session {
             let Ok(permit) = permits.clone().acquire_owned().await else {
                 break;
             };
+            let protection = p.protection.clone();
             let s = self.clone();
             tokio::spawn(async move {
                 let _hold = permit;
                 tokio::select! {
                     _ = s.stop.cancelled() => {},
-                    r = stream::incoming(&s, tx, rx) => {
+                    r = stream::incoming(&s, tx, rx, &protection) => {
                         if let Err(error) = r {
                             s.count.rejected.fetch_add(1, Relaxed);
                             *s.count.last_stream_error.lock() = Some(error.to_string());

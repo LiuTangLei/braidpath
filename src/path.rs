@@ -1,6 +1,7 @@
 //! One QUIC congestion controller per path. Application scheduling compares
 //! arrival times, accounting for work already assigned but not yet delivered.
 pub mod direction;
+pub mod protection;
 pub mod startup;
 use crate::*;
 use parking_lot::{Mutex, RwLock};
@@ -316,6 +317,7 @@ pub struct Path {
     pub repairs: AtomicU64,
     pub estimate: RwLock<Estimate>,
     direction: direction::Direction,
+    pub protection: Arc<protection::Protection>,
     startup: startup::Startup,
     udp_empty: usize,
     udp_active: std::sync::Once,
@@ -332,6 +334,7 @@ impl Path {
         let rtt = conn.rtt().max(Duration::from_micros(100));
         Arc::new(Self {
             direction: direction::Direction::default(),
+            protection: Arc::default(),
             startup: startup::Startup::default(),
             udp_empty: conn.datagram_send_buffer_space(),
             udp_active: std::sync::Once::new(),
@@ -549,7 +552,11 @@ fn credit(window: u64, estimate: Estimate, striped: bool) -> u64 {
 fn stripe_size(available: usize, window: u64, single_rate: Option<f64>) -> usize {
     let mut quantum = window as usize / 2;
     if let Some(rate) = single_rate {
-        quantum = quantum.min((rate * crate::net::ACK_DELAY.as_secs_f64()) as usize);
+        // At low rates a record for every ACK interval wastes bytes
+        // on headers and receipts. Use a quarter flight, bounded so
+        // loss cannot strand the whole send window on one record.
+        let interval = (rate * crate::net::ACK_DELAY.as_secs_f64()) as usize;
+        quantum = quantum.min(interval.max((window as usize / 4).min(16 * 1024)));
     }
     let quantum = quantum.next_multiple_of(4096).max(8192);
     if available <= quantum + 2048 {

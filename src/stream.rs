@@ -286,9 +286,27 @@ async fn find_flow(s: &Session, id: u64) -> Result<Option<Arc<Flow>>> {
     }
 }
 
-pub async fn incoming(s: &Arc<Session>, tx: Option<SendStream>, mut rx: RecvStream) -> Result<()> {
+pub async fn incoming(
+    s: &Arc<Session>,
+    tx: Option<SendStream>,
+    mut rx: RecvStream,
+    protection: &path::protection::Protection,
+) -> Result<()> {
     let mut kind = [0; 1];
-    timeout(IO_TIMEOUT, rx.read_exact(&mut kind)).await??;
+    let index = rx.id().index();
+    // Prefer the native stream. The one-byte read either completes
+    // or consumes nothing when a later header reaches us first.
+    let copied = timeout(IO_TIMEOUT, async {
+        tokio::select! {
+            biased;
+            done=rx.read_exact(&mut kind)=>done.map(|_|None),
+            copy=protection.wait(index), if tx.is_none() && !s.game && !s.budget.limited=>{
+                kind[0]=wire::PATH_REPAIR;
+                Ok(Some(copy))
+            }
+        }
+    })
+    .await??;
     match kind[0] {
         wire::PROGRESS => {
             ensure!(tx.is_none(), "progress on control stream");
@@ -348,10 +366,19 @@ pub async fn incoming(s: &Arc<Session>, tx: Option<SendStream>, mut rx: RecvStre
                 pipe.forward(socket).await
             }
         }
-        wire::CHUNK | wire::PROTECTED => {
+        wire::CHUNK | wire::TAIL_REPAIR | wire::PATH_REPAIR => {
             ensure!(tx.is_none(), "data on control stream");
-            let mut header = [0; repair::HEADER - 1];
-            timeout(IO_TIMEOUT, rx.read_exact(&mut header)).await??;
+            let mut header = path::protection::Header::default();
+            if let Some(copy) = copied {
+                header = copy;
+            } else {
+                timeout(IO_TIMEOUT, rx.read_exact(&mut header)).await??;
+                if kind[0] == wire::PATH_REPAIR {
+                    let mut prior = [0; path::protection::PRIOR];
+                    timeout(IO_TIMEOUT, rx.read_exact(&mut prior)).await??;
+                    protection.publish(index, prior);
+                }
+            }
             let id = u64::from_be_bytes(header[..8].try_into().unwrap());
             let sequence = u64::from_be_bytes(header[8..16].try_into().unwrap());
             let len = u32::from_be_bytes(header[16..].try_into().unwrap()) as usize;
@@ -373,11 +400,11 @@ pub async fn incoming(s: &Arc<Session>, tx: Option<SendStream>, mut rx: RecvStre
             // A different copy can deliver while this stream is missing
             // its last packets. A committed FIN closes only this direction.
             let body = async {
-                if kind[0] == wire::PROTECTED {
-                    ensure!(!s.game && len >= repair::MIN, "invalid protected stripe");
-                    protected(s, rx, len).await
-                } else {
+                if kind[0] == wire::CHUNK {
                     plain(rx, len).await
+                } else {
+                    ensure!(!s.game, "unexpected protected stripe");
+                    protected(s, rx, repair::Layout::decode(kind[0], len)?, copied).await
                 }
             };
             let data = tokio::select! {
@@ -428,26 +455,41 @@ async fn plain(mut rx: RecvStream, len: usize) -> Result<Bytes> {
     Ok(data.into())
 }
 
-async fn protected(s: &Session, mut rx: RecvStream, len: usize) -> Result<Bytes> {
+async fn protected(
+    s: &Session,
+    mut rx: RecvStream,
+    layout: repair::Layout,
+    copied: Option<path::protection::Header>,
+) -> Result<Bytes> {
+    let len = layout.len;
     // The original always has its own storage. Borrow only unused
     // selective-receipt space for decoding, and never wait for it:
     // an ordinary QUIC read can still fill the oldest missing range.
     let Ok(_scratch) = s
         .reorder
         .clone()
-        .try_acquire_many_owned((7 * len.div_ceil(4)) as u32)
+        .try_acquire_many_owned(layout.scratch() as u32)
     else {
+        if let Some(expected) = copied {
+            let mut prefix = [0; repair::HEADER + path::protection::PRIOR];
+            rx.read_exact(&mut prefix).await?;
+            ensure!(
+                prefix[0] == wire::PATH_REPAIR && prefix[1..repair::HEADER] == expected,
+                "different protection header"
+            );
+        }
         let mut data = vec![0; len];
         rx.read_exact(&mut data).await?;
         let _ = rx.stop(repair::COMPLETE.into());
         return Ok(data.into());
     };
-    let mut stripe = repair::Stripe::new(len)?;
+    let mut stripe = repair::Stripe::new(layout);
     while let Some(chunk) = rx.read_chunk(BLOCK, false).await? {
-        let start = usize::try_from(chunk.offset)?
-            .checked_sub(repair::HEADER)
-            .context("invalid protected stripe position")?;
-        if stripe.push(start, &chunk.bytes)? {
+        if stripe.receive(
+            usize::try_from(chunk.offset)?,
+            &chunk.bytes,
+            copied.as_ref(),
+        )? {
             let (data, repaired) = stripe.recover()?;
             s.count.repaired_stream_bytes.fetch_add(repaired, Relaxed);
             let _ = rx.stop(repair::COMPLETE.into());

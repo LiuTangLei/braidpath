@@ -4,7 +4,7 @@
 
 BraidPath carries local TCP and UDP applications to a chosen exit over one or more encrypted paths. Use a fixed target, a loopback SOCKS5 / HTTP CONNECT listener, or a mesh of peers that can relay ciphertext to the exit. One application TCP connection uses one target socket even when it traverses several paths.
 
-[Download BraidPath 1.0.0](https://github.com/LiuTangLei/braidpath/releases/tag/v1.0.0) or build from source below. **1.0 is incompatible with 0.7.x.** Use 1.0 on both ends and every relay, generate fresh credentials, and keep separate state directories, binaries and ports when running alongside an existing installation.
+This tree contains the 1.0 implementation. Build from source for evaluation. Both ends and every relay need the new protocol and fresh credentials. Use separate state directories, binaries and ports when testing beside an existing installation.
 
 | Mode | Behavior |
 | --- | --- |

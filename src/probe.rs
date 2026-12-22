@@ -25,7 +25,7 @@ pub async fn echo(addr: SocketAddr, output: Option<PathBuf>) -> Result<()> {
     ready(&sock, &output)?;
     let mut data = vec![0; 65536];
     loop {
-        let (n, peer) = sock.recv_from(&mut data).await?;
+        let (n, peer) = crate::net::recv_shared(&sock, &mut data).await?;
         sock.send_to(&data[..n], peer).await?;
     }
 }

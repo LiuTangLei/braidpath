@@ -100,6 +100,12 @@ class Shaper(threading.Thread):
                             data, source = sock.recvfrom(65536)
                         except BlockingIOError:
                             break
+                        except ConnectionResetError as exc:
+                            # A delayed reply can reach an already closed
+                            # client. Keep the shared entrance alive.
+                            if sock is not self.io or getattr(exc, "winerror", None) != 10054:
+                                raise
+                            continue
                         if sock is self.io:
                             if source not in upstream:
                                 tx = udp()

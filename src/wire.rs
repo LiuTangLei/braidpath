@@ -11,8 +11,9 @@ pub const MAX_CONTROL: usize = 128 * 1024;
 pub const OPEN: u8 = 1;
 pub const CHUNK: u8 = 2;
 pub const RESET: u8 = 3;
-pub const PROTECTED: u8 = 4;
+pub const TAIL_REPAIR: u8 = 4;
 pub const PROGRESS: u8 = 5;
+pub const PATH_REPAIR: u8 = 6;
 pub const BLOCK: usize = 64 * 1024;
 
 #[derive(Serialize, Deserialize)]
