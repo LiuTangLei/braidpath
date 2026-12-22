@@ -207,6 +207,33 @@ impl Estimate {
     }
 }
 
+// QUIC declares a loss after sending the packet, often in another
+// measurement interval. Count bytes whose outcome became known together.
+// Smooth volumes before dividing so a few late losses at the end of a
+// large transfer cannot carry the weight of a whole busy flight.
+#[derive(Default)]
+struct LossWindow {
+    resolved: f64,
+    missing: f64,
+}
+
+impl LossWindow {
+    fn observe(&mut self, acked: u64, lost: u64) -> Option<f64> {
+        let total = acked as f64 + lost as f64;
+        if total == 0. {
+            return None;
+        }
+        if self.resolved == 0. {
+            self.resolved = total;
+        }
+        let rising = lost as f64 * self.resolved > self.missing * total;
+        let gain = if rising { 0.55 } else { 0.2 };
+        self.resolved += gain * (total - self.resolved);
+        self.missing += gain * (lost as f64 - self.missing);
+        Some(self.missing / self.resolved)
+    }
+}
+
 // A cumulative application delivery clock per path. Compare times on
 // the peer only. A burst of ACKs cannot make the elapsed time disappear.
 #[derive(Default)]
@@ -362,8 +389,7 @@ impl Path {
         let mut delivery = Delivery::default();
         let mut acknowledged = self.acknowledged.load(Relaxed);
         let mut time = Instant::now();
-        let mut pending = 0u64;
-        let mut lost = 0u64;
+        let mut loss = LossWindow::default();
         let mut interval = tokio::time::interval(Duration::from_millis(50));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -407,25 +433,15 @@ impl Path {
                 .path
                 .sent_packets
                 .saturating_sub(last.path.sent_packets);
-            let dropped = next
-                .path
-                .lost_packets
-                .saturating_sub(last.path.lost_packets);
-            pending += n;
             e.samples += n;
-            lost += dropped;
-            if pending >= 24 || (pending >= 4 && lost > 0) {
-                let current = (lost as f64 / pending as f64).min(1.);
-                // React quickly to a burst and decay only on fresh evidence.
-                let alpha = if current > e.loss { 0.55 } else { 0.2 };
-                e.loss += alpha * (current - e.loss);
-                e.lossy_intervals = if current >= 0.035 {
+            let missing = next.path.lost_bytes.saturating_sub(last.path.lost_bytes);
+            if let Some(fraction) = loss.observe(good, missing) {
+                e.loss = fraction;
+                e.lossy_intervals = if missing as f64 >= 0.035 * (good as f64 + missing as f64) {
                     e.lossy_intervals.saturating_add(1)
                 } else {
                     0
                 };
-                pending = 0;
-                lost = 0;
             }
             let sample = good as f64 / interval_secs;
             let ceiling = next.path.cwnd as f64 / rtt.as_secs_f64();
@@ -693,6 +709,27 @@ impl Paths {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn late_losses_are_weighted_by_resolved_bytes_across_idle_intervals() {
+        let mut loss = LossWindow::default();
+        assert_eq!(loss.observe(0, 0), None);
+        assert_eq!(loss.observe(1_200_000, 0), Some(0.));
+        // A thousand packets were delivered. Four are declared lost after
+        // the source stops. This cannot be interpreted as a failed path.
+        let tail = loss.observe(0, 4 * 1200).unwrap();
+        assert!(tail > 0. && tail < 0.005);
+        assert_eq!(loss.observe(0, 0), None);
+        let mut high = tail;
+        for _ in 0..6 {
+            high = loss.observe(960_000, 240_000).unwrap();
+        }
+        assert!((0.19..=0.20).contains(&high));
+        let mut clean = high;
+        for _ in 0..20 {
+            clean = loss.observe(1_200_000, 0).unwrap();
+        }
+        assert!(clean < 0.003);
+    }
     #[test]
     fn reverse_bunching_does_not_inflate_forward_delivery() {
         let mut d = Delivery::default();

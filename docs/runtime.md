@@ -104,7 +104,7 @@ braidpath mesh-client --connect 192.0.2.20:7443 --connection-key local/client-ke
 - 重复 `--source-ip` 指定本地源 IP，或在 Linux 重复 `--interface` 绑定设备。两种方式互斥。绑定设备需要相应的系统权限。路径数至少覆盖所选网卡数。源地址所用 IP 族应与入口匹配。
 - `--rate-bps` 设置客户端发送总上限。重复 `--group-rate-bps 0:10000000` 指定按出现顺序从 0 开始编号的上行接口上限。服务端用 `--max-rate-bps` 控制发送总量。未指定时自动适应。最小配置为 8000 bit/s。限速按提交的载荷或转发数据计费，允许短突发。协议开销、确认和原生重传会使网卡流量更大。
 - 使用 `--stats-file` 原子更新最新 JSON，或用 `--stats-jsonl` 按 `--stats-interval-ms` 追加采样，默认间隔为 1000 毫秒。自行轮换日志。Unix 客户端可用 `--status-socket local/status.sock` 和 `braidpath client-status --socket local/status.sock` 实时查询。
-- 检查 `links[].traffic`、`session.paths`、`rtt_us`、`queue_us`、`loss`、`cwnd`、`tx_bytes`、`rx_bytes`、`protection_tx` 和 `rescued_bytes_tx`。估算损失和排队是调度输入，实际到达率要从两端应用记录计算。连接更新后路径计数重新开始。时间戳为 UTC Unix 毫秒。
+- 检查 `links[].traffic`、`session.paths`、`rtt_us`、`queue_us`、`loss`、`cwnd`、`tx_bytes`、`rx_bytes`、`protection_tx` 和 `rescued_bytes_tx`。路径的 `loss` 是根据近期已确认和已判丢的 QUIC 字节估算的损失比例，用于调度。应用的实际到达率须从两端收发记录计算。连接更新后路径计数重新开始。时间戳为 UTC Unix 毫秒。
 - `open_retries` 统计附加建连请求，包含并发提交和延迟重试。`late_stripes` 统计到达时流已关闭的分片。`last_stream_error` 记录最近一次入站流错误。路径上的 `protection_tx` 含 UDP 副本、纠错及 TCP 附加校验。`repaired_stream_bytes` 为接收端利用校验提前补齐的原始字节数。
 - 路径上的 `outbound_extra_us` 表示相对当轮最快去程多出的微秒数。没有可比较的样本时为 `null`。`startup_bps` 记录建立路径时测得的窄带起速提示，0 表示未采纳。该值保留用于诊断，实际调速会随反馈更新。
 - `controller.return_recovered` 表示已观察到本路径的回程延迟先升后降。`controller.startup_retested` 表示控制器据此恢复了起速探测。ECN 或持续拥塞会撤销该状态。
