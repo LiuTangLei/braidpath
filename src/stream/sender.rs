@@ -275,6 +275,25 @@ impl Ledger {
                     first.clone(),
                     Some(issued + Duration::from_millis(2)),
                 ));
+                // On an asymmetric path, the fastest direction can have
+                // a slow reverse leg. Waiting a quarter of that round for
+                // the first retry penalizes a sparse exchange twice.
+                if s.game
+                    && health.loss >= 0.035
+                    && record.round >= Duration::from_millis(24)
+                    && self.records.last_key_value().is_none_or(|(_, previous)| {
+                        issued.saturating_duration_since(previous.issued)
+                            >= Duration::from_millis(8)
+                    })
+                {
+                    record.tail_probes = 1;
+                    writes.push(record.copy(
+                        s,
+                        sequence,
+                        first.clone(),
+                        Some(issued + Duration::from_millis(5)),
+                    ));
+                }
             }
             for index in 1..routes {
                 let Some(other) = record.alternate(s) else {
