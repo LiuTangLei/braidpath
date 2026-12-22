@@ -141,9 +141,11 @@ fn policy(loss: f64) -> (u8, u8) {
         (12, 0)
     }
 }
-fn copies(loss: f64, congested: bool) -> usize {
+fn copies(loss: f64, congested: bool, size: usize) -> usize {
     if congested {
         1
+    } else if loss >= 0.16 && size <= 384 {
+        4
     } else if loss >= 0.07 {
         3
     } else if loss >= 0.015 {
@@ -181,7 +183,7 @@ struct Sender<'a> {
     k: u8,
     strength: u8,
     last: usize,
-    copies: [VecDeque<CopyFrame>; 3],
+    copies: [VecDeque<CopyFrame>; 4],
 }
 impl Sender<'_> {
     fn next(&self) -> Option<Instant> {
@@ -346,11 +348,17 @@ impl Sender<'_> {
             self.last = p.conn.stable_id();
             if game {
                 let diverse = self.s.paths.0.read().len() > 1;
-                let delays = [if diverse { 0 } else { 1100 }, 3100, 5600];
                 let n = copies(
                     loss,
-                    health.rtt.saturating_sub(p.conn.min_rtt()) > Duration::from_millis(12),
+                    health.standing_queue(p.conn.min_rtt()),
+                    msg.data.len(),
                 );
+                let first = if diverse { 0 } else { 1100 };
+                let delays = if n == 4 {
+                    [first, 2700, 4400, 6000]
+                } else {
+                    [first, 3100, 5600, 0]
+                };
                 for (j, delay) in delays[..n].iter().enumerate() {
                     if self.copies[j].len() < 512 {
                         self.copies[j].push_back(CopyFrame {
@@ -493,8 +501,10 @@ mod tests {
     fn protection_tracks_loss() {
         assert_eq!(policy(0.), (12, 0));
         assert_eq!(policy(0.16), (4, 2));
-        assert!(copies(0.15, false) > copies(0.001, false));
-        assert_eq!(copies(0.15, true), 1);
+        assert!(copies(0.15, false, 128) > copies(0.001, false, 128));
+        assert_eq!(copies(0.20, false, 128), 4);
+        assert_eq!(copies(0.20, false, 1024), 3);
+        assert_eq!(copies(0.15, true, 128), 1);
     }
     #[test]
     fn reassembly_out_of_order_exactly_once() {

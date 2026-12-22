@@ -100,6 +100,8 @@ struct Window {
     acked: u64,
     lost: u64,
     loss_fraction: f64,
+    loss_observed: u64,
+    loss_missing: u64,
     peak: u64,
     startup: bool,
     last_cut: Instant,
@@ -126,6 +128,8 @@ impl Window {
             acked: 0,
             lost: 0,
             loss_fraction: 0.,
+            loss_observed: 0,
+            loss_missing: 0,
             peak: 0,
             startup: true,
             last_cut: now,
@@ -208,6 +212,21 @@ impl Window {
             self.cwnd = (self.cwnd + gain).min(32 << 20);
         }
     }
+    // ACKs and loss declarations for the same flight can straddle several
+    // rounds. Only *new* loss evidence can request a loss-only window cut.
+    // The smoothed fraction is retained for the delay controller.
+    fn loss_feedback(&mut self) -> bool {
+        self.loss_observed += self.acked + self.lost;
+        self.loss_missing += self.lost;
+        if self.loss_observed < 48 * self.mtu {
+            return false;
+        }
+        let fraction = self.loss_missing as f64 / self.loss_observed as f64;
+        self.loss_observed = 0;
+        self.loss_missing = 0;
+        self.loss_fraction += 0.35 * (fraction - self.loss_fraction);
+        fraction > 0.30 && self.loss_fraction > 0.25
+    }
     fn finish_round(&mut self, now: Instant) {
         let rtt = self.mean.as_secs_f64();
         let base = self.base.as_secs_f64().min(rtt);
@@ -221,20 +240,14 @@ impl Window {
             .max(base)
             .max(0.001);
         let active = self.peak * 4 >= self.cwnd * 3 || self.acked + self.lost >= self.cwnd * 3 / 4;
-        let loss = self.lost as f64 / (self.acked + self.lost).max(1) as f64;
-        // Loss reports and ACKs for the same flight can straddle rounds.
-        // Avoid reacting to a tiny, loss-heavy tail as if a whole flight
-        // had been discarded. ECN and persistent loss still act immediately.
-        let weight = ((self.acked + self.lost) as f64 / (64 * self.mtu) as f64).min(0.25);
-        self.loss_fraction += weight * (loss - self.loss_fraction);
-        let severe = self.loss_fraction > 0.30;
+        let severe = self.loss_feedback();
         let w = self.cwnd as f64;
         let mtu = self.mtu as f64;
         let rate = self.acked as f64 / elapsed;
 
         self.delivered_rate = (self.delivered_rate * 0.98).max(rate);
         let goal = (base * 0.012 + 0.003).clamp(0.003, 0.005);
-        if active && queue < goal * 0.6 && !severe {
+        if active && queue < goal * 0.75 && !severe {
             self.clear_rounds = self.clear_rounds.saturating_add(1);
         } else {
             self.clear_rounds = 0;
@@ -243,7 +256,7 @@ impl Window {
         // A drained, loss-free flight gives fresh propagation evidence. If
         // the path got longer, release the old floor and resume discovery.
         if active
-            && loss == 0.
+            && self.lost == 0
             && self.cwnd <= 10 * self.mtu
             && queue > goal
             && now.saturating_duration_since(self.last_cut) > Duration::from_secs(1)
@@ -275,15 +288,12 @@ impl Window {
         } else {
             self.startup = false;
             let margin = (1. - queue / (goal * 1.15)).clamp(0.06, 1.);
-            let growth =
-                if self.clear_rounds >= 2 && !self.train.near_capacity(self.cwnd, self.base) {
-                    // Sparse early feedback can prematurely end startup.
-                    // Re-probe after two busy rounds without a standing queue.
-                    0.30
-                } else {
-                    0.08
-                };
-            w + (w * growth).max(mtu) * margin
+            if self.clear_rounds >= 2 && !self.train.near_capacity(self.cwnd, self.base) {
+                // Re-probe after two busy rounds without a standing queue.
+                w + (w * 0.35).max(mtu) * margin.max(0.65)
+            } else {
+                w + (w * 0.08).max(mtu) * margin
+            }
         };
         self.cwnd = (next as u64).clamp(4 * self.mtu, 32 << 20);
         self.reset(now);
@@ -303,6 +313,8 @@ impl Controller for Window {
         {
             self.reset(now);
             self.clear_rounds = 0;
+            self.loss_observed = 0;
+            self.loss_missing = 0;
             self.train = Train::new(now);
         }
         self.last_ack = now;
@@ -339,6 +351,8 @@ impl Controller for Window {
         if persistent {
             self.delivered_rate = 0.;
             self.loss_fraction = 0.;
+            self.loss_observed = 0;
+            self.loss_missing = 0;
             self.train = Train::new(now);
             self.cwnd = self.mtu * 4;
             self.startup = true;
@@ -375,6 +389,34 @@ impl Controller for Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_loss_burst_cannot_keep_cutting_subsequent_clean_rounds() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1200);
+        w.base = Duration::from_millis(52);
+        w.cwnd = 24_000;
+        w.startup = false;
+        w.loss_fraction = 0.35;
+        w.acked = 24 * w.mtu;
+        w.lost = 24 * w.mtu;
+        w.mean = w.base;
+        w.finish_round(now + w.base);
+        let cut = w.cwnd;
+        assert!(cut < 24_000);
+        for i in 2..=5 {
+            w.acked = w.cwnd;
+            w.mean = w.base + Duration::from_millis(1);
+            w.finish_round(now + w.base * i);
+            assert!(w.cwnd >= cut);
+        }
+        assert!(w.cwnd > 24_000);
+        let recovered = w.cwnd;
+        w.acked = 24 * w.mtu;
+        w.lost = 48 * w.mtu;
+        w.mean = w.base;
+        w.finish_round(now + w.base * 6);
+        assert!(w.cwnd < recovered);
+    }
     #[test]
     fn several_spaced_trains_temper_growth_near_capacity() {
         let t = Instant::now();

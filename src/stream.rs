@@ -169,6 +169,12 @@ pub async fn open(s: &Arc<Session>, target: Target, first: &[u8]) -> Result<Pipe
         let other = s
             .paths
             .choose(n, true, Some(path.conn.stable_id()))
+            .or_else(|| {
+                // A lost single-path OPEN can otherwise wait for a QUIC
+                // probe timeout. A second stream uses the same admission ID.
+                (path.estimate.read().loss >= 0.025 && path.conn.close_reason().is_none())
+                    .then(|| path.clone())
+            })
             .context("no alternate path")?;
         s.budget.acquire(other.group, n).await;
         s.count.open_retries.fetch_add(1, Relaxed);

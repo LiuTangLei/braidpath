@@ -110,6 +110,13 @@ pub struct Estimate {
     cwnd: u64,
 }
 impl Estimate {
+    pub fn standing_queue(&self, floor: Duration) -> bool {
+        // A retransmitted handshake inflates the smoothed RTT before
+        // there is enough application traffic to demonstrate congestion.
+        self.samples >= 48
+            && self.queue > 0.008
+            && self.rtt.saturating_sub(floor) > Duration::from_millis(12)
+    }
     pub fn protection_loss(&self, size: usize, game: bool) -> f64 {
         // Short interactive bursts can finish before the first useful loss
         // estimate. Protect their first packets until we have feedback.
@@ -341,6 +348,20 @@ mod tests {
             ..fast
         };
         assert_eq!(steady.protection_loss(256, false), 0.);
+        let inflated = Estimate {
+            rtt: Duration::from_millis(75),
+            queue: 0.03,
+            ..fast
+        };
+        let floor = Duration::from_millis(40);
+        assert!(!inflated.standing_queue(floor));
+        assert!(
+            Estimate {
+                samples: 64,
+                ..inflated
+            }
+            .standing_queue(floor)
+        );
     }
     #[test]
     fn blocked_group_does_not_debit_all() {
