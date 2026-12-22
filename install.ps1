@@ -167,6 +167,7 @@ function Invoke-BraidPathInstaller {
             $expected = $Sha256
         } else {
             if (-not $desired) { $desired = Get-BraidPathLatest }
+            if ($desired -notlike 'v1.*') { throw 'A BraidPath 1.x release is required. Use -Local for a source build.' }
             $base = "https://github.com/LiuTangLei/braidpath/releases/download/$desired"
             Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile $checksums
             $expected = Get-BraidPathChecksum (Get-Content -LiteralPath $checksums -Raw) $asset
@@ -174,7 +175,7 @@ function Invoke-BraidPathInstaller {
         }
         if ($expected -and (Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash -ine $expected) { throw 'SHA-256 mismatch; installed binary was not changed' }
         $reported = & $stage --version
-        if ($LASTEXITCODE -ne 0 -or $reported -notmatch '^braidpath [0-9][a-zA-Z0-9.+-]*$') { throw 'Not a working BraidPath executable' }
+        if ($LASTEXITCODE -ne 0 -or $reported -notmatch '^braidpath 1\.[0-9][a-zA-Z0-9.+-]*$') { throw 'Not a working BraidPath executable' }
         if ($desired -and $reported -ne "braidpath $($desired.Substring(1))") { throw 'Binary version does not match release tag' }
         # Do not silently stop an active user session during an upgrade.
         $running = @(Get-Process -Name braidpath -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $binary })

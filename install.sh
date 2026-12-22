@@ -232,6 +232,7 @@ if [ -n "$local_file" ]; then
     cp "$local_file" "$work/braidpath"
 else
     [ -n "$version" ] || latest
+    case "$version" in v1.*) ;; *) fail 'A BraidPath 1.x release is required. Use --local for a source build.';; esac
     base=$REPO/releases/download/$version
     fetch "$base/SHA256SUMS" "$work/SHA256SUMS" || fail "Missing release checksums for $version"
     expected_hash=$(awk -v name="$asset" '$2 == name {print $1}' "$work/SHA256SUMS")
@@ -249,7 +250,7 @@ if [ -n "$expected_hash" ]; then
 fi
 chmod 755 "$work/braidpath"
 binary_version=$("$work/braidpath" --version) || fail 'Binary cannot run on this OS/architecture; installed binary was not changed'
-case "$binary_version" in 'braidpath '*) ;; *) fail 'Not a BraidPath executable';; esac
+case "$binary_version" in 'braidpath 1.'*) ;; *) fail 'Expected a BraidPath 1.x executable';; esac
 [ -z "$version" ] || [ "$binary_version" = "braidpath ${version#v}" ] || fail 'Binary version does not match release tag'
 
 # One argument per line: no shell evaluation of configuration or credentials.

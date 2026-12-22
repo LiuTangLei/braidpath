@@ -1,0 +1,188 @@
+use crate::*;
+use bytes::{Buf, Bytes};
+use quinn::{
+    Connection, Endpoint, TransportConfig,
+    crypto::rustls::{QuicClientConfig, QuicServerConfig},
+};
+use socket2::{Domain, Socket, Type};
+use std::{
+    fs,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+};
+use tokio::net::UdpSocket;
+
+const ALPN: &[u8] = b"braidpath/1";
+const H3: &[u8] = b"h3";
+pub const INITIAL_RTT: Duration = Duration::from_millis(80);
+
+#[derive(Clone, Default, Debug, PartialEq, Eq, Hash)]
+pub struct Uplink {
+    pub ip: Option<IpAddr>,
+    pub device: Option<String>,
+    pub group: usize,
+}
+
+pub fn wildcard(addr: SocketAddr) -> SocketAddr {
+    if addr.is_ipv4() {
+        SocketAddr::from(([0; 4], 0))
+    } else {
+        SocketAddr::from(([0; 16], 0))
+    }
+}
+
+pub fn socket(addr: SocketAddr, device: Option<&str>) -> Result<std::net::UdpSocket> {
+    let fd = Socket::new(Domain::for_address(addr), Type::DGRAM, None)?;
+    if addr.is_ipv6() {
+        fd.set_only_v6(!addr.ip().is_unspecified())?;
+    }
+    if let Some(_name) = device {
+        #[cfg(target_os = "linux")]
+        fd.bind_device(Some(_name.as_bytes()))?;
+        #[cfg(not(target_os = "linux"))]
+        bail!("--interface needs Linux; use --source-ip instead");
+    }
+    for size in [8 << 20, 2 << 20, 1 << 19] {
+        if fd.set_recv_buffer_size(size).is_ok() && fd.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    fd.set_nonblocking(true)?;
+    fd.bind(&addr.into())?;
+    Ok(fd.into())
+}
+pub fn udp(addr: SocketAddr) -> Result<UdpSocket> {
+    Ok(UdpSocket::from_std(socket(addr, None)?)?)
+}
+fn transport(game: bool) -> Arc<TransportConfig> {
+    let mut t = TransportConfig::default();
+    let mut ack = quinn::AckFrequencyConfig::default();
+    ack.ack_eliciting_threshold(2u32.into())
+        .max_ack_delay(Some(Duration::from_millis(2)));
+    t.max_concurrent_bidi_streams(1024u32.into())
+        .max_concurrent_uni_streams(8u32.into())
+        .stream_receive_window((128u32 << 10).into())
+        .receive_window((32u32 << 20).into())
+        .send_window(16 << 20)
+        .send_fairness(false)
+        .initial_rtt(INITIAL_RTT)
+        .max_idle_timeout(Some(Duration::from_secs(12).try_into().unwrap()))
+        .keep_alive_interval(Some(Duration::from_secs(2)))
+        .ack_frequency_config(Some(ack))
+        .datagram_receive_buffer_size(Some(2 << 20))
+        .datagram_send_buffer_size(if game { 16 << 10 } else { 256 << 10 })
+        .congestion_controller_factory(Arc::new(congestion::Adaptive));
+    Arc::new(t)
+}
+pub fn server(addr: SocketAddr, id: &credentials::Identity) -> Result<Endpoint> {
+    let certs =
+        rustls_pemfile::certs(&mut id.cert.as_bytes()).collect::<std::io::Result<Vec<_>>>()?;
+    let key =
+        rustls_pemfile::private_key(&mut id.key.as_bytes())?.context("expected a private key")?;
+    let mut tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
+    tls.alpn_protocols = vec![ALPN.to_vec(), H3.to_vec()];
+    let mut server = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+    server.transport_config(transport(false));
+    Ok(Endpoint::new(
+        Default::default(),
+        Some(server),
+        socket(addr, None)?,
+        Arc::new(quinn::TokioRuntime),
+    )?)
+}
+
+#[derive(Clone)]
+pub struct Dialer {
+    config: quinn::ClientConfig,
+}
+impl Dialer {
+    pub fn new(trust: &str, game: bool, web: bool) -> Result<Self> {
+        let mut roots = rustls::RootCertStore::empty();
+        for item in rustls_pemfile::certs(&mut trust.as_bytes()) {
+            roots.add(item?)?;
+        }
+        ensure!(!roots.is_empty(), "no trusted certificate");
+        let mut tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![if web { H3 } else { ALPN }.to_vec()];
+        let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
+        config.transport_config(transport(game));
+        Ok(Self { config })
+    }
+    pub async fn dial(
+        &self,
+        remote: SocketAddr,
+        name: &str,
+        uplink: &Uplink,
+    ) -> Result<Connection> {
+        let local = uplink
+            .ip
+            .map(|ip| SocketAddr::new(ip, 0))
+            .unwrap_or_else(|| wildcard(remote));
+        ensure!(
+            local.is_ipv4() == remote.is_ipv4(),
+            "different address families"
+        );
+        let endpoint = Endpoint::new(
+            Default::default(),
+            None,
+            socket(local, uplink.device.as_deref())?,
+            Arc::new(quinn::TokioRuntime),
+        )?;
+        Ok(timeout(
+            Duration::from_secs(4),
+            endpoint.connect_with(self.config.clone(), remote, name)?,
+        )
+        .await??)
+    }
+}
+pub fn is_web(conn: &Connection) -> bool {
+    conn.handshake_data()
+        .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .is_some_and(|d| d.protocol.as_deref() == Some(H3))
+}
+pub async fn web(conn: Connection) -> Result<()> {
+    let mut h3 = h3::server::Connection::new(h3_quinn::Connection::new(conn)).await?;
+    while let Some(req) = h3.accept().await? {
+        let (req, mut stream) = req.resolve_request().await?;
+        let ok = req.method() == http::Method::GET && req.uri().path() == "/";
+        let response = http::Response::builder()
+            .status(if ok { 200 } else { 404 })
+            .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(())?;
+        stream.send_response(response).await?;
+        if ok {
+            stream
+                .send_data(Bytes::from_static(b"BraidPath 1.0\n"))
+                .await?;
+        }
+        stream.finish().await?;
+    }
+    Ok(())
+}
+pub async fn get(entrance: SocketAddr, name: String, ca: PathBuf) -> Result<()> {
+    let config = Dialer::new(&fs::read_to_string(ca)?, false, true)?;
+    let conn = config.dial(entrance, &name, &Uplink::default()).await?;
+    let (mut driver, mut client) = h3::client::new(h3_quinn::Connection::new(conn)).await?;
+    tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
+    let mut stream = client
+        .send_request(http::Request::get(format!("https://{name}/")).body(())?)
+        .await?;
+    stream.finish().await?;
+    let response = stream.recv_response().await?;
+    ensure!(
+        response.status().is_success(),
+        "HTTP status {}",
+        response.status()
+    );
+    while let Some(mut buf) = stream.recv_data().await? {
+        print!(
+            "{}",
+            String::from_utf8_lossy(&buf.copy_to_bytes(buf.remaining()))
+        );
+    }
+    Ok(())
+}

@@ -1,475 +1,106 @@
-# Runtime
+# BraidPath 1.0 运行指南
 
-For platform installation and service management, see [installation](install.md).
+## 构建与安装
 
-For automatic credentials, peer discovery and client-selected exits, use the
-[distributed-server mode](mesh.md). The commands below also support manually
-configured single-exit deployments.
+从仓库根目录运行。需要 Rust 1.88 以上和本地 C 工具链。
 
+```sh
+cargo build --release --locked
+export PATH="$PWD/target/release:$PATH"
+braidpath --version
+braidpath --help
+```
 
-BraidPath supports fixed-target UDP and TCP forwarding, per-exit SOCKS5/HTTP CONNECT, and native SOCKS5 UDP associations. Each path uses HTTP/3 over Quinn/rustls. Aggregate DATAGRAMs carry UDP and reliable stream records; the optional native return policy carries bulk TCP downloads in HTTP/3 response bodies. TUN and transparent IP forwarding are outside the current runtime.
+也可以把本地构建安装到独立的用户目录。下例不会安装或重启系统服务。
 
-## Local quick start
+```sh
+sh install.sh --local ./target/release/braidpath --prefix "$HOME/.local/braidpath-1" --service none
+```
 
-Build with `cargo build --release --locked` (Rust 1.88+). The following commands run from the repository root. Keep the long-running commands in separate terminals.
+Windows 使用 `install.ps1 -Local .\target\release\braidpath.exe -InstallDir "$env:LOCALAPPDATA\BraidPath-1"`。用 `--help` 或 `Get-Help .\install.ps1` 查看版本、校验、启动服务和卸载选项。在线安装要求已发布 1.x 对应平台资产和校验清单。安装模板中的地址要自行改成实际地址。
 
-```bash
-# Run once. Refuses to replace an existing identity directory.
-./target/release/braidpath init --dir local/identity --name localhost
+1.0 使用全新协议、身份和状态。独立安装，保留原服务目录。先用新的端口验证，再让应用切换入口。现有 TCP 连接不能迁移到另一进程。所有密钥、拓扑、状态输出、抓取结果和运行记录都应存放在不会提交的私有目录中，仓库内使用 `local/`。
 
-# Terminal 1: test destination (or use your own UDP service).
-./target/release/braidpath echo --listen 127.0.0.1:9000
+## 快速验证固定 UDP 转发
 
-# Terminal 2: selected exit.
-./target/release/braidpath server --listen 127.0.0.1:7443 \
+以下例子使用同机回环地址。先创建独立凭据。在其他机器部署时只向客户端安全分发 `cert.pem` 和 `token`，保留私钥 `key.pem` 在服务端。证书中的名称应匹配客户端传入的服务名称。
+
+```sh
+braidpath init --dir local/identity --name localhost
+```
+
+分别在不同终端运行以下三个长驻命令。第一条启动用于测试的 UDP 回显，第二条只允许访问这个固定目标，第三条暴露客户端端口。
+
+```sh
+braidpath echo --listen 127.0.0.1:9000
+
+braidpath server --listen 127.0.0.1:7443 \
   --cert local/identity/cert.pem --key local/identity/key.pem \
   --token-file local/identity/token --target 127.0.0.1:9000
 
-# Terminal 3: client. Applications send UDP to this local port.
-./target/release/braidpath client --listen 127.0.0.1:7000 \
-  --entrance 127.0.0.1:7443 --server-name localhost \
-  --ca local/identity/cert.pem --token-file local/identity/token
-
-# Terminal 4: ordinary HTTP/3 and end-to-end datagram checks.
-./target/release/braidpath get --entrance 127.0.0.1:7443 \
-  --server-name localhost --ca local/identity/cert.pem
-./target/release/braidpath probe --target 127.0.0.1:7000 \
-  --count 1000 --size 1000 --pps 200 --deadline-ms 250
+braidpath client --listen 127.0.0.1:7000 --entrance 127.0.0.1:7443 \
+  --server-name localhost --ca local/identity/cert.pem \
+  --token-file local/identity/token --stats-file local/client.json
 ```
 
-For separate hosts, bind the server to its intended address, use a certificate matching `--server-name`, and securely copy the public certificate and token to the client. Keep the private key only on the selected exit. `init` creates a self-signed test certificate; production identity provisioning and rotation are not automated. One server token defines one authorization domain. Unix identity permissions are restricted; operators must restrict credential ACLs on Windows.
-
-The local client listener should stay on loopback unless other local-network callers are deliberately authorized. Its callers share the tunnel credential. The selected exit permits only its configured UDP target; it is not an arbitrary destination proxy.
-
-## Multiple entrances and interfaces
-
-A loopback relay can be added in another terminal:
-
-```bash
-./target/release/braidpath relay --listen 127.0.0.1:7444 \
-  --target 127.0.0.1:7443 --allow-source 127.0.0.1
-```
-
-Restart the client with both `--entrance 127.0.0.1:7443` and `--entrance 127.0.0.1:7444`. For remote relays, configure the selected exit's reachable address and allow the client's actual public source IP. No credentials or TLS keys are installed on relays. Each client socket gets a separate return mapping; relay backhaul traffic goes directly to the selected exit.
-
-On Linux, repeat `--interface eth0 --interface wlan0` to create the interface–entrance Cartesian product, up to eight connections. Binding requires appropriate socket permissions and routes; it does not create policy routes. Non-Linux explicit interface binding returns an error. Without the option, all platforms use the default route. Creating several connections on one interface does not demonstrate multiple access links.
-
-## Policy and limits
-
-| Option or bound | Meaning |
-| --- | --- |
-| `--fec 4` (default), `--fec 0` | One XOR repair per block of at most four originals, or FEC off; maximum block size 32 |
-| `--block-ms 3` | Maximum encoder block age, driven by a 1 ms timer; originals are emitted immediately |
-| `--redundancy-percent 30` | Repair HTTP-datagram byte budget credited only by successfully admitted originals; saved credit is bounded |
-| `--small-fec-bytes 0` | Optional immediate single-record XOR repair threshold, at most 1,000 application bytes; requires FEC0/redundancy0 unless mixed mode is explicit |
-| `--mixed-fec` | Explicitly combine small-record repair with ordinary FEC for larger records; disabled by default, negotiated by both peers |
-| `--congestion bbr` (client/server) | UDP tunnel controller: `bbr` (default) or `cubic`; each QUIC connection controls its own congestion window |
-| `--rate-bps auto` (adaptive) / `10000000` (otherwise) | Per-session, per-direction aggregate pacing cap, including an estimated header allowance; independent QUIC congestion control remains active. `auto`, the adaptive default, requires `--adaptive` and sets no operator cap below the 10 Gbit/s operational ceiling; per-path adaptive control then sets the pace. Without `--adaptive` the cap is the sending pace and must be a number |
-| `--adaptive` | Opt-in per-path pacing, sender-age admission, fresh-health eligibility, independent RTT probes and automatic startup/outage recovery |
-| `--capacity-probe-bps 0` | Optional independent delivery samples; disabled by default, requires adaptive FEC0, capped at 5% of aggregate and each group budget |
-| `--probe-guided-recovery` | Optional bounded recovery using those samples; disabled by default, requires FEC0 and zero redundancy |
-| `--latency-target-ms 20` | Local sender-age limit and added-delay control objective; does not bound propagation RTT or end-to-end delivery |
-| `--path-group GROUP` | One group ID per interface–entrance pair; omitted assignments default to the interface index |
-| `--group-rate-bps GROUP:BITS_PER_SECOND` | Shared per-direction cap for every path in that group; repeat for different groups; each cap is 64,000..aggregate bits/s |
-| Server `--max-rate-bps auto` | Caps the session's server-side sender; not a server-wide or inbound traffic policer. The default `auto` accepts the client's request up to the 10 Gbit/s operational ceiling; a number keeps an operator cap |
-| `--queue-ms 100` | Sender lifetime starts at original application ingress; adaptive mode uses the smaller of this and `--latency-target-ms` |
-| `--max-message-bytes 4096` | Negotiated application UDP limit, 1,000..4,096 bytes; larger messages are segmented into existing bounded records; oversize messages drop |
-| State | 16 sessions, 8 paths/session, 64 flows/session, 256 queued events/records, 256 decode-block slots, 8,192-ID dedup window |
-| Sender symbol queue | At most 256 total symbols, 64 originals per flow and 64 repairs; admitted flows receive turns |
-| Lifetimes | Receiver repair waiting uses `--queue-ms`; UDP flows expire after 60 s idle; adaptive sessions retain an empty-path epoch for approximately 120 s |
-| Relay | Fixed destination, explicit source allowlist, 64 mappings, 32 queued packets/mapping, 30 s idle; shared bidirectional byte-rate cap |
-
-Adaptive recovery retains a measured return target after a qualified queue brake even when the local queue is empty at that exact sample. The existing demand check still applies to the brake. Returning to that target requires current queued demand and a fresh post-brake RTT reply showing that the queue has drained; the target is capped at 90% of the pace before the queue-braking episode, and a lower drain measurement reduces the applied target. The existing freshness, pressure and pacing bounds remain in force.
-
-`--capacity-probe-bps` negotiates fixed 1,000-byte measurement frames in both directions. Its separate allowance charges HTTP-datagram bytes plus the same estimated header cost as other traffic. It has no startup credit, spends only on successful Quinn admission, and also obeys aggregate, group, transport and feedback-reserve limits. Frames have their own sequence, receiver clock, bounded replay window and generation. They never reach the UDP application or count as business symbols, service, health or pacing evidence. Feedback shares the existing pending control record and reserved aggregate/group budget; that control cost is outside the additional probe-data allowance. `capacity_probe` path statistics count the 972-byte measurement body and its observed delivery, which does not establish available capacity. Without `--probe-guided-recovery`, this option measures only and does not change scheduling. A peer that does not negotiate it is rejected.
-
-Probe data starts at at most 64 kbps per path and its share of the configured aggregate/group allowance. When business measurement is unnecessary, the pilot also shares a 64 kbps group ceiling. A fresh, complete paired business interval that covers the exercised allowance can pause probe data while continuous queued demand, fresh positive progress and an unblocked transport remain present. A zero probe-data ceiling cannot spend retained tokens; health requests remain independent. It continues independently of business eligibility. Only continuously queued business demand for at least 500 ms, new positive probe delivery and a new post-change RTT reply permit a bounded increase; the configured 5% share remains an outer ceiling. One RTT reply cannot fund repeated increases. During sustained queued demand, measurement requests RTT without requiring a recent reply, at most once per 100 ms and no faster than half the last measured RTT. Successful request admission spends this opportunity; rejected sends keep it pending. The existing control budgets, feedback reserve and bounded nonce tracking still apply. Idle paths retain the health-check cadence. Added queue above half the latency target with a new reply, or persistent transport blocking, reduces the probe pace. After 500 ms without queued demand it returns to the low pace. New generations have zero initial credit. `capacity_probe_rate` statistics expose the actual budget and its increase/reduction counts.
-
-`--probe-guided-recovery` uses two paired clocks over at least 500 ms, at least 32 actual probe admissions, 16 received probe bodies and 64 finalized probe symbols. It selects the shortest retained interval meeting those count floors, up to the existing 3 s horizon; sparse traffic cannot borrow older cumulative counts. New service must be at most 200 ms old, positive probe progress at most 200 ms old, and finalized probe loss at most 500 ms old. A covered business pace cannot exceed half the lower of the current and previous probe-body service rates. Business loss must match the independent recent loss within one business symbol of count resolution, both over the retained interval and a new interval of eight or more symbols; an entirely lost new interval never qualifies. Raw loss and counters stay visible. With fresh RTT, at most one quarter of the delay target in queue, positive business service and no blocked transport, covered loss/positive underdelivery can pause repeated loss-only braking. Queue, blocked transport, zero service, worse business loss and expired credit retain the original brakes. Growth uses a wholly post-increase local probe-admission interval, a new RTT reply, the existing retry delay and a step capped at 25% and by RTT plus reply spacing. Every such increase owns the existing two-request/two-reply withdrawal monitor. Probe bytes remain outside business statistics and capacity memory; this credit is a heuristic for bounded exploration, not a capacity estimate or delivery guarantee.
-
-The client sets its sending ceiling with `--rate-bps` and requests the same ceiling for replies. The server uses the smaller of the requested rate and `--max-rate-bps` for its sending direction. To cap upload at 90 Mbps and download at 30 Mbps for a session, set the client to `--rate-bps 90000000` and the server to `--max-rate-bps 30000000`. Group caps are constrained by each endpoint's aggregate ceiling. With the defaults (`--adaptive` client `--rate-bps auto`, server `--max-rate-bps auto`), neither endpoint needs a link-speed estimate: the cap no longer restricts the per-path controllers, which still start low and grow only on measured delivery, queue delay and loss. This is not a fixed-rate sender. Shared-bottleneck `--group-rate-bps` caps remain optional. For an asymmetric measurement, choose a cap that permits the intended download, constrain the upload workload independently, and measure transport ACK/control traffic at the client interface.
-
-Originals are never delayed merely to fill a block. At 200 messages/s, the default 3 ms block often contains only one original: the repair budget can skip many singleton repairs. Use a deliberate larger block deadline (for example 25 ms) when comparing full four-record blocks, and count the additional recovery wait. The existing FEC defaults are unchanged; the adaptive mode does not select a new FEC configuration.
-
-Sender-side pacing, scheduling and repair accounting commit when the scheduler hands a symbol to a bounded path writer. Originals dropped before that handoff create no repair credit; ordinary repairs consume the existing bounded credit and cannot block original service for lack of it. A Game frame can still expire or be rejected before Quinn accepts it. The writer records that outcome separately and registers numbered local discards for network-loss correction. Handoff counters therefore do not prove native transmission or peer delivery; use the writer's `quinn_api_admitted` trace and native counters for those later stages. Aggregate/group budgets also include feedback, probes and estimated framing. Handshake, transport ACK, retransmission and relay-backhaul costs require their own observations.
-
-The QUIC datagram send buffer is limited to 1,200 bytes including internal allocation overhead. It can hold one maximum-size BraidPath record or several small ones. The application cannot expire or recall a record after Quinn accepts it: this is a byte bound, not an end-to-end deadline guarantee.
-
-The sender retains a symbol while its current path lacks readiness or pacing credit. Readiness notifications and the bounded timer recheck the original ingress age, path generation, eligibility and budgets. Successful writer handoff commits sender accounting; it is distinct from Quinn's later acceptance. The per-path writer enforces its byte allowance, and Game records retain their original deadline while waiting and while acquiring the Quinn connection lock. These bounds do not establish an end-to-end or physical-send deadline.
-
-The baseline scheduler round-robins open connections with datagram buffer space. The optional quality scheduler preserves its simpler weighted policy; byte service is charged to the path that accepts the scheduler's writer handoff. Failed attempts spend no service credit. Adaptive mode additionally checks local ingress age, path-health freshness, per-path pacing and a shared business allowance. A path without enough business allowance for the current symbol does not accrue that symbol's weighted service share; this prevents unsendable large packets from creating service debt that pins later small packets. Readiness is checked again before handoff; later writer outcomes remain separately observable. Neither mode automatically detects shared bottlenecks or couples congestion windows.
-
-Original expiration uses application ingress time across input and symbol queues. Adaptive mode drops originals after `min(queue-ms, latency-target-ms)` of sender age. Admission checks that local age alone; estimated network queue delay separately affects pacing and scheduling weights. A nonexpired original still needs an eligible path, pacing budget and Quinn buffer space. Repair lifetime begins with the earliest original in its block. At the receiver, `queue-ms` bounds repair waiting; retiring a repair block does not itself invalidate a previously unseen original. These local policies cannot recall an original already in Quinn, a kernel queue or the network, and do not establish an absolute end-to-end deadline guarantee.
-
-The per-flow and repair queue caps prevent one bulk flow and its repairs from filling every sender symbol slot. They do not reserve kernel or ingress-channel capacity for an interactive caller, and do not establish complete end-to-end traffic-class isolation under overload.
-
-Queues and decode windows are bounded, but this is not hostile-load acceptance. The server accepts up to 128 active connections and bounds handshake/request resolution time. Authenticated clients share the server token's resource domain. Process supervision and deployment quotas remain operator responsibilities.
-
-## Wire profile v1
-
-Quality feedback uses BQ2C with cumulative receiver bytes and a receiver-local
-report clock. The optional BQ3C capacity-probe container carries the same current
-feedback records. Keep client and server versions aligned when upgrading.
-
-### Mixed small and large record protection
-
-For a mixed workload, explicitly request all three coding parameters and the
-mode acknowledgement, for example:
+等状态文件显示 UDP 路径已连接后执行。公开 HTTP/3 页只证明证书和页面可达，实际转发使用第二条检查。
 
 ```sh
---mixed-fec --fec 4 --small-fec-bytes 128 --redundancy-percent 30 --block-ms 8
+braidpath get --entrance 127.0.0.1:7443 --server-name localhost --ca local/identity/cert.pem
+braidpath probe --target 127.0.0.1:7000 --count 200 --size 128 --pps 100 \
+  --deadline-ms 50 --result-file local/echo.json --samples-file local/echo-samples.json
 ```
 
-This is a selected experimental policy; defaults remain FEC4, block age 3 ms,
-30% ordinary repair, no small threshold and no mixed mode. Mixed mode requires
-positive FEC, threshold and ordinary redundancy, and excludes independent
-capacity probes. A peer must explicitly acknowledge `braidpath-mixed-fec: 1`.
-Legacy ordinary-only and small-only policies preserve their existing encoding.
-
-Small records form independent k=1 blocks and retain immediate original/repair
-generation and the small-record path eligibility guard. Larger records enter
-their own k-record encoder, so a small request cannot enlarge its repair to the
-size of a neighboring bulk record or consume a bulk block position. Both
-encoders allocate block IDs from one dense sequence when a real block opens;
-the existing envelope and shared 256-block decoder window remain unchanged.
-At extreme small-record rates an unfinished bulk block can still fall behind
-that bounded receiver window. This mode does not extend the window, silently
-extend a deadline, or recover arbitrary multi-record erasures.
-
-The repair accounts are separate. An actually admitted small original grants
-at most one already-generated, queued small repair. Its reservation covers
-that repair plus negotiated quality framing and the largest legal HTTP stream
-mapping; admission consumes the authorization once using actual HTTP bytes.
-A rejected or expired original grants no authorization. Larger originals alone
-earn `redundancy-percent` credit, and larger repairs debit it only when Quinn
-accepts them. Small traffic cannot subsidize large repair. A bulk repair waiting
-for insufficient credit cannot hold an eligible small repair behind it.
-
-The configured percentage applies to ordinary large-record repair, not total
-redundancy. Each protected small record can add roughly one copy. Even a full
-k=4 block has framing differences, and a one- or two-record short block still
-needs a full repair symbol. Thus k=4 is not an exact 25% byte-cost promise and a
-25% budget need not admit every repair. Select the block wait deliberately and
-measure generated, admitted, budget-skipped and expired repairs together with
-small request deadlines and large-record delivery after recovery.
-
-Every admitted repair still consumes aggregate/group pacing, available Quinn
-space and the existing sender deadline. Original records are emitted promptly;
-repair age starts with the oldest original ingress in its block. Repair credit
-does not establish physical wire transmission or peer receipt. Those costs and
-outcomes require separate observations in both directions.
-
-### Receiver-local adaptive FEC retention
-
-`--adaptive-fec-retention` is an optional **local** client/server flag. Enable it
-on each receiving endpoint independently. It does not change negotiation, sender
-`--queue-ms`, pacing, repair budgets, coding or original-record delivery. Without
-the flag, the existing fixed receiver policy is unchanged.
-
-The controller starts at 100 ms and stays within 50..250 ms, measured from the
-first locally received symbol of each block. It follows the largest distinct
-symbol arrival span in eight one-second buckets, with 25% plus 5 ms margin.
-It increases immediately on new evidence and decreases at most once a second,
-by roughly 10% (at least 5 ms), only with at least 32 recently sampled block/epoch
-pairs. Quiet periods without evidence do not cause optimistic shortening.
-
-Per-block first timestamps and unique-symbol masks survive payload retirement in
-the existing 256-block window. This lets a distinct late symbol teach future
-retention without censoring all samples beyond the old limit. Duplicate symbols
-cannot train the controller or renew a deadline; observations beyond the 250 ms
-hard horizon are ignored. A still-live block may receive more time within that
-first-arrival cap. Expired state is never revived, the block-ID window is never
-expanded, and a decrease applies only to newly opened blocks.
-
-An idle expiry timer releases decoder payloads without waiting for another packet.
-Available originals and successful reconstructions are still emitted immediately;
-retention is not an extra playout buffer. The 250 ms local state horizon is **not**
-an end-to-end deadline promise, and one XOR repair still cannot recover multiple
-missing members. The feature is opt-in until workload-specific validation.
-
-`examples/receiver_retention_replay.rs` accepts a finite explicit corpus of source
-IDs, payload lengths, block membership and receiver-local arrivals. It uses the
-real codec/receiver with synthetic payloads. A replay can test mechanism and
-record-set changes, not network throughput or cross-machine deadline performance.
-
-### Envelope and session mapping
-
-- TLS verifies the selected exit's certificate and name; ALPN is `h3`; 0-RTT is disabled. Both peers must advertise QUIC DATAGRAM capacity and HTTP/3 `H3_DATAGRAM` support.
-- `GET /` serves a small ordinary HTML page. Unknown requests and unauthenticated `POST /session` return the same 404 response. This is a functional HTTP/3 endpoint, not browser impersonation or a complete production website.
-- A long-lived `POST /session` carries the bearer token and version, random 128-bit session ID, path ID and policy headers. Joining another path requires the same credential and session policy. A request FIN or connection closure removes that path. An adaptive session retains an empty-path epoch for approximately 120 s; a baseline session ends when its last path leaves.
-- This is a BraidPath application mapping using RFC 9297 HTTP Datagrams, **not CONNECT-UDP, MASQUE, WebTransport or Xray compatibility**. It has no Capsule or reliable HTTP-body fallback.
-- Each QUIC DATAGRAM contains the request's Quarter Stream ID, context ID zero and one BraidPath record. Variable-width Quarter Stream IDs are encoded and checked; contexts, versions, lengths and bounds are validated.
-- BraidPath envelope: `BP`, version byte `1`, kind byte (data `0`, XOR repair `1`, plain `2`), big-endian 64-bit block ID and 8-bit shard index (or source count for repair records). The payload is the codec shard (length-protected XOR bytes for repair), or a plain record. Canonical application records contain a big-endian 32-bit flow ID, 64-bit delivery ID and UDP payload. Maximum encoded envelope: 1,027 bytes.
-- Flow/delivery IDs are scoped to the authenticated session and sending direction. Delivery IDs survive FEC reconstruction; late originals and duplicates are suppressed within the bounded window. Expired blocks cannot be reallocated by delayed shards.
-
-The UDP tunnel defaults to BBR and supports CUBIC through the existing `--congestion` option. Proxy-client uploads use CUBIC; mesh-server downloads retain BBR. Quinn labels its BBR implementation experimental; the choice is not a universal performance or fairness guarantee. CPU-efficiency optimization is deferred and is not a promotion gate for this increment; correctness, bounded queues and memory limits still apply. Each endpoint owns its sending controller and pacing budget, so configure both endpoints' caps for a symmetric comparison.
-
-The wire profile is experimental and may change before release. The aggregate runtime currently depends directly on the Quinn carrier; a general carrier trait is still future work.
-
-## Verification and interpretation
-
-`cargo test --all-targets --locked` includes deterministic codec/record tests and real-socket three-entrance subprocess tests covering website access, wrong credentials, impaired relay traffic, integrity and relay removal. Deterministic adaptive tests cover repeated clean/congested/recovery transitions, idle/stale feedback, clock-drift diagnostics, transient buffer occupancy, byte-accounting units and application-limited traffic. These tests validate mechanisms, not WAN performance. CI runs on Linux, macOS and Windows; explicit interface binding is Linux-only.
-
-Local Quinn sender tests additionally exercise writable wakeups without new input or timer events, cancellation without ghost sends, expiration and generation changes before admission, current group-credit checks, exact original/repair accounting, and bounded multi-flow delivery and shutdown.
-
-Tunnel endpoints, relays, finite probes/sinks and the diagnostic echo process keep one interrupt future across receive loops and startup/workload transitions. A temporary `select!` wait borrows this future instead of subscribing again after each packet. A single SIGINT dispatched during another branch therefore remains pending for the next wait. The subprocess regression includes a recreated-listener negative control, and a real bidirectional UDP relay test requires one SIGINT to produce a normal exit, final statistics and exact relay counter conservation. This does not make blocked branch handlers preemptible or prove all possible shutdown failures are resolved; workload interruption and forced termination remain explicit failures.
-
-`probe` supports echo and finite forward/reverse one-way measurements with `sink`. JSON reports loss, lateness, useful bytes, actual send span and unconditional P50/P95/P99; missing packets count as positive infinity, encoded as `"infinity"`. Echo uses monotonic RTT; one-way delay subtracts the minimum signed transit delta and is relative, not absolute. Select the ordinary UDP target directly for a raw baseline. Goodput includes the final observation allowance; measured rate and sender/receiver counts must be reconciled. Integrity failures, unavailable data and operational failures remain explicit. See [probe commands and interpretation](probe.md).
-
-Relay `--drop-every N` deterministically drops every Nth permitted incoming UDP packet, including handshake/control traffic. It is a diagnostic packet-loss injector, not an independent random-loss model or a symmetric impairment model. Do not infer FEC benefit from a single run. Compare FEC-off/on, best single entrance and aggregation at the same application load and total budget, count both directions and backhaul cost, and include unequal RTTs, shared bottlenecks and outages. Follow the broader [validation gates](validation.md).
-
-Test settings, credentials, private topology, raw captures and run results stay in ignored local directories. This runtime does not establish a default validated for filtered networks: stock Quinn fingerprints, TCP website parity/fallback, independent-peer interoperability and sustained deployment acceptance remain open.
-
-## Machine-readable counters
-
-For fixed-tuple comparisons, the client accepts one `--path-bind ADDRESS:PORT`
-per interface–entrance pair, in the same path order as its interfaces and
-entrances. Omit it for kernel-assigned ports. Binding failures are explicit; a
-requested source port is used for the initial attempt. An adaptive retry or
-explicit source-port rotation preserves the configured source IP and interface
-but requests a new kernel-assigned port. Client path statistics record
-`local_socket`; both endpoints record `peer_socket`, exposing the relay's
-upstream mapping at the server. A repeated client port does not by itself prove
-an unchanged relay-side tuple.
-
-Client, server and relay support `--stats-file` for final JSON and optional `--stats-jsonl` / `--stats-interval-ms` for cumulative periodic samples. Readiness and failures are included so benchmarks can stop parsing logs. [Statistics schema and conservation boundaries](statistics.md) distinguish logical records, aggregate symbols, QUIC packets and relay datagrams. Run records belong under ignored `local/`.
-
-`client --receiver-feedback` negotiates feedback version 2 with the authenticated peer. Sequence gaps, unique measured symbol bytes and delay variation are reported through bounded control datagrams, independently of FEC delivery. Delivery-rate samples use the receiver's report interval, not synchronized clocks or the spacing of feedback arrivals. This opt-in mode does not change data scheduling. Both endpoints must support the negotiated version; rejected negotiation is an explicit path admission failure. See [statistics](statistics.md) for counters, bounds and clock limitations.
-
-`client --quality-schedule` enables receiver feedback and smooth weighted round robin in both directions. An estimate needs 16 finalized symbols and a report younger than 3 seconds; unknown/stale paths have weight 2. Healthy weight is `round(32 * (1-loss)^4 / (1 + (delay_variation_ms + quinn_rtt_ms)/50))`, clamped to 1..32. Every open path therefore retains an original-symbol probe share within the existing offered traffic and pacer. RTT includes both legs, so this heuristic does not claim absolute forward delay. Buffer-full paths are skipped using the existing admission behavior.
-
-## Adaptive mode
-
-`--adaptive` enables feedback, byte-weighted scheduling, per-path admission pacing and independent authenticated request/reply probes in both directions. It remains opt-in. Each new path generation starts with an allowance of at most 256 kbit/s and a bounded 2,400-byte burst. Exploration requires backlog and at least 90% actual use of the allowance. Allowed bytes are integrated using the rate active during each part of the control window, so a later rate reduction cannot make earlier admissions appear more fully utilized. The initial search also checks receiver delivery against admission. A low application-limited delivery sample does not establish a capacity ceiling.
-
-Adaptive originals and repairs, including application echo traffic, also share a business pacer across paths. Each group's rate is the sum of its current live, eligible path allowances, limited by that group's configured cap. The aggregate rate is the sum of those capped group rates, limited by the configured session cap. A path waiting for its individual tokens still contributes its allowance; a closed or ineligible path does not. These are the controller's current sending budgets, not a new estimate of network capacity.
-
-With fast byte feedback, ordinary-loss braking compares receiver service with actual admitted symbol bytes on complete paired windows. Both local-clock spans must cover at least 500 ms, the sender window must contain at least eight symbols under continuous demand, and it must start after the latest pace change. The observation must be at most 200 ms old. A short sender allowance interval cannot substitute for this admission evidence. Missing or mismatched evidence cannot authorize ordinary growth. The separate severe-loss, transport-blocked, queue and actual-delivery-deficit checks retain their own conditions; raw finalized loss is still reported.
-
-The aggregate and each group receive a one-time initial business credit of at most 2,400 bytes, or a smaller configured burst allowance. The shared aggregate limits all paths and groups together to that initial amount. Their rates remain zero until eligible controller budgets are supplied, so credit alone does not allow a path to send. Elapsed time then earns credit at the previous rate before a new budget is installed. At high rates, sender buckets retain the greater of the original byte allowance and one millisecond of the current rate plus one maximum frame's credit. The extra frame preserves an earned remainder that cannot yet pay for a whole datagram; it creates no tokens. This matches the sender timer quantum without rounding each wakeup's service down to an integer number of packets. It applies to configured aggregate/group caps and learned business/path rates; the independent capacity-probe buckets retain their fixed byte bounds. A smaller rate immediately trims excess stored credit, and increasing a rate adds no tokens. Rate, eligibility, generation and membership changes cannot renew the initial credit or reprice past time; a regressed clock cannot accrue the same interval twice. This limits coincident business bursts across paths without removing the per-path or configured rate caps. The sender synchronizes budgets after observations and finite-trial grants, and after admission checks or successful accounting that can expire a trial. Immediate sends and writable-notification retries check both levels, and only successful writer handoff spends the caller's existing encoded-length plus header allowance. Budget waiting does not count as a blocked QUIC transport. A millisecond of burst credit does not establish a millisecond of network delay or prove that the configured rate is achievable.
-
-Protocol feedback and probe requests or responses retain the existing configured aggregate/group pacers and do not consume this additional business credit. They can therefore recover path health even when all eligible business budgets are zero. Fixed and quality-only modes do not construct or call the additional pacer. Its bounded burst and budget integral do not guarantee constant packet spacing, detect shared capacity, or establish an end-to-end deadline; transport ACK and handshake costs remain outside this application admission accounting.
-
-A unique authenticated measurement sequence proves that its prefix was sent even when the peer's sent-count report is lost. The receiver starts the existing 500 ms reordering grace from that local arrival; a duplicate or reordered lower sequence cannot renew it. Sent-count reports still establish an unseen tail. At most four pending prefixes are retained: when full, only the newest entry is merged into a later prefix with a full grace, without forcing an older gap to retire early. The separate 512-sequence storage bound remains in force. Regular reports publish finalized loss; extra byte reports continue to carry the previous regular loss counts. This applies to both business measurement and independent probe measurement, without changing the wire format or application deduplication.
-
-Adaptive senders can return extra positive-byte reports while business traffic is active. These require at least 4,096 newly received unique symbol bytes across the session paths and 100 ms since the previous report admission. An extra report is not constructed if the next regular report is less than 100 ms away, and does not postpone that regular 500 ms report. An extra report carries the latest cumulative delivered bytes and receiver-local clock, while retaining the previous full report's sent watermark, finalized counts and transit diagnostic. It therefore does not shorten the loss-finalization grace or refresh finalized-loss quality merely because bytes arrived. A new path sends a full report before using this abbreviated update. Fixed and quality-only scheduling keep the regular feedback cadence. All feedback retains the existing single pending frame and aggregate/group admission budgets. If transport blocking delays a pending extra report beyond the regular deadline, that overdue regular report may follow sooner than 100 ms once admission resumes; the clock does not discard pending work or delay the overdue report.
-
-Ordinary congestion changes pacing while fresh health keeps a path eligible. The controller uses the latest authenticated probe RTT alongside current Quinn RTT, and bounded finalized-loss counts separately from diagnostic RTT/loss EWMAs. Persistent rising delay, corroborated loss or a demonstrated delivery shortfall can reduce the allowance. Repeated unchanged selected RTT is subject to the existing freshness, change and brake-spacing guards; estimator switching still has the limitation described below. Recently observed drainage and retained delivery support recovery: a pending drain recovery survives intermediate RTT observations until the next rate-control tick, which may restore up to 90% of a recent service hint. A short low-delivery report without exercised allowance does not establish a new capacity ceiling. An actual queue brake can also establish caution below 90% per-path allowance use when a recent paired business interval spans at least 500 ms, contains at least eight successful symbols and is entirely covered by uninterrupted observed backlog. Shared admission can limit a busy path below its own allowance. This qualification changes only congestion history, not the measured service or brake target; sparse or interrupted demand does not qualify. Bounded 25% steps every 200 ms revisit a previously exercised range, switching to at most 3% every 500 ms once within 90% of retained delivery. Initial supported growth normally remains capped at 50% every 400 ms. A positive byte report with an explicit receiver interval of at most 200 ms permits that same 50% gain at a 200 ms interval, only before congestion has been established and while the original demand, delivery and safety gates pass. Its locally observed report age and positive-delivery age must each be at most 200 ms; both report number and cumulative received bytes must advance beyond the report used for the previous initial-growth step. Reusing or replaying a short report cannot fund additional growth. A new generation resets this credit. Aggregate/group caps and actual admissions constrain every step.
-
-Initial short-feedback search can retain one real positive report until the next control tick, so a qualifying report between ticks is not lost merely because the next short interval delivers fewer bytes. Capture requires a newer report and larger cumulative received-byte count, a finite positive interval of at most 200 ms, young positive evidence, eligible business backlog, no current pressure and wire-normalized delivery supporting at least 85% of the actual integrated allowance rate. Capture does not itself increase pacing or require the 90% exercise threshold. The newest qualifying report replaces the previous one; a lower but still positive report can retain the earlier credit without refreshing its timestamp. This is not a maximum over past delivery rates.
-
-Before the first short-feedback increase, an unsuccessful control attempt retains its paired admission and allowance window while demand and fresh evidence continue without pressure. A late report can therefore qualify the first increase without waiting through another empty control period. Idle, pressure, an actual rate change or three seconds of accumulated history settles the window. Subsequent increases retain the original minimum spacing.
-
-Consumption still requires the ordinary growth tick, actual 90% exercise, current 85% receiver support from the retained rate, fresh unused probe evidence and every existing pressure and cooldown gate. Both local age and captured positive age plus elapsed time must remain at most 200 ms. The observation must follow the latest pacing change, growth and brake boundaries. That local observation ordering does not prove that the entire receiver interval followed the change: the clocks and delivery phase are different. The report grants only one bounded initial step and never writes capacity memory or a drain hint. Actual pacing changes, caution, missing backlog, invalid or zero delivery, counter regression, observation gaps and expiry clear it. An initial no-op at a cap does not spend the report or create a growth event. `last_control.initial_delivery_credit`, omitted when absent, records the retained report number, cumulative bytes, local observation time, captured positive age and wire rate; its `used` flag identifies consumption by an actual increase. The current-report path also supports intervals at the longer reporting cadence.
-
-After short feedback has been observed, ordinary initial and recovery growth consumes a new authenticated RTT probe whose response is at most 200 ms old and whose request began after the previous increase. The request's send instant is inferred from local response age and measured RTT. Drain restoration shares this one-use credit; missing probe evidence retains its pending restoration until the service hint expires, and successful restoration cannot stack another growth step on the same control tick. The separately qualified finite capacity trial described below retains its own rules.
-
-Once congestion has been confirmed in this mode, ordinary growth and the old drain-hint fallback also need a completed service interval of at least 500 ms, observed locally after the last growth and at most 200 ms ago. An increase consumes that endpoint through the existing growth timestamp. Remembered delivery and a recent drain hint cannot fund repeated steps between new endpoints. Initial search and longer reporting intervals retain their own qualification rules. The independently qualified post-brake measured-service restoration below keeps its own service and probe qualifications.
-
-In short-feedback mode, ordinary gains are bounded by the remaining queue headroom: `max(0, 0.8 * latency-target-ms - queue-delay-ms)`. Initial search divides that headroom by probe RTT. Monitored cautious growth also includes the 100 ms spacing between requests and any remaining wait before its first request. The resulting gain is capped at 50% and by the selected growth mode's existing limit. This accounts for the controller's observation horizon without identifying available capacity or guaranteeing a deadline; shared traffic can extend the actual delay.
-
-A pending drain restoration can instead use one newly measured service interval after an actual brake. This exception still requires the control tick, fresh eligible path, no current pressure or protected trial, positive delivery at most 200 ms old, and the same unused young probe whose request began strictly after both the previous growth and latest brake. The latest service sample must have been observed locally within 200 ms. Its receiver and local admission intervals must each span at least 500 ms on their own clocks; the local interval needs at least eight successfully admitted symbols, positive admission rate, and uninterrupted observed backlog. Its first local endpoint must be at or after the latest brake and pace change, including trial rollback. A rollback during the current observation cannot qualify.
-
-Unique receiver symbol delivery must exceed 1.1 times the actual admitted symbol rate over those paired intervals, corroborating drainage of earlier work. Only that latest sample can restore up to 90% of its wire-adjusted delivery rate, capped at the configured maximum; neither an older maximum drain hint nor the remembered capacity peak funds the exception. A real increase consumes pending drain and probe credit once and cannot stack ordinary growth on the same tick. `last_control.drain_service_target_bps` is present only for that actual increase and equals its final capped pacing target; the next observation clears it. Missing, stale or unqualified evidence retains the previous headroom-capped fallback. A measured target at or below the current pace does not enter the exception; the old fallback remains available. This compares intervals on independent clocks, not identical acknowledged packet cohorts; the wire conversion still uses the existing shorter actual admission-mix estimate and does not prove a guaranteed capacity.
-
-A further brake waits one current RTT (queue included) after the previous one: a queue reading still rising from pre-brake traffic is not new pressure. Severe queues (at least four times the target) and zero service keep the 100 ms spacing. A queue brake without loss or blocked-transport evidence, with backlog and a fresh delivery measurement, also records a drain-return target of 90% of that wire delivery. In short-feedback mode this includes a positive delivery-shortfall brake under the same standing queue; zero service still forgets the target. In that mode a new queue behind business backlog also sizes the brake from fresh delivery even when part of the allowance was unused, for example when the transport's own window limits sends after startup. Repeated queue brakes within three seconds form one episode: its target never exceeds 90% of the pace before the episode's first brake, and a later fresh measurement replaces the target. While the queue still exceeds a quarter of the target, average delivery since the first post-brake report is the current bottleneck rate; at least 100 ms of it can only lower the target, so a capacity drop is not hidden by an older report. On the first control tick where a probe reply sent after the latest brake shows the queue at or below a quarter of the target, with backlog, fresh evidence and no pressure, loss pressure or protected trial, the path returns to that target in one step (`drain_return`) instead of waiting for the qualified 500 ms service window. The increase owns the ordinary growth monitor, so a rising queue withdraws it to the drained pace. Any other brake, a new generation or three seconds without return discards the target. A target at or below the current pace is a no-op, and the restoration above remains the fallback. After a monitored increase settles with neither a rising RTT nor a queue above a quarter of the target, the next cautious step doubles (3%, 6%, 12%, at most 24% per 500 ms, still capped by the RTT headroom limit); any brake or withdrawal restarts it at 3%.
-
-Loss alone does not reduce pacing while the path's queue delay is at most a quarter of the target and the transport has not stayed blocked for at least the target (minimum 100 ms). One datagram waiting in the send buffer at the sample instant is not a block. Such loss is treated as path loss: ordinary loss pressure, fast-loss brakes, positive-service deficit brakes and the ordinary-loss growth hold are suspended. Queue, sustained blocked-transport and zero-service brakes, and every cap, remain. The sender learns a loss floor from finalized intervals observed with a nearly empty queue (at most 5% of the target, minimum 2 ms): the lower median of recent 512-symbol buckets, capped at 50%. Every service and growth comparison sees delivery compensated by that floor and clamped to admitted bytes. The cost is that a bottleneck that drops without queueing, such as a policer, can be overshot until its loss exceeds the floor; goodput stays at the bottleneck rate, but more wire packets are lost.
-
-With business backlog, an eligible fresh path in short-feedback mode can request probes faster when its latest probe RTT is at most 200 ms. If the response is also at most 200 ms old, initial search, current pressure and an active finite trial retain the 100 ms request opportunity. Current pressure for this scheduling purpose includes nonhealthy state, queue above one quarter of the local target or transport blocking. Otherwise, cautious routine sampling uses the same young, unconsumed 500 ms service endpoint as ordinary growth. It requires at least 200 ms since the last successful request and that request to precede the endpoint's local observation time. Successful admission accounts for the request; a rejected request can be retried under the same existing budgets. Pending drain restoration alone does not request every 100 ms; a quiet pending path obtains evidence through the same endpoint, independent phase repair or health deadline. The pending state and measured-service restoration qualifications are unchanged.
-
-This routine request can obtain new evidence while the previous response is older than 200 ms, provided it remains within the existing 3-second freshness bound and the current clock has not regressed before the recorded observation. The service endpoint itself must still be at most 200 ms old. Requesting a replacement does not refresh the old response or let it authorize growth: consumption still needs the original young, unused, strictly post-growth reply. When a control attempt has a young, unconsumed service endpoint but lacks the required probe reply, it keeps the paired admission/allowance window open. A returned probe can then use that completed window before the endpoint expires; neither evidence age nor the minimum spacing between actual increases is renewed. Idle, pressure, pace changes and endpoint expiry settle the window. A reply arriving after endpoint expiry still cannot authorize growth. Routine sampling no longer runs every 200 ms without a new endpoint; the independent monitoring, phase repair and 500 ms health deadline remain available.
-
-For a newly authenticated native BBR path, the adaptive sender uses the current congestion window divided by the same RTT sample as its initial operational allowance, capped by the configured rate. This does not estimate capacity or add token credit. Missing window/RTT, current loss braking, blocked transport or queue pressure retain conservative startup. Each generation is initialized once; later observations cannot override a rate reduction. Every datagram still needs Quinn readiness plus aggregate/group/business budget and sender-age admission. Pure controller models without a native connection retain the 256 kbit/s startup. A `native_startup` rate event records the actual window and RTT used; capacity memory continues to require delivery evidence.
-
-An actual ordinary increase after congestion starts one bounded growth monitor; independently probe-funded recovery is also monitored. Its requests start strictly after growth and respect the existing 100 ms admission spacing. The monitor stores two request/reply slots and expires three seconds after the original increase. After a confirmed first reply, a second request deferred by budget or transport retains its pending eligibility even if that reply ages past 200 ms; the existing spacing, RTT, health and three-second ownership limits still apply. Admitting the second request consumes its slot, so a missing reply creates no extra fast retries. An unsettled monitor prevents another ordinary increase. Initial search and separately qualified measured-drain restoration do not arm it; safety brakes and the other health/request opportunities remain independent.
-
-The monitor collects distinct authenticated replies that were each at most 200 ms old when observed, with strictly advancing request origins after growth. Each reply retains the selected queue estimate at that observation. Withdrawal requires the second raw probe RTT to exceed both the first RTT and the pre-growth baseline by more than 0.25 ms. For a small excursion, both replies must show queue above one quarter of the target; a current queue above half the target can act without that additional persistence. All independent safety brakes run first. Withdrawal removes only the still-owned increment, records the usual brake watermark and cooldown, and creates no capacity or drain credit.
-
-A withdrawal retains one bounded retry step for at most three seconds. The next ordinary increase from the exact same rollback baseline is capped at half the rejected increment, with the original service, probe, actual-use and cooldown requirements still in force. A successful pacing increase transfers that step to its new baseline and starts its own monitor. Only a pair that settles that retry without withdrawal can double the next step; an unfinished monitor cannot recover it. Another withdrawal halves the newly failed increment. Idle, stale or discontinuous observations, a new generation, an unrelated actual pace change or expiry discard the step. Confirmed monitoring renews its evidence time, but no-op ticks cannot. This prevents both repeating an unchanged failed gain and immediately restoring it after one smaller success, while allowing observed recovery to increase the step. Independently measured drain restoration remains unchanged. `last_control.growth_retry_ceiling_bps` records a cap when used and is otherwise omitted.
-
-A rising pair that does not yet justify withdrawal keeps the current rate. Its newer reply becomes the next pair's first observation, allowing another spaced request without renewing the original three-second lifetime or recovering retry credit. A settled pair, withdrawal, loss of active backlog or fresh evidence, invalid time or generation, an observation gap, another pace change, or expiry releases the monitor. Expiry alone does not change pacing. `last_control.growth_monitor` records request times, RTT and queue observations, ownership and any actual withdrawal; a completed pair remains visible in that control sample. This is a pacing experiment with performance acceptance pending.
-
-A cautious path also gets one independent phase repair when its last successfully admitted request is at or before the last growth timestamp: once at least 100 ms has passed since both growth and that request, it can ask for post-growth evidence even if the old response has aged past 200 ms. The old response must remain within the existing 3-second freshness, the active prerequisites above still apply, and the current clock must not precede the recorded observation. A newly arrived service window cannot cancel this repair. Only successful request admission consumes it; a budget or transport rejection does not. Without a returned reply, the path then falls back to the original 500 ms health deadline. A request never refreshes the old response or relaxes the young, unused, strictly post-growth reply required by actual growth. No request occurs within 100 ms of the previous successful request, and the existing 500 ms health deadline remains for every path. Idle, high-RTT, stale and probe-only operation retain that deadline and the four-nonce bound. The existing cautious no-op may conservatively cause an extra repair, but cannot create delivery evidence or authorize growth.
-
-A young raw probe's excess over a separate running probe minimum can expose a startup queue before Quinn's smoothed RTT rises. It contributes to the queue estimate in that fast initial phase. A new rising probe at or above the target may invoke the normal bounded safety brake without another persistence interval. An excursion above half the target but below the target holds growth immediately and requires the existing 100 ms persistence before braking. A queue established this way survives the transition to caution until a new young probe observes the existing clear range or the evidence expires after 3 seconds; changing mode alone is not drainage. This minimum is per generation, does not establish queue-free propagation, and does not read the separate diagnostic minima.
-
-Short byte intervals remain the initial receiver-keeps-up evidence. Once short feedback is observed, lasting service decisions instead use matching cumulative receiver endpoints spanning at least 500 ms: remembered delivery, drain hints, service-shortfall and ordinary-loss corroboration share that qualified service rate. Only a newly completed interval can renew capacity memory, a drain hint or a service-triggered brake; intervening reports cannot repeatedly spend the same service sample. The first endpoint only anchors the window. Two endpoints and one latest sample bound storage; intermediate sequence/time/byte regressions are rejected, a gap longer than 3 seconds clears the window, and a sample expires after 3 local seconds. Positive-byte health and finalized-loss processing still consume their own actual reports. Inputs that retain the original 500 ms cadence use their previous explicit-rate behavior.
-
-A fresh qualified service interval also permits one bounded discovery step during cautious operation. An older disjoint interval that straddles a pace change cannot alone veto this step when a complete, fresh paired interval proves current service covers both actual admissions and the exercised allowance; independent pressure brakes remain in force. This requires queue delay at most one quarter of the target, no ordinary loss, positive delivery at most 200 ms old, and wire-normalized receiver service at least 85% of the exercised integrated allowance pace. The completed interval must have been observed locally after the previous increase and within 200 ms. Its arrival can precede the next control tick, but any intervening increase consumes that credit. The receiver interval can overlap an earlier pace; this is evidence to measure another bounded step, not proof of available capacity. The step uses the existing 25% recovery limit at a 200 ms control interval, subject to the RTT gain cap, new post-growth probe, brake retry and every ordinary safety gate. Congestion history remains set. When a new endpoint exists but these additional discovery conditions do not hold, the existing known-service recovery or 3% cautious search can use that endpoint under their own conditions. Without a new endpoint, ordinary growth waits. Statistics identify the discovery step as `service_discovery`.
-
-A new qualified service window can also expose congestion while probes are lost or the allowance exceeds actual offered traffic. Its two local observation endpoints additionally capture authoritative cumulative successful symbol bytes and counts from the current Quality generation. The actual-admission rate uses the local observation interval; the receiver rate retains its separate receiver-clock interval. A service deficit can independently brake only when the local interval spans at least 500 ms, contains at least eight admitted symbols, starts at or after the most recent pace change including trial rollback, and is covered by a recent business-activity segment. The receiver symbol rate must be below 85% of the actual admitted symbol rate, and its wire-adjusted service must be below 85% of the current allowance. This evidence does not require high probe RTT or 90% allowance use; growth still does. A rollback during the current observation cannot qualify this branch.
-
-For positive receiver service, the local interval must additionally start at least one complete selected RTT after the later of the activity segment's start and the latest actual pace change, or the current generation's start if no rate change has occurred. Missing or invalid RTT uses a 500 ms settlement period; the period is capped at the existing three-second freshness horizon before conversion to integer microseconds. These activity and actual-pace anchors remain fixed while continuous work proceeds at the same rate. Subsequent reports and capped growth attempts cannot renew this additional wait; the existing qualification and growth-timing conditions still apply. Detecting a persistent deficit also requires the next qualifying complete window and its returned report, not merely the settlement period. `service_admission.positive_settlement_since_us` records the additional wait's anchor separately from the existing `last_pace_change_us` timing guard. This bounds a startup or pace-transition phase mismatch without treating RTT as a strict upper bound on feedback delay or estimating a one-way delay from half an RTT. Zero service retains its original conditions and timing, and queue, blocked-transport and critical finalized-loss brakes remain independent.
-
-In short-feedback mode, successful admission of positive business bytes or an observation with queued business refreshes this activity segment. A sampled empty queue does not erase recent successful work. Both entry points expire the previous segment before recording new activity: a gap of at least 200 ms, including the exact boundary, starts a new segment. Clock regression, generation change and an observation gap over three seconds also break continuity. Probes, control frames, failed sends, zero-byte callbacks and a configured but unused allowance cannot refresh it. Bursts separated by less than 200 ms can belong to one segment; this does not prove uninterrupted queue occupancy or network capacity. `service_admission.activity_since_us`, omitted when absent or outside short-feedback mode, records this qualification. The separate `backlog_since_us` used for measured drain restoration and the ordinary-growth backlog guard remain unchanged.
-
-The paired deficit uses the existing delivery-shortfall brake, replaces an older drain hint with the new service, and enters caution after a real reduction. Positive measured service can guide the bounded target; zero service keeps the existing 0.8 multiplier and minimum pace. No new loss override, memory update or growth credit is added. Optional missing, invalid or decreasing sender coordinates invalidate only the paired evidence until re-anchored; the receiver-only estimator continues unchanged. These intervals do not prove identical in-flight cohorts or synchronized clocks. Their different transmission phase and the shorter wire/symbol conversion window remain measurement limits. Delivery exceeding current admissions can be legitimate drainage of earlier traffic.
-
-Path shares also respond to fresh finalized loss when demand is too sparse to exercise a pacing allowance. The existing pacing/RTT base weight of 1..128 is expressed in 16 integer units per old unit, then multiplied by `(1 - effective_loss)^4`, bounded to 0.25..1. This limits the quality penalty to four times while preserving a positive original-symbol sampling share. A loss estimate qualifies only after at least 16 cumulative finalized symbols and a strictly newer valid, nonempty finalized interval with fresh loss evidence. Scheduling uses the authenticated loss EWMA with a separate bounded symbol-count constraint on recovery; the pacing brakes keep their existing evidence and thresholds.
-
-The quality window retains the shortest suffix of whole accepted report deltas containing at least 16 finalized symbols. An oldest batch is removed only when the remaining batches still contain at least 16 symbols; reports are never split and loss positions are not inferred. This retains at most 16 nonempty batches. Once the window has at least 16 symbols, effective loss is the greater of the raw EWMA and the window's lost/expected fraction. Before that, the raw EWMA alone applies. This prevents a few sparse clean reports from restoring shares faster than their symbol evidence supports, while a higher raw loss estimate still takes effect immediately. Valid cumulative batches can populate the window before the 16-symbol maturity gate, but do not yet qualify a scheduling penalty. Inputs without cumulative sequence coordinates cannot populate it.
-
-Qualified evidence older than 3 seconds returns to a neutral multiplier. Before accepting a later valid batch, the window is cleared if its previous latest batch has aged beyond 3 seconds, including the age already present when observed. An oldest retained batch may exceed 3 seconds while later batches keep the window current; its separate age is reported. Repeated observations, invalid, empty or stale prefixes, byte-only progress and RTT probes cannot refresh the raw sample or window; a new generation resets both. With neutral quality, relative weights and clean scheduling order are unchanged. The final 4..2048 weight and its raw/effective loss evidence are recorded in the adaptive decision and used for byte scheduling. The retained share does not promise a fixed sampling interval at arbitrarily low offered traffic, and the recovery window does not establish a delivery guarantee.
-
-Control evidence records the RTT inputs, selected value and source, mixed minimum, resulting RTT excess, transport wait, freshness and new-evidence flags at the observation associated with each rate change. Two additional per-source observed minima are diagnostic only; no pacing, weight, health, recovery or reprobe calculation reads them. They reset with the path generation and do not establish calibrated or queue-free propagation baselines. These diagnostic minima do not alter RTT selection, pacing or path weighting. Separate source-specific control minima are used; the selected RTT is compared with the minimum from the same estimator, so aging out a lower probe cannot invent queue growth. See [RTT baselines](rtt-source-baselines.md).
-
-The controller selects an absolute RTT and compares it with the minimum from that same source. With both inputs available, it uses the smaller numeric RTT while a probe is at most 100 ms old, or while Quinn has not risen by more than 0.25 ms and the probe is at most 500 ms old; otherwise it prefers current Quinn. Single-source observations use their own baseline. Probe age measures time since receipt, and a probe RTT can cover an earlier queueing interval. These observations do not establish synchronized clocks, a queue-free starting point or absolute one-way delay.
-
-Loss evidence uses cumulative finalized expected/lost integers from the authenticated path feedback. Only a strictly newer report with fresh finalized-loss evidence contributes a nonempty delta; skipped observations recover the cumulative difference without inventing extra report batches. The history retains at most eight nonempty batches for four seconds after observation. That horizon does not assert when the underlying packets were sent, and the batches are not assumed to be statistically independent. Ordinary evidence requires at least two observed batches, at least 64 finalized symbols and a loss fraction strictly above 5%, compared with integer arithmetic. A newest batch of at least eight symbols with at least 50% loss still permits immediate safety braking; the separate all-loss reachability rule below is unchanged.
-
-Positive byte delivery and finalized-loss freshness are tracked independently. A strictly newer authenticated report can update receiver service while its positive delivery is fresh, even if no recent sequence prefix has finalized. A valid but stale cumulative loss prefix advances the baseline without adding or refreshing loss evidence, so a later report cannot count that old prefix again. All-loss reachability decisions and pressure-episode retirement still require fresh finalized-loss information. Increasing report numbers alone cannot renew the timestamp of positive delivery or revive a silent path.
-
-Ordinary loss affects pacing only when independent receiver service is below 85% of the integrated allowance pace, actual admissions exercised at least 90% of that allowance, and the pace has not changed for at least 600 ms. Finalized loss and current receiver bytes describe different cohorts; their counts are never combined into one sample population. Credible loss with poor current service pauses further growth while that evidence settles, including recovery toward retained capacity. This prevents faster recovery steps from continuously postponing the service check. The integrated allowance also provides the receiver-keeps-up reference, so a short token-credit burst cannot manufacture a higher capacity demand. Raw loss diagnostics remain visible; adaptive `loss_evidence_expected`, `loss_evidence_lost`, `loss_pressure` and `cautious` expose the control evidence and mode. Adaptive health describes qualified control pressure and reachability, rather than a promise of loss-free delivery.
-
-Immediate safety braking is separate from entering persistent cautious exploration. In short-feedback mode, the first actual reduction in a pressure episode records whether admission used at least 90% of the integrated allowance; a transient that never brakes cannot occupy this snapshot. An effective brake enters persistent caution when that original episode was exercised and current delay, transport blocking or settled service shortfall provides capacity evidence, or when the new paired actual-admission deficit independently qualifies. Filling a smaller allowance after a brake cannot retrospectively qualify the episode. A delayed severe loss batch alone does not qualify permanent caution. Episode retirement requires both clear current pressure and a genuinely new finalized loss interval that does not trigger qualified loss pressure. A clear RTT on an old report alone does not retire it.
-
-Short feedback also distinguishes evidence generated before a brake from evidence that can demonstrate continuing overload. A moderate queue carried only by a probe whose request began at or before the previous brake keeps growth paused without independently repeating the reduction. A new post-brake request, selected or rising Quinn pressure, transport wait and severe queue retain their ordinary delay-brake response. For finalized loss, the controller records the authoritative successful symbol count at each actual congestion reduction. A wholly older batch cannot independently repeat fast-loss braking; a straddling batch must prove at least eight new symbols and at least 50% loss after subtracting the maximum loss attributable to its older portion. The severe-queue exception keeps the existing four-target queue threshold and additionally requires severity in its current contributing component: Quinn RTT itself above the existing mixed minimum by at least four targets, transport wait itself at least four targets, or a newly observed fresh probe whose request began after the previous brake and whose own selected or current startup excess reaches that threshold. A retained severe probe cannot supply the exception again, and a small unrelated local change cannot validate its severity. A high smoothed Quinn RTT alone cannot create an exception while the selected queue is below the severe threshold. Blocked transport and exercised settled service shortfall retain the raw fast-loss safety rule; the separate paired actual-admission deficit brake is unchanged. Missing or invalid cumulative coordinates also keep the raw rule. Raw loss, health hold, trial rollback and scheduling weights remain unchanged; a new generation clears the boundary. See `brake_loss` in the statistics reference for the exact qualified evidence.
-
-When an observation has no business backlog, no exercised allowance, no persistent transport blocking and no qualified paired actual-admission deficit, RTT or loss changes update quality and health without shrinking the unused allowance. A qualified deficit can enable the existing safety brake even when the current queue is empty and allowance use is below 90%; eligibility and the brake timing gate still apply. A low delivery sample can directly set a lower pacing target after the pressure episode was exercised, a new exercised delivery shortfall is demonstrated, or the paired actual-admission deficit qualifies; otherwise reductions use the existing bounded multiplicative rule. This prevents sparse traffic from being interpreted as a small measured capacity. It does not allow growth through persistent excess RTT, and an instantaneous queued record can still constitute backlog at an observation.
-
-Reachability evidence is positive received-byte progress on the path or a valid authenticated probe reply. Finalizing missing symbols refreshes loss information but cannot extend the positive-delivery timestamp, even when a healthy alternate path carries the report. After the startup grace period, positive evidence older than 3 seconds makes a path probe-only. An earlier exclusion applies when a fresh finalized interval contains at least 8 symbols, all are lost, received-byte rate is zero, and neither positive delivery nor a valid probe has occurred within 500 ms. That exclusion persists until new positive evidence arrives; its timing also depends on loss finalization and feedback delivery. Positive delivery or a valid probe reply can restore business eligibility immediately. Same-generation recovery retains learned pace and delivery history; a new path generation resets that controller and starts a new search.
-
-With `--fec 0 --redundancy-percent 0`, a busy path with low excess RTT can qualify for receiver-service-validated exploration after loss or stalled growth. Qualification requires two seconds of actual admission evidence. The controller first measures a stable baseline, then requests up to a 50% allowance increase. Baseline, waiting and trial phases are each bounded to four seconds; a delayed control observation cannot extend trial-rate token credit beyond its deadline. Measurements settle for at least one second, twice RTT and twice the latest receiver report span before taking a new receiver-local anchor. At least three fresh report intervals spanning 1.5 seconds must show exercised allowance. A full 50% trial must increase unique symbol service by at least 20% before the higher pace is retained. No absolute clock comparison or compressed feedback-arrival interval is used to infer service.
-
-A change in the actual pacing allowance invalidates a trial before delayed receiver reports can certify it. Any remaining unvalidated increment is withdrawn to at most the previous baseline; an already lower safety rate is preserved. Service measured at the old trial pace cannot establish successful recovery at a different pace.
-
-These bounded measurement phases temporarily defer ordinary loss reductions so unchanged erasure does not undo every trial. Excess RTT above half the local target, severe new loss, sustained transport blocking, stale feedback or lost health aborts exploration and preserves the existing safety brakes. New trials and successful validation require excess RTT no higher than 40% of the target. A successful pace is held while fresh receiver service remains supported; another trial needs current exercised demand. Idle demand cannot establish reduced capacity. Failure returns to no more than the baseline allowance, with retry backoff from two to thirty seconds. Only one trial per explicitly configured bottleneck group can be active and grants rotate across paths. New trial credit is granted only when it fits the current live-path aggregate and group headroom. Actual admissions always remain subject to their pacers; independent ordinary growth does not promise that the sum of controller allowances stays below those caps. A removed or replaced path cannot retain a trial grant. This exploration is disabled with FEC or redundancy because raw symbol delivery would not establish increased unique application service.
-
-Exploration must not take over a normal recovery that is already increasing pace. Low-queue demand qualification accumulates continuously, but entering the baseline phase additionally requires currently qualified loss pressure or a stalled controller and at least two seconds without ordinary pacing growth. A brake does not reset that continuous demand qualification. A clean-service exit returns control to ordinary growth and braking when at least three distinct fresh, nonempty finalized-loss reports cover at least 32 symbols, span at least one receiver-clock second and show no more than 2% loss. A settled receiver service window of at least 1.5 seconds must also keep up with at least 85% of the operational allowance, using the cost ratio from the same recent actual-admission window; that allowance must be at least 90% exercised. The entire receiver service window must begin at or after the first clean report's receiver-local endpoint, so earlier high delivery cannot supply the recovery proof. Low queue and fresh health remain required. This exit does not erase loss history or jump directly to remembered capacity. An unfinished trial first withdraws its unvalidated extra allowance. Idle, dirty or stale evidence cannot be joined into a clean-recovery proof.
-
-Adaptive senders observe accepted full/delivery feedback and valid probe replies through a coalesced notification owned by the sending actor. All paths in that sender share one pending notification; other senders and fixed mode do not participate. Rejected or replayed feedback, probe requests and ordinary business arrivals do not create observation notifications. Every actual observation is at least 1 ms after the previous one. An earlier event remains pending until the existing heartbeat can consume it, and backward time does not consume pending work. The first observation and each periodic observation schedule the next fallback for 100 ms later; extra evidence observations do not move that deadline. Coincident evidence and periodic work produces one observation, without replaying missed periods. This removes an avoidable periodic wait after valid feedback, but does not remove network RTT or guarantee a maximum queue delay.
-
-Ordinary delay still needs at least 100 ms of persistence before a delay brake; a large increase can be acted on immediately at an observation. Fast initial search also acts on the new rising probe evidence described above. A successful nonempty business admission interrupts the continuous transport-blockage timer: repeated full-buffer snapshots cannot establish uninterrupted blocking across actual service. This grants no capacity or growth credit; delay, loss and actual-admission deficit brakes retain their checks. Rate reductions occur no more often than every 100 ms; growth uses the unchanged intervals above. RTT probes normally use 500 ms per path, including while business traffic is idle, with the bounded 100/200 ms active short-feedback opportunities and one post-growth phase repair described above. All probes require aggregate/group budget and Quinn buffer space. Probe requests and replies do not enter FEC or application delivery; unmatched, replayed, expired or wrong-generation replies cannot refresh health. A healthy feedback route is preferred over silent paths. Deferred feedback reserves aggregate budget and budget in one usable group. Both business traffic and probes respect that reservation, preventing continuous small records from consuming every feedback opportunity.
-
-The measured cross-clock transit minimum remains diagnostic. Adaptive congestion decisions use local-clock RTT evidence and buffer pressure; a rising cross-clock value alone cannot cause downshift or elective rotation. Observed delivery counts measured symbols before application processing, and the pacing allowance is an operational budget. The bounded Quinn buffer contributes a sustained-blocking signal. Its current size falls below the controller's transient-burst allowance, so it does not contribute an occupancy-derived waiting-time estimate.
-
-The per-generation minimum RTT currently has no aging: a permanent propagation change can remain classified as excess delay. Retained delivery can also cause bounded upward trials after a permanent capacity reduction. Pressure-episode retirement has a separate limitation: a new clear finalized interval does not prove that every loss from before or during the episode has been finalized, because no sequence watermark ties that interval to episode onset. A later loss report can therefore start another episode. The cold-pause regression does not establish a universal startup cure; delayed feedback, baseline refresh and long-running behavior require further validation.
-
-The default 20 ms target applies to local sender age and the added-delay control objective; admission uses local age alone. Native probes report 100 ms and 150 ms arrival buckets using the complete requested count, including missing and unsent operations. Echo buckets use monotonic application RTT; bulk buckets use relative one-way delay. A prospective run must declare its primary threshold before launch. Selecting 150 ms does not change queue admission or rewrite the original controlled-scenario protocol, which retains its 100 ms clean/recovered 95% and impaired 90% interactive objectives and matched-goodput requirements. A longer run may additionally report recovery, steady and fixed-duration cohorts, while retaining its full-run denominator. These are workload-specific validation objectives, not a hard cross-host SLA or a claim that the candidate passes.
-
-Example with the local selected exit and relay above:
-
-```bash
-./target/release/braidpath client --listen 127.0.0.1:7000 \
-  --entrance 127.0.0.1:7443 --entrance 127.0.0.1:7444 \
-  --server-name localhost --ca local/identity/cert.pem \
-  --token-file local/identity/token --adaptive --latency-target-ms 20 \
-  --rate-bps 10000000 --path-group 0 --path-group 0 \
-  --group-rate-bps 0:8000000
+- 游戏入口在 `client` 或 `mesh-client` 加 `--game-mode`。默认启用自动控制，无需选择拥塞、调度或纠错参数。
+- 固定 TCP 在服务端用 `--tcp-target 127.0.0.1:8443`，客户端用 `--tcp-listen 127.0.0.1:9443`，可与 UDP 同时运行或单独使用。固定目标由服务端指定。保护所有本地入口，避免让未经授权的其他设备接入。
+- 在服务端加 `--proxy` 可启用按地址访问。独立客户端加 `--proxy-listen 127.0.0.1:1080`，同一端口接收 SOCKS5 和 HTTP CONNECT。
+- 可另启 `braidpath relay --listen 127.0.0.1:7444 --target 127.0.0.1:7443 --allow-source 127.0.0.1`。客户端重复指定 `--entrance`，包括直达地址和中继地址。中继只向单一固定目标转发密文。限制来源地址并在主机上配置访问控制。
+
+## 组网与出口
+
+下列地址是示例值。正式使用时将 `--advertise` 换成客户端和其他成员能到达的地址。放通所选 UDP 服务端口及相应中继范围。双栈使用 `--listen [::]:7443` 加 `--advertise-alternate [IPv6地址]:7443`。确保两个地址实际指向同一节点。
+
+```sh
+braidpath mesh-server --dir local/a --id a --listen 0.0.0.0:7443 \
+  --advertise 192.0.2.10:7443 --proxy --tcp-target 127.0.0.1:8443 \
+  --target 127.0.0.1:9000 --relay-ports 44400-44463
 ```
 
-This assigns both entrances to one explicitly capped group. By default, all entrances on the same configured interface share a group; default-route paths all belong to group 0. With two interfaces and two entrances, path order is interface 0/entrance 0, interface 0/entrance 1, interface 1/entrance 0, interface 1/entrance 1. Repeated `--path-group` values override that mapping. Group caps constrain combined admitted traffic; they do not discover physical independence or prove congestion-control fairness against other traffic.
+首个节点在空目录生成 `server-key.json` 和 `client-key.json`。前者包含集群签发密钥，只有受信任的成员服务器才能持有。后者是访问集群的共享客户端凭据。不要将服务端密钥交给客户端。首次加入其他成员时通过安全方式复制服务端密钥并使用任一可达成员做引导。
 
-## Path and session recovery
+```sh
+braidpath mesh-server --dir local/b --id b --listen 0.0.0.0:7443 \
+  --advertise 192.0.2.20:7443 --join 192.0.2.10:7443 \
+  --join-key local/server-key.json --relay-ports 44400-44463 --proxy
+```
 
-Adaptive mode and mesh clients retry initially unavailable and disconnected paths, including an all-path outage. Mesh clients also refresh discovery and replace lost relay allocations; see [distributed operation](mesh.md). There is at most one attempt per path and two attempts across the client at once. Attempts have an 8-second deadline; consecutive failures back off from 2 s to at most 60 s. A newly disconnected path remains recoverable after a successful connection; a lifetime attempt counter cannot permanently disable it. Each retry preserves interface, entrance and explicit source IP, while selecting a new source port.
+每个节点既能提供出口业务，也可只提供入口。使用唯一的 1–31 位字母、数字、连字符或下划线 ID。重启沿用自己的目录和 ID。已加入节点会保存其他成员的地址提示，重启时可以不带加入参数。改变公布地址会增加节点的地址版本。节点每 5 秒交换目录，直接确认过的成员在 20 秒内视作活跃。最多 32 个成员。
 
-`--rotate-source-port` additionally permits elective replacement of an open degraded path and requires quality scheduling or adaptive mode. The legacy quality criterion uses at least 32 finalized symbols, fresh forward feedback and 4 continuous seconds with loss above 5% or transit variation above 100 ms. Adaptive mode corroborates the delay criterion with local RTT-probe evidence. Return-only degradation does not independently trigger this client-side elective policy. An initial connection does not spend the elective cooldown; a successful elective rotation starts a 30-second cooldown. Replacement can discard in-flight old-generation datagrams, which remain losses.
+客户端安全取得 `client-key.json` 后运行。多个引导节点可以重复传 `--connect`。引导节点和实际出口可以不同。
 
-Generation numbers increase within the authenticated session. The server keeps one highest admitted generation per path, rejecting replay or regression without an expanding history. Old-handler cleanup cannot remove its replacement. During a short all-path outage, session and record identity remain intact. If the server has expired its empty session or restarted, it rejects rejoin explicitly; the client then creates a fresh session ID and resets that epoch's flow/record state while retaining the local UDP listener. This is an explicit new epoch, not replay of already delivered records or reliable delivery across the outage.
+```sh
+braidpath nodes --connect 192.0.2.20:7443 --connection-key local/client-key.json --dir local/client
+braidpath mesh-status --connect 192.0.2.20:7443 --connection-key local/client-key.json --dir local/client
 
-Paired fixed-load observations, availability failures, port histories and unconditional latency must be reported before considering a default change. Multi-interface capacity, shared-bottleneck competition, long-running field behavior and deployment reachability remain separate acceptance gates. Automatic bottleneck detection, coupled congestion control, adaptive FEC and multi-erasure coding remain deferred.
+braidpath proxy-client --connect 192.0.2.20:7443 --connection-key local/client-key.json \
+  --dir local/client --exit a --exit b --game-exit a --tcp-forward a=127.0.0.1:9443 \
+  --stats-file local/proxy.json
 
-A measured drain restoration requires both receiver and local admission intervals of at least 500 ms and at least eight actual admitted symbols. A fresh disjoint sample lacking either admission floor does not hide a newer qualifying paired interval. The existing post-brake, unchanged-pace, continuous-backlog and young unused reply checks apply to that interval too. Before a complete post-brake interval exists, fresh cross-brake drainage can hold the first speculative step for at most the existing three-second horizon. No average packet size substitutes for actual admissions.
+braidpath mesh-client --connect 192.0.2.20:7443 --connection-key local/client-key.json \
+  --dir local/fixed --exit a --listen 127.0.0.1:7000 --tcp-listen 127.0.0.1:9444
+```
 
-An underfilled actual admission/allowance window may remain pending for up to 500 ms while otherwise eligible fresh evidence remains available, including while a growth monitor awaits settlement. With a currently qualified independent probe-service reference, a pending monitor retains the same unchanged-pace window within that bound even after actual use reaches 90%; meeting the exercise floor does not start a new pacing interval. Without that reference, an exercised ordinary window retains its original settlement behavior. Keeping the window does not allow growth before the monitor settles or before the original 90% actual-use requirement is met. Pressure, idle demand, stale evidence and generation or pace changes still settle the window.
+- 普通端口从 `--listen` 起递增，默认 1080。游戏端口从 `--game-listen` 起递增，默认 1090。也可使用 `--socks5 a=127.0.0.1:2080` 和 `--game-socks5 a=127.0.0.1:2090` 显式安排。客户端最多选择 8 个不同出口、16 个监听。代理入口必须绑定回环地址。
+- HTTP CONNECT 只支持 TCP。SOCKS5 支持无需本地认证的 CONNECT 和 UDP ASSOCIATE。UDP 关联绑定到控制连接和首个匹配的客户端端口，应用应保持控制连接打开。每个 UDP 数据报最多 4096 字节，不支持 SOCKS FRAG。
+- 域名在出口解析。出口只尝试已检查的解析地址，默认排除内网、回环、链路本地和保留地址等。只有明确授权内网访问时才启用 `--proxy-allow-private`。所有持有客户端凭据的用户享有相同的出口权限。按实际目标设置出口防火墙边界。
+- 入口失效时有机会通过存活路径继续使用同一连接。出口重启或丢失全部路径会终止原 TCP 连接，应用必须重连。不会改用另一个出口。启动期间或断网期间未接入的 UDP 可能丢失。
 
-In probe-guided recovery, current independently corroborated erasure uses the expected retained fraction for scheduling instead of the fourth-power penalty. This applies only while the existing covered-loss classification, qualified owned reference covering business pace, control observation, positive business progress and RTT are current within200ms. Unknown startup loss, missing/expired measurement and uncovered loss keep the original policy. Both multipliers remain0.25..1; weights remain4..2048. Statistics expose weight_erasure_corroborated. This changes relative service shares and creates no pacing or capacity credit.
+## 多网卡、限速与诊断
 
-On Unix, SIGTERM uses the same bounded runtime cleanup as SIGINT and emits the
-final statistics snapshot. Repair symbols retain the oldest contributing
-original ingress time in the encoder, even when many intervening small blocks
-evict the sender's bounded scheduling metadata. Flushing a block never renews
-its admission deadline.
+`--paths` 默认 4，范围 1–8，按出口、模式及 TCP/UDP 分别计算。只有 UDP 或只有 TCP 的固定转发只建所需连接。双用途代理会分别维护 TCP 和 UDP 连接。每个通过中继建立的连接占用一个动态端口和一条授权控制连接。为所有客户端、出口和模式预留足够的中继端口。端口租约随控制连接释放。
 
-
-## UDP message boundaries
-
-v0.3.0 defaults to at most 4,096 application bytes in either direction. The
-session request and response must agree on `braidpath-message-bytes`; absence
-means the legacy 1,000-byte limit. A client requesting a larger limit rejects a
-peer that omits or changes the echo. Session joins must use the same policy.
-No limit is inferred from a successful QUIC handshake alone.
-
-Messages up to 1,000 bytes retain their existing wire encoding. Larger messages
-use version-1 fragments with a message identity, total length and chunk index.
-The record flow's high bit identifies a fragment; the application flow ID is the
-remaining 31 bits. Each fragment has its own deduplication ID and at most 1,000
-payload bytes including its 11-byte fragment header (989 data bytes). Fragment
-originals and FEC repairs use the existing path MTU checks, total/group pacing,
-flow quota and queue budgets. Short tail fragments remain in the bulk lane and cannot spend small-message reservations. The outer transport does not depend on IP fragmentation; no reliable retry is added.
-A path whose transport allowance is too small for a queued symbol cannot admit
-that symbol; it waits for a suitable path within its original deadline.
-
-All fragments of one message inherit its original local ingress time. Receiver
-reassembly has at most 64 messages / 256 KiB of payload allocation per session
-direction, plus a bounded 8,192-ID completion window. Its deadline starts with
-the first fragment and is never refreshed by duplicates. It uses the negotiated
-sender queue lifetime (the smaller latency/queue limit in adaptive mode), with
-a 250 ms minimum for cross-path arrival skew. Complete messages are delivered
-immediately; reassembly does not create a sender admission extension. Missing,
-conflicting, expired or capacity-rejected fragments never produce a partial UDP
-message; late fragments cannot revive an expired message within the deduplication
-window. A process/session close releases all assemblies. These local bounds do
-not establish a cross-host deadline or guarantee UDP delivery during path startup,
-loss or migration.
-
-The `echo` and application-probe commands also accept up to 4,096 bytes; their default probe size remains 1,000. Packet-level coding counters describe fragments, while probe results describe whole application messages.
-
-Focused tests cover 1,200/1,472/4,096-byte messages, reordering, duplicates,
-missing fragments, invalid lengths, memory limits, original ingress deadlines,
-existing FEC framing within the minimum QUIC MTU allowance, and real loopback
-bidirectional echo after all configured paths are ready.
-
-## Traffic modes
-
-The unified `proxy-client` uses bidirectional native HTTP/3 streams for bulk
-TCP. Ordinary SOCKS5 listeners use reliable, ordered UDP streams per destination.
-Bulk ordinary UDP uses a separate bidirectional HTTP/3 request on each
-authenticated path. Its writer has room for one native record beyond the shared
-local storage limit. Both bodies share the path's QUIC connection, peer flow
-control, congestion control, and rate budgets. Both endpoints must negotiate
-the native UDP carrier during ordinary proxy admission.
-Game listeners (`--game-exit` or `--game-socks5`) use the deadline-bound DATAGRAM
-lane alongside bulk TCP. Each listener's mode selects its own aggregate session
-and relay leases, including when ordinary and Game listeners use the same exit.
-
-The `client` and `mesh-client` commands select the mixed policy with
-`--game-mode --native-return-stream` and a TCP-capable entry. Every path in a
-session negotiates the same version 2 policy. Bulk writers take receiver credit,
-pace each mixed path and reserve capacity for Game datagrams. Ordinary native
-paths estimate completion time using RTT, queued bytes and the path's service
-rate. STREAM payload acknowledgements and queue pressure guide the send window.
-
-Native receive admission preserves the process-wide byte budget and bounded channel. While a decoded record waits for byte credit or a channel slot, the client continues handling DATAGRAMs. Between response chunks it arbitrates another DATAGRAM read before resuming native decoding. This isolates application receive waiting without enlarging the budget or claiming independent transport capacity.
-
-QUIC retransmits lost packets on each native path. A bounded copy of a missing
-stream head can use a healthy sibling after evidence of a stalled flight.
-Stream offsets let the receiver discard duplicates and preserve byte order.
-
-Stream ACKs still use unreliable DATAGRAMs. A native flight with missing stream ACKs therefore keeps the existing backed-off, empty ACK-request probe. The request travels on the short DATAGRAM lane, without another copy of the native payload or a wait behind the native body. A new ACK releases retained bytes and receive-window credit as usual.
-
-`--game-mode` selects adaptive scheduling, automatic FEC and a 10 ms local UDP admission deadline. Reliable TCP uses an independent local admission budget of at least 80 ms, so a conservative initial allowance does not cause repeated local drops. Socket-read and queue size budgets remain unchanged. SOCKS UDP retains its socket-receive timestamp across event handling, staging and segmentation. Original packets and their protection copies share the UDP deadline through the per-path writer and Quinn admission. The writer serves control first, then Game originals, then Game copies, then ordinary data within the existing queue budget. Quinn checks the deadline under its connection lock before enqueueing. UDP originals prefer the earliest available route; three protection copies prefer unused eligible routes. Protection shares the operator limits and is bounded to the smaller of one quarter of the aggregate limit and 4 Mbps. It does not retransmit application UDP packets. Complete packets are delivered immediately; partial segmented messages retain bounded state for at least 250 ms so different network paths can recover a missing fragment. SOCKS UDP accepts whole packets within the negotiated message limit, with tunnel segmentation when needed; SOCKS FRAG requests remain unsupported.
-
-Game UDP association events have a bounded FIFO separate from TCP socket completions. Each mux turn handles up to eight Game events and still services normal socket completions. The event and staged-datagram slots share the existing datagram staging limit. The mux submits Game datagrams before retrying deferred native receives or scanning TCP streams. A second UDP FIFO takes one sixteenth of the existing sender-input slots. Up to four UDP inputs can precede the usual control, readiness and TCP arbitration. Fragment admission remains atomic. Game protection copies whose original was handed to a writer can wait for existing copy-rate credit until their original deadline and precede superseding TCP acknowledgment copies. Pacing, group limits, copy budgets and deadlines still apply.
-
-The Game client snapshots path membership before scheduling sends. When membership is busy, TCP segment sizing uses the last available limit for that turn. Packet admission still checks the current transport allowance and the original deadline. Standalone Game defaults to a 10 Mbit/s aggregate cap. Mixed Game with native TCP and other adaptive sessions default to automatic pacing. On macOS, configure the [dedicated Game LaunchAgent](install.md#macos-game-launchagent) for interactive scheduling.
-
-The Game sender returns to input selection between bulk drain steps when UDP
-input is ready. It also yields after a one-millisecond drain slice so the
-socket and path writers can run while bulk data stays writable.
-
-Game mode trades bandwidth and bulk shares for timely UDP. The low-level client's `--game-mode` flag conflicts with explicit codec and deadline overrides. Aggregate and group caps remain active. Automatic startup measures fresh delivery and can reduce short-upload performance. For latency-sensitive sessions that share the link with bulk transfers, start with explicit client and server ceilings sized to the link and check UDP delivery and tail latency under competing traffic. Use same-target paired measurements of delivery, loss, jitter and competing TCP traffic.
-
-Reliable Game TCP bulk uses its stream acknowledgments and retransmissions without proactive bulk parity. UDP retains its three protection copies, and short TCP/control records retain their separate protection policy.
-
-Game UDP protection copies become eligible at 1, 3 and 6 ms of the original ingress age, once the original has been handed to a path writer. These are earliest eligibility times; writer pressure can change the actual interval between accepted copies. Path diversity alone does not establish independent loss. All copies retain the original 10 ms expiration and the existing rate/credit limits. Late local ingress therefore leaves less protection time.
-
-Game return-path controllers use an added-delay target of at most 10 ms; this network feedback objective is separate from the local UDP admission deadline. Upload path-control targets retain their existing values. Rates still follow receiver delivery and congestion feedback, with the configured aggregate and group ceilings; the preset does not choose a network-specific bandwidth limit. Normal sessions and reassembly deadlines retain their existing values.
-
-Both Game directions qualify native recovery against fresh delivered service. Game pacers retain the normal two-millisecond earned-service window plus 6,000 bytes for a fragmented 4 KiB UDP packet. The packet reserve is additional storage, so it cannot consume the normal service window and stall rate discovery. Raising this storage bound does not refill tokens or change queues. TCP and large Game copies leave up to 6,000 bytes of this credit for original fragments and short protection copies. Native connection windows remain subject to the shared allowance below. A serviced timer/readiness turn also makes one ordinary input eligible, so a continuously ready control timer cannot starve TCP while UDP retains its separate priority lane.
-
-Non-`native_returning` Game DATAGRAM directions (standalone Game and uploads) also share a 4 Mbps initial business allowance. In mixed return sessions (`native_returning`), bulk TCP runs on QUIC STREAM under per-path native pacing, direction/group caps and QUIC backpressure, while DATAGRAM-only startup and shared reverse/forward guards do not cap the native return carrier so interactive short TCP replies and Game UDP are not stalled behind a 4 Mbps bulk startup ceiling. With actual data demand, cumulative receiver delivery qualifies growth of at most 25% per 200 ms observation interval. Delivery bytes use their matching receiver-clock interval; framing cost is estimated from actual admitted bytes and symbols, independently of later loss finalization. This is a startup ceiling, not a minimum sending rate: path congestion brakes, qualified shared-loss control, operator aggregate/group limits and earned-credit accounting still apply. Individual routes' native loss counters do not independently reduce this shared allowance. An idle interval or changed path generations restart measurement; short ACK/status traffic cannot qualify growth. UDP data demand can qualify growth as well as TCP data, so this initial allowance is not an ongoing UDP rate ceiling.
-
-Reliable-client uploads qualify an additional native recovery allowance from fresh receiver service spanning at least one RTT and 100 ms. The unmeasured upward trial is bounded to 25% above that delivery; short ACK bursts cannot qualify it. Restoration within an already measured congestion ceiling and the return-direction policy retain their existing behavior. Native readiness, group/aggregate caps and local deadlines still apply.
+- 重复 `--source-ip` 指定本地源 IP，或在 Linux 重复 `--interface` 绑定设备。两种方式互斥。绑定设备需要相应的系统权限。路径数至少覆盖所选网卡数。源地址所用 IP 族应与入口匹配。
+- `--rate-bps` 设置客户端发送总上限。重复 `--group-rate-bps 0:10000000` 指定按出现顺序从 0 开始编号的上行接口上限。服务端用 `--max-rate-bps` 控制发送总量。未指定时自动适应。最小配置为 8000 bit/s。限速按提交的载荷或转发数据计费，允许短突发。协议开销、确认和原生重传会使网卡流量更大。
+- 使用 `--stats-file` 原子更新最新 JSON，或用 `--stats-jsonl` 按 `--stats-interval-ms` 追加采样，默认间隔为 1000 毫秒。自行轮换日志。Unix 客户端可用 `--status-socket local/status.sock` 和 `braidpath client-status --socket local/status.sock` 实时查询。
+- 检查 `links[].traffic`、`session.paths`、`rtt_us`、`queue_us`、`loss`、`cwnd`、`tx_bytes`、`rx_bytes`、`protection_tx` 和 `rescued_bytes_tx`。估算损失和排队是调度输入，实际到达率要从两端应用记录计算。连接更新后路径计数重新开始。时间戳为 UTC Unix 毫秒。
+- `open_retries` 统计通过其他路径重试建连的次数。`last_stream_error` 记录最近一次入站流错误。`controller` 下的 `startup`、`baseline_us`、`delivered_bps` 和 `train_bps` 用于排查启动速度和窗口变化。样本不足时部分估计会为空。

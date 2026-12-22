@@ -77,7 +77,7 @@ try {
 using System;
 public class InstallerFixture {
     public static int Main(string[] args) {
-        if (args.Length == 1 && args[0] == "--version") Console.WriteLine("braidpath 0.1.0");
+        if (args.Length == 1 && args[0] == "--version") Console.WriteLine("braidpath 1.0.0");
         else if (args.Length == 1 && args[0] == "--exit") return 42;
         else foreach (string arg in args) Console.WriteLine(arg);
         return 0;

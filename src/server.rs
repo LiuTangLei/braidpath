@@ -1,0 +1,202 @@
+use crate::*;
+use crate::{
+    credentials::{Cluster, Identity},
+    mesh::Mesh,
+    path::{Budget, Path},
+    session::Session,
+    wire::{Hello, Id, Reply, Request},
+};
+use parking_lot::Mutex;
+use quinn::{Connection, SendStream};
+use serde_json::json;
+use std::{collections::HashMap, fs, sync::Weak};
+use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
+
+pub async fn standalone(args: cli::Server) -> Result<()> {
+    let identity = Identity {
+        cert: fs::read_to_string(args.cert)?,
+        key: fs::read_to_string(args.key)?,
+        token: credentials::token(&args.token_file)?,
+    };
+    run(args.services, identity, None).await
+}
+pub async fn mesh(args: cli::MeshServer) -> Result<()> {
+    mesh::Node::validate_id(&args.id)?;
+    let (cluster, identity, _lock) = Cluster::load(&args)?;
+    let state = Mesh::new(&args, cluster)?;
+    run(args.services, identity, Some(state)).await
+}
+
+struct Server {
+    services: Arc<cli::Services>,
+    mesh: Option<Arc<Mesh>>,
+    token: String,
+    sessions: Mutex<HashMap<Id, Weak<Session>>>,
+    budget: Arc<Budget>,
+    relay: Arc<relay::Traffic>,
+}
+fn matches(provided: &str, actual: &str) -> bool {
+    bool::from(provided.as_bytes().ct_eq(actual.as_bytes()))
+}
+async fn reply(mut tx: SendStream, value: Reply) -> Result<()> {
+    wire::send(&mut tx, &value).await?;
+    timeout(Duration::from_secs(4), tx.stopped()).await??;
+    Ok(())
+}
+impl Server {
+    fn report(&self) -> serde_json::Value {
+        let sessions: Vec<_> = self
+            .sessions
+            .lock()
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let paths: Vec<_> = sessions.iter().map(|s| s.status()).collect();
+        json!({"version":env!("CARGO_PKG_VERSION"),"unix_ms":status::now_ms(),
+            "node":self.mesh.as_ref().map(|m|&m.me),"sessions":paths,"relay":self.relay.report()})
+    }
+    fn attach(&self, group: Id, game: bool, conn: Connection) -> Result<Arc<Session>> {
+        let mut sessions = self.sessions.lock();
+        sessions.retain(|_, s| s.upgrade().is_some_and(|s| !s.stop.is_cancelled()));
+        let session = if let Some(session) = sessions.get(&group).and_then(Weak::upgrade) {
+            ensure!(session.game == game, "mixed session modes");
+            session
+        } else {
+            ensure!(sessions.len() < 128, "session limit");
+            let s = Session::new(
+                rand::random(),
+                game,
+                Some(self.services.clone()),
+                self.budget.clone(),
+            );
+            sessions.insert(group, Arc::downgrade(&s));
+            s
+        };
+        session.attach(Path::new(conn, 0, "incoming".into()))?;
+        Ok(session)
+    }
+    async fn accept(&self, conn: Connection) -> Result<()> {
+        if net::is_web(&conn) {
+            return timeout(Duration::from_secs(15), net::web(conn)).await?;
+        }
+        let (mut tx, mut rx) = timeout(Duration::from_secs(5), conn.accept_bi()).await??;
+        let Hello { secret, request } =
+            timeout(Duration::from_secs(5), wire::read(&mut rx, 4096)).await??;
+        let valid = match &request {
+            Request::Peer(_) => self
+                .mesh
+                .as_ref()
+                .is_some_and(|m| matches(&secret, &m.cluster.membership)),
+            _ => matches(&secret, &self.token),
+        };
+        if !valid {
+            return reply(tx, Reply::Denied).await;
+        }
+        if let Request::Attach { group, game } = request {
+            let session = self.attach(group, game, conn.clone())?;
+            wire::send(
+                &mut tx,
+                &Reply::Attached {
+                    epoch: session.epoch,
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+        let Some(mesh) = &self.mesh else {
+            return reply(tx, Reply::Denied).await;
+        };
+        match request {
+            Request::Directory | Request::Health => {
+                let health = matches!(request, Request::Health).then(|| {
+                    let sessions = self.sessions.lock().values().filter_map(Weak::upgrade).collect::<Vec<_>>();
+                    json!({"version":env!("CARGO_PKG_VERSION"),"unix_ms":status::now_ms(),
+                        "sessions":sessions.len(),"paths":sessions.iter().map(|s|s.paths.0.read().len()).sum::<usize>(),
+                        "streams":sessions.iter().map(|s|s.streams.lock().len()).sum::<usize>(),
+                        "udp_flows":sessions.iter().map(|s|s.dgrams.len()).sum::<usize>(),"relay":self.relay.report()})
+                });
+                reply(
+                    tx,
+                    Reply::Members {
+                        nodes: mesh.nodes(),
+                        health,
+                    },
+                )
+                .await
+            }
+            Request::Peer(node) => {
+                mesh.update(node, true)?;
+                reply(
+                    tx,
+                    Reply::Members {
+                        nodes: mesh.nodes(),
+                        health: None,
+                    },
+                )
+                .await
+            }
+            Request::Lease { exit } => {
+                let Some(node) = mesh
+                    .nodes()
+                    .into_iter()
+                    .find(|n| n.id == exit && n.id != mesh.me.id)
+                else {
+                    return reply(tx, Reply::Denied).await;
+                };
+                let socket = relay::lease(self.services.listen, mesh.ports)?;
+                wire::send(&mut tx, &Reply::Leased(socket.local_addr()?.port())).await?;
+                let source = conn.remote_address().ip().to_canonical();
+                let dest = node
+                    .addresses()
+                    .find(|a| a.is_ipv4() == source.is_ipv4())
+                    .unwrap_or(node.address);
+                tokio::select! {
+                    _ = conn.closed() => Ok(()),
+                    r = relay::forward(socket, dest, vec![source], self.budget.clone(), self.relay.clone(), 1) => r,
+                }
+            }
+            Request::Attach { .. } => unreachable!(),
+        }
+    }
+}
+
+async fn run(config: cli::Services, id: Identity, mesh: Option<Arc<Mesh>>) -> Result<()> {
+    ensure!(
+        mesh.is_some() || config.target.is_some() || config.tcp_target.is_some() || config.proxy,
+        "exit has no service"
+    );
+    let endpoint = net::server(config.listen, &id)?;
+    let state = Arc::new(Server {
+        budget: Budget::new(config.max_rate_bps, vec![]),
+        services: Arc::new(config),
+        mesh,
+        token: id.token,
+        sessions: Mutex::default(),
+        relay: Arc::default(),
+    });
+    let s = state.clone();
+    status::start(&state.services.stats, None, Arc::new(move || s.report()))?;
+    if let Some(m) = &state.mesh {
+        tokio::spawn(m.clone().maintain());
+    }
+    eprintln!("listening on {}", endpoint.local_addr()?);
+    let limit = Arc::new(Semaphore::new(256));
+    while let Some(incoming) = endpoint.accept().await {
+        let Ok(permit) = limit.clone().try_acquire_owned() else {
+            incoming.refuse();
+            continue;
+        };
+        let s = state.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Ok(Ok(conn)) = timeout(Duration::from_secs(6), incoming).await
+                && let Err(e) = s.accept(conn.clone()).await
+            {
+                conn.close(1u32.into(), b"request failed");
+                eprintln!("session refused: {e}");
+            }
+        });
+    }
+    Ok(())
+}

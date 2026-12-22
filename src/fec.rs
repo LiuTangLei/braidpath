@@ -1,378 +1,258 @@
-//! Systematic XOR erasure coding: k original packets plus one repair packet.
-//!
-//! Original packets leave immediately. A caller-driven deadline flushes a partial
-//! block; callers must invoke `flush_due` from a timer even when there is no input.
-//! Every packet has a coded u16 length, allowing recovery of unequal payloads.
-//! This is a baseline codec, not the final adaptive/sliding-window FEC algorithm.
+//! Systematic short erasure blocks. Originals carry no block-size commitment
+//! so a sender can close early on a timer. P is the XOR, Q uses distinct
+//! coefficients over GF(256) with polynomial 0x11d.
+use bytes::{BufMut, Bytes, BytesMut};
+use std::collections::BTreeMap;
 
-use std::{
-    fmt,
-    time::{Duration, Instant},
-};
+pub const PART: usize = 1080;
+pub const HEADER: usize = 11;
+const MAX: usize = 12;
+const LIMIT: usize = PART + 20;
+const WINDOW: u64 = 512;
 
-mod dual;
-pub use dual::DualEncoder;
-
-pub const MAX_PAYLOAD: usize = crate::runtime::MAX_STREAM_PAYLOAD + 12;
-pub const MAX_DATA_SHARDS: usize = 32;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Error {
-    InvalidConfig,
-    PayloadTooLarge,
-    InvalidShard,
-    WrongBlock,
-    ConflictingShard,
-    BlockIdExhausted,
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
+fn mul(mut x: u8, mut y: u8) -> u8 {
+    let mut out = 0;
+    while y != 0 {
+        if y & 1 != 0 {
+            out ^= x;
+        }
+        x = (x << 1) ^ if x & 128 != 0 { 0x1d } else { 0 };
+        y >>= 1;
     }
+    out
 }
-
-impl std::error::Error for Error {}
-
-/// Internal representation only. Do not deserialize untrusted network data into
-/// shards until the network layer authenticates the complete metadata and bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Shard {
-    Data {
-        block: u64,
-        index: u8,
-        payload: Vec<u8>,
-    },
-    Repair {
-        block: u64,
-        count: u8,
-        coded: Vec<u8>,
-    },
-    /// Independent weighted parity; meaningful only in an explicitly negotiated session.
-    RepairQ {
-        block: u64,
-        count: u8,
-        coded: Vec<u8>,
-    },
+fn inverse(x: u8) -> u8 {
+    debug_assert_ne!(x, 0);
+    let mut y = x;
+    for _ in 0..6 {
+        y = mul(mul(y, y), x);
+    }
+    mul(y, y)
 }
-
-impl Shard {
-    pub fn block(&self) -> u64 {
-        match self {
-            Self::Data { block, .. } | Self::Repair { block, .. } | Self::RepairQ { block, .. } => {
-                *block
-            }
+fn combine(out: &mut Vec<u8>, bytes: &[u8], weight: u8) {
+    if bytes.len() > out.len() {
+        out.resize(bytes.len(), 0);
+    }
+    if weight == 1 {
+        for (d, s) in out.iter_mut().zip(bytes) {
+            *d ^= *s;
+        }
+    } else {
+        for (d, s) in out.iter_mut().zip(bytes) {
+            *d ^= mul(*s, weight);
         }
     }
 }
-
-fn xor_payload(target: &mut Vec<u8>, payload: &[u8]) {
-    target.resize(target.len().max(payload.len() + 2), 0);
-    for (dst, src) in target[..2]
-        .iter_mut()
-        .zip((payload.len() as u16).to_be_bytes())
-    {
-        *dst ^= src;
-    }
-    for (dst, src) in target[2..].iter_mut().zip(payload) {
-        *dst ^= src;
-    }
+pub fn header(group: u64, index: u8, count: u8, len: usize) -> BytesMut {
+    let mut data = BytesMut::with_capacity(HEADER + len);
+    data.put_u8(1);
+    data.put_u64(group);
+    data.put_u8(index);
+    data.put_u8(count);
+    data
 }
-
+#[derive(Default)]
 pub struct Encoder {
-    k: u8,
-    max_age: Duration,
-    block: u64,
-    count: u8,
-    started: Option<Instant>,
-    parity: Vec<u8>,
+    pub group: u64,
+    pub used: u8,
+    p: Vec<u8>,
+    q: Vec<u8>,
 }
-
 impl Encoder {
-    pub fn new(k: u8, max_age: Duration) -> Result<Self, Error> {
-        if k == 0 || usize::from(k) > MAX_DATA_SHARDS || max_age.is_zero() {
-            return Err(Error::InvalidConfig);
+    pub fn push(&mut self, body: &[u8], strength: u8) {
+        if strength > 0 {
+            combine(&mut self.p, body, 1);
         }
-        Ok(Self {
-            k,
-            max_age,
-            block: 0,
-            count: 0,
-            started: None,
-            parity: Vec::new(),
-        })
+        if strength > 1 {
+            combine(&mut self.q, body, self.used + 1);
+        }
+        self.used += 1;
     }
-
-    /// Returns original data immediately, plus any full/expired-block repair.
-    /// `now` must come from the same monotonically advancing clock as flush calls.
-    pub fn push(&mut self, payload: &[u8], now: Instant) -> Result<Vec<Shard>, Error> {
-        if payload.len() > MAX_PAYLOAD {
-            return Err(Error::PayloadTooLarge);
+    pub fn close(&mut self, emit: impl FnMut(Bytes)) {
+        if self.used == 0 {
+            return;
         }
-        // Reserve the final identifier so completing a block cannot wrap IDs.
-        if self.block == u64::MAX {
-            return Err(Error::BlockIdExhausted);
-        }
-        let mut out: Vec<_> = self.flush_due(now).into_iter().collect();
-        if self.block == u64::MAX {
-            return Err(Error::BlockIdExhausted);
-        }
-        self.started.get_or_insert(now);
-        out.push(Shard::Data {
-            block: self.block,
-            index: self.count,
-            payload: payload.to_vec(),
-        });
-        xor_payload(&mut self.parity, payload);
-        self.count += 1;
-        if self.count == self.k {
-            out.extend(self.flush());
-        }
-        Ok(out)
-    }
-
-    pub(crate) fn has_pending_repair(&self) -> bool {
-        self.started.is_some()
-    }
-
-    pub fn flush_due(&mut self, now: Instant) -> Option<Shard> {
-        if self
-            .started
-            .is_some_and(|start| now.saturating_duration_since(start) >= self.max_age)
-        {
-            self.flush()
-        } else {
-            None
-        }
-    }
-
-    /// Call on end-of-input as well as on the timer. A short block still costs a
-    /// whole repair symbol: configured k does not impose a wire-overhead budget.
-    pub fn flush(&mut self) -> Option<Shard> {
-        if self.count == 0 {
-            return None;
-        }
-        let repair = Shard::Repair {
-            block: self.block,
-            count: self.count,
-            coded: std::mem::take(&mut self.parity),
-        };
-        self.block += 1;
-        self.count = 0;
-        self.started = None;
-        Some(repair)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Delivery {
-    pub block: u64,
-    pub index: u8,
-    pub payload: Vec<u8>,
-    pub recovered: bool,
-}
-
-/// Bounded state for one block. The future session layer must bound and expire
-/// its collection of decoders and suppress replay of already-retired blocks.
-/// Delivery is unordered; reliable stream reassembly belongs to the session.
-pub struct Decoder {
-    block: u64,
-    data: Vec<Option<Vec<u8>>>,
-    repair: Option<(u8, Vec<u8>)>,
-    repair_q: Option<(u8, Vec<u8>)>,
-}
-
-impl Decoder {
-    /// Owned decoder/vector capacities. BTree bookkeeping and transient output
-    /// records are separately bounded by the receive window and record limit.
-    pub(crate) fn retained_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
-            + self.data.capacity() * std::mem::size_of::<Option<Vec<u8>>>()
-            + self.data.iter().flatten().map(Vec::capacity).sum::<usize>()
-            + self
-                .repair
-                .iter()
-                .chain(self.repair_q.iter())
-                .map(|(_, v)| v.capacity())
-                .sum::<usize>()
-    }
-    pub fn new(block: u64) -> Self {
-        Self {
-            block,
-            data: vec![None; MAX_DATA_SHARDS],
-            repair: None,
-            repair_q: None,
-        }
-    }
-
-    /// Observation only; accepting an identical already-held symbol emits no delivery.
-    pub(crate) fn is_duplicate(&self, shard: &Shard) -> bool {
-        match shard {
-            Shard::Data { index, payload, .. } => self
-                .data
-                .get(usize::from(*index))
-                .is_some_and(|p| p.as_ref() == Some(payload)),
-            Shard::Repair { count, coded, .. } => self
-                .repair
-                .as_ref()
-                .is_some_and(|p| p.0 == *count && p.1 == *coded),
-            Shard::RepairQ { count, coded, .. } => self
-                .repair_q
-                .as_ref()
-                .is_some_and(|p| p.0 == *count && p.1 == *coded),
-        }
-    }
-
-    /// Each original/recovered packet is returned once during this block's life.
-    pub fn receive(&mut self, shard: Shard) -> Result<Vec<Delivery>, Error> {
-        if shard.block() != self.block {
-            return Err(Error::WrongBlock);
-        }
-        let mut out = Vec::new();
-        match shard {
-            Shard::Data { index, payload, .. } => {
-                let index = usize::from(index);
-                if index >= MAX_DATA_SHARDS
-                    || payload.len() > MAX_PAYLOAD
-                    || self
-                        .repair
-                        .iter()
-                        .chain(self.repair_q.iter())
-                        .any(|(count, coded)| {
-                            index >= usize::from(*count) || payload.len() + 2 > coded.len()
-                        })
-                {
-                    return Err(Error::InvalidShard);
+        [(&self.p, MAX), (&self.q, MAX + 1)]
+            .into_iter()
+            .filter_map(|(v, index)| {
+                if v.is_empty() || (index > MAX && self.used == 1) {
+                    return None;
                 }
-                if let Some(existing) = &self.data[index] {
-                    return if existing == &payload {
-                        Ok(out)
-                    } else {
-                        Err(Error::ConflictingShard)
-                    };
-                }
-                self.data[index] = Some(payload.clone());
-                out.push(Delivery {
-                    block: self.block,
-                    index: index as u8,
-                    payload,
-                    recovered: false,
-                });
-            }
-            Shard::Repair { count, coded, .. } => {
-                self.insert_repair(false, count, coded)?;
-            }
-            Shard::RepairQ { count, coded, .. } => self.insert_repair(true, count, coded)?,
-        }
-        self.recover(&mut out)?;
-        Ok(out)
-    }
-
-    fn insert_repair(&mut self, q: bool, count: u8, coded: Vec<u8>) -> Result<(), Error> {
-        if count == 0
-            || usize::from(count) > MAX_DATA_SHARDS
-            || !(2..=MAX_PAYLOAD + 2).contains(&coded.len())
-            || self.data.iter().enumerate().any(|(i, value)| {
-                value
-                    .as_ref()
-                    .is_some_and(|p| i >= usize::from(count) || p.len() + 2 > coded.len())
+                let mut frame = header(self.group, index as u8, self.used, v.len());
+                frame.extend_from_slice(v);
+                Some(frame.freeze())
             })
-        {
-            return Err(Error::InvalidShard);
-        }
-        let (slot, other) = if q {
-            (&mut self.repair_q, &self.repair)
-        } else {
-            (&mut self.repair, &self.repair_q)
-        };
-        if other
-            .as_ref()
-            .is_some_and(|(n, bytes)| *n != count || bytes.len() != coded.len())
-        {
-            return Err(Error::ConflictingShard);
-        }
-        if let Some(existing) = slot {
-            return if existing == &(count, coded) {
-                Ok(())
-            } else {
-                Err(Error::ConflictingShard)
-            };
-        }
-        *slot = Some((count, coded));
-        Ok(())
+            .for_each(emit);
+        self.group += 1;
+        self.used = 0;
+        self.p.clear();
+        self.q.clear();
     }
+}
 
-    fn recover(&mut self, out: &mut Vec<Delivery>) -> Result<(), Error> {
-        let Some((count, _)) = self.repair.as_ref().or(self.repair_q.as_ref()) else {
-            return Ok(());
-        };
-        let count = usize::from(*count);
-        let missing: Vec<_> = (0..count).filter(|i| self.data[*i].is_none()).collect();
-        if missing.is_empty()
-            || missing.len() > 2
-            || (missing.len() == 2 && (self.repair.is_none() || self.repair_q.is_none()))
-        {
-            return Ok(());
+#[derive(Default)]
+struct Block {
+    seen: u16,
+    count: usize,
+    data: [Option<Bytes>; MAX],
+    p: Option<Bytes>,
+    q: Option<Bytes>,
+}
+impl Block {
+    fn recover(&mut self, mut emit: impl FnMut(Bytes, bool)) {
+        if self.count == 0 {
+            return;
         }
-        let residue = |repair: &(u8, Vec<u8>), weighted: bool| {
-            let mut bytes = repair.1.clone();
-            for (i, data) in self.data[..count].iter().enumerate() {
+        let mask = (1u16 << self.count) - 1;
+        let missing = mask & !self.seen;
+        let n = missing.count_ones() as usize;
+        if n > usize::from(self.p.is_some()) + usize::from(self.q.is_some()) {
+            return;
+        }
+        if n > 0 {
+            let i = missing.trailing_zeros() as usize;
+            let j = (15 - missing.leading_zeros()) as usize;
+            let mut p = self.p.as_deref().unwrap_or_default().to_vec();
+            let mut q = self.q.as_deref().unwrap_or_default().to_vec();
+            for (k, data) in self.data[..self.count].iter().enumerate() {
                 if let Some(data) = data {
-                    if weighted {
-                        dual::weighted_xor_payload(&mut bytes, data, (i + 1) as u8);
-                    } else {
-                        xor_payload(&mut bytes, data);
+                    if self.p.is_some() {
+                        combine(&mut p, data, 1);
+                    }
+                    if self.q.is_some() {
+                        combine(&mut q, data, k as u8 + 1);
                     }
                 }
             }
-            bytes
-        };
-        let reconstructed = if missing.len() == 1 {
-            let bytes = if let Some(p) = &self.repair {
-                residue(p, false)
+            if n == 1 {
+                if self.p.is_none() {
+                    combine(&mut p, &q, inverse(i as u8 + 1));
+                }
+                emit(p.into(), true);
             } else {
-                let mut bytes = residue(self.repair_q.as_ref().expect("available parity"), true);
-                let inverse = dual::inverse((missing[0] + 1) as u8);
-                for byte in &mut bytes {
-                    *byte = dual::mul(*byte, inverse);
-                }
-                bytes
-            };
-            vec![(missing[0], bytes)]
-        } else {
-            let p = residue(self.repair.as_ref().expect("P parity"), false);
-            let q = residue(self.repair_q.as_ref().expect("Q parity"), true);
-            let a = (missing[0] + 1) as u8;
-            let b = (missing[1] + 1) as u8;
-            let divisor = dual::inverse(a ^ b);
-            let first: Vec<_> = p
-                .iter()
-                .zip(&q)
-                .map(|(p, q)| dual::mul(*q ^ dual::mul(b, *p), divisor))
-                .collect();
-            let second = p.iter().zip(&first).map(|(p, x)| p ^ x).collect();
-            vec![(missing[0], first), (missing[1], second)]
-        };
-        // Validate every decoded length/padding before committing either missing symbol.
-        let decoded = reconstructed
-            .into_iter()
-            .map(|(index, bytes)| {
-                let len = usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
-                if len + 2 > bytes.len() || bytes[len + 2..].iter().any(|b| *b != 0) {
-                    return Err(Error::InvalidShard);
-                }
-                Ok((index, bytes[2..len + 2].to_vec()))
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        for (index, payload) in decoded {
-            self.data[index] = Some(payload.clone());
-            out.push(Delivery {
-                block: self.block,
-                index: index as u8,
-                payload,
-                recovered: true,
-            });
+                let (a, b) = (i as u8 + 1, j as u8 + 1);
+                // p = x+y; q = a*x+b*y
+                combine(&mut q, &p, b);
+                let mut x = Vec::new();
+                combine(&mut x, &q, inverse(a ^ b));
+                combine(&mut p, &x, 1);
+                emit(x.into(), true);
+                emit(p.into(), true);
+            }
         }
-        Ok(())
+        self.seen = mask;
+        self.data.fill(None);
+        self.p = None;
+        self.q = None;
+    }
+}
+
+#[derive(Default)]
+pub struct Decoder {
+    high: u64,
+    blocks: BTreeMap<u64, Block>,
+}
+impl Decoder {
+    pub fn receive(&mut self, data: Bytes, mut emit: impl FnMut(Bytes, bool)) {
+        if data.len() <= HEADER || data.len() > HEADER + LIMIT || data[0] != 1 {
+            return;
+        }
+        let id = u64::from_be_bytes(data[1..9].try_into().unwrap());
+        let index = data[9] as usize;
+        let count = data[10] as usize;
+        if id < self.high.saturating_sub(WINDOW - 1)
+            || index > MAX + 1
+            || count > MAX
+            || (index < MAX) != (count == 0)
+        {
+            return;
+        }
+        if id > self.high {
+            self.high = id;
+            let low = id.saturating_sub(WINDOW - 1);
+            while self
+                .blocks
+                .first_key_value()
+                .is_some_and(|(&id, _)| id < low)
+            {
+                self.blocks.pop_first();
+            }
+        }
+        let b = self.blocks.entry(id).or_default();
+        let body = data.slice(HEADER..);
+        if index < MAX {
+            if b.seen & (1 << index) != 0 || (b.count != 0 && index >= b.count) {
+                return;
+            }
+            b.seen |= 1 << index;
+            b.data[index] = Some(body.clone());
+            emit(body, false);
+        } else {
+            if (b.count != 0 && b.count != count) || b.seen >> count != 0 {
+                return;
+            }
+            b.count = count;
+            if index == MAX {
+                b.p = Some(body);
+            } else {
+                b.q = Some(body);
+            }
+        }
+        b.recover(emit);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn block(k: usize) -> Vec<Bytes> {
+        let mut enc = Encoder::default();
+        let mut frames = Vec::new();
+        for i in 0..k {
+            let mut f = header(0, i as u8, 0, i + 3);
+            f.put_u8(i as u8);
+            f.put_bytes((i + 3) as u8, i + 2);
+            enc.push(&f[HEADER..], 2);
+            frames.push(f.freeze());
+        }
+        enc.close(|r| frames.push(r));
+        frames
+    }
+
+    #[test]
+    fn all_pairs_including_parity_reorder_duplicate_short_tail() {
+        for k in 2..=MAX {
+            let frames = block(k);
+            for x in 0..frames.len() {
+                for y in 0..x {
+                    let mut dec = Decoder::default();
+                    let mut seen = vec![false; k];
+                    for (index, f) in frames.iter().enumerate().rev() {
+                        if index == x || index == y {
+                            continue;
+                        }
+                        for _ in 0..2 {
+                            dec.receive(f.clone(), |bytes, _| {
+                                let i = bytes[0] as usize;
+                                assert!(!seen[i]);
+                                seen[i] = true;
+                                assert_eq!(&bytes[..i + 3], &frames[i][HEADER..]);
+                            });
+                        }
+                    }
+                    assert!(seen.into_iter().all(|v| v));
+                }
+            }
+        }
+    }
+    #[test]
+    fn three_missing_do_not_invent_data_or_delay_survivors() {
+        let frames = block(5);
+        let mut dec = Decoder::default();
+        let mut out = Vec::new();
+        for f in &frames[3..] {
+            dec.receive(f.clone(), |b, r| out.push((b[0], r)));
+        }
+        assert_eq!(out, vec![(3, false), (4, false)]);
     }
 }

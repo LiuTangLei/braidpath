@@ -7,11 +7,6 @@ on:
 permissions:
   contents: read
 jobs:
-  bench:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: python3 -m unittest discover -s bench -p 'test_*.py'
   rust:
     # Real socket/disk fixtures retain their own concurrency. Run unrelated
     # cases serially so they do not compete for each other's timing budgets.
@@ -30,19 +25,11 @@ jobs:
       - run: cargo +stable check --all-targets --locked --features quinn/log
       - run: cargo +stable clippy --all-targets --locked -- -D warnings
       - run: cargo +stable test --all-targets --locked
-      - uses: actions/upload-artifact@v4
-        if: failure()
+      - uses: actions/setup-python@v5
         with:
-          name: socket-failure-${{ matrix.os }}
-          retention-days: 5
-          path: |
-            local/test-failures/**/fixture.log
-            local/test-failures/**/client.log
-            local/test-failures/**/server.log
-            local/test-failures/**/relay*.log
-            local/test-failures/**/client.jsonl
-            local/test-failures/**/server.jsonl
-      - run: cargo +stable run --locked --example loss_recovery
+          python-version: '3.12'
+      - run: cargo +stable build --release --locked
+      - run: python -m unittest discover -s bench -v
   msrv:
     env:
       RUST_TEST_THREADS: 1

@@ -1,23 +1,25 @@
 [package]
 name = "braidpath"
-version = "0.7.7"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Experimental FEC-assisted multipath transport over HTTP/3 datagrams"
+description = "Adaptive multipath transport for TCP and UDP"
 license = "Apache-2.0"
 repository = "https://github.com/LiuTangLei/braidpath"
-readme = "README.md"
 publish = false
 
 [dependencies]
 anyhow = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
-fs2 = "0.4.3"
-h3 = { version = "=0.0.8", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
-h3-quinn = "=0.0.10"
+fs2 = "0.4"
+futures-util = "0.3"
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
 http = "1"
+parking_lot = "0.12"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn-proto = { version = "0.11", default-features = false }
 rand = "0.9"
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
@@ -27,40 +29,12 @@ serde_json = "1"
 socket2 = { version = "0.6", features = ["all"] }
 subtle = "2"
 tempfile = "3"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
-tracing = "0.1"
-tracing-appender = "0.2.5"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 
-[patch.crates-io]
-# Read available ordered QUIC chunks in batches at the HTTP/3 boundary.
-h3-quinn = { path = "vendor/h3-quinn" }
-# Bound stream fragments by unread extent and coalesce mixed-size contiguous data.
-quinn-proto = { path = "vendor/quinn-proto" }
-# Lock-free connection hints and DATAGRAM admission wakeups.
-quinn = { path = "vendor/quinn" }
-
-[target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", default-features = false, features = ["resource"] }
-rustix = { version = "1", features = ["fs"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.31", default-features = false, features = ["net", "uio"] }
-rustix = { version = "1", features = ["net"] }
-
-[target.'cfg(all(target_os = "linux", target_env = "musl", target_pointer_width = "64"))'.dependencies]
-mimalloc = "0.1.52"
-
-[dev-dependencies]
-assert_matches = "1"
-tokio = { version = "1", features = ["test-util"] }
-
-# Optimize across the stream, HTTP/3 and QUIC crates in release builds.
 [profile.release]
 lto = "thin"
+strip = "debuginfo"
 
-# Socket integration tests launch the test-profile executable at fixed packet
-# rates and deadlines. Keep debug assertions, but avoid interpreting unoptimized
-# codec/packet-trace overhead on small CI runners as network packet loss.
 [profile.test]
 opt-level = 1

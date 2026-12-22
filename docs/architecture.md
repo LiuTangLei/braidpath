@@ -1,203 +1,57 @@
-# Architecture and feasibility
+# BraidPath 1.0 传输设计
 
-This document defines the implementation direction and its acceptance gates. The experimental implementations are described in the [runtime guide](runtime.md) and [proxy operation guide](mesh.md); the broader design below still includes future work. See the [README](../README.md) for current capabilities and the [roadmap](roadmap.md) for dependencies.
+[运行指南](runtime.md) · [测试方法](validation.md)
 
-Distributed mode implements a leaderless server directory and leased opaque
-entrances. Every server can be an exit; session state lives only at the client
-and its selected exit. See [distributed servers](mesh.md) for implemented
-behavior, trust boundaries and limits.
+## 一条连接的路径
 
-## Implemented v0.5.0 TCP profile
+应用选择本地监听端口，由端口决定目标出口和模式。固定转发的目的地址由出口配置。代理转发的目的地址由应用提供，出口负责解析和授权。一个应用 TCP 连接在出口只建立一个目标套接字。多个入口可同时承载这条连接的不同字节范围。
 
-The TCP proxy combines the existing leaderless mesh control plane with the
-aggregate DATAGRAM data plane. One SOCKS5 listener selects one exit; one
-application TCP connection opens one target TCP socket there. Multiple encrypted
-paths carry that byte stream under one aggregate session, without creating
-parallel target connections. Mesh membership, certificate/token authentication,
-destination authorization and UDP association handling remain control boundaries.
+```mermaid
+flowchart LR
+    App[本地应用] --> Client[客户端监听端口]
+    Client --> T[TCP 会话]
+    Client --> D[UDP 会话]
+    T --> A[直达路径]
+    T --> B[中继路径]
+    D --> A
+    D --> B
+    A --> Exit[指定出口]
+    B --> Exit
+    Exit --> Destination[目标服务]
+```
 
-The reliable stream engine uses byte-offset SACK, cumulative acknowledgments,
-receiver credit and explicit FIN/reset. Fine-grained repair can move to a healthy
-path, and automatic FEC shares the aggregate scheduler and rate budget with
-original records. QUIC handles security and per-path congestion control; it does
-not retransmit DATAGRAM payload. Ordered delivery and repair remain above the
-paths rather than inside reliable per-path QUIC payload streams.
+每个出口、模式和业务类型各用独立会话。每条路径由本机上行和远端入口组成，持有独立的 QUIC 连接及拥塞窗口。长流量占满 TCP 的 QUIC 窗口时，UDP 仍能单独发包。各会话共享本地配置的发送预算，仍可能竞争物理链路。
 
-TCP uses ALPN `braidpath-stream/2` and capability `proxy-stream-v2`, requiring a
-coordinated client/server upgrade. Native SOCKS UDP retains `braidpath-proxy/1`
-without FEC; the existing fixed-target UDP tunnel remains a distinct service.
-The former TCP record-RPC profile is replaced, with no transport-selection knob.
-Implementation correctness, WAN stability and single-connection multipath gain
-are independent acceptance gates. The profile remains experimental.
+## 连接、身份和恢复
 
-## 1. Feasibility boundary
+- 使用上游 Quinn 和 rustls。客户端按信任证书和名称验证服务端。业务连接使用 ALPN `braidpath/1`，HTTP/3 使用单独的 `h3`，只提供 GET 根页面。
+- 每条业务路径先完成身份校验。独立模式使用令牌文件。集群模式区分客户端凭据与成员凭据。成员共享签发能力，必须互相信任。中继租约需要已认证的控制连接，每次租约限定来源 IP 和目的成员。内层连接仍验证最终出口。
+- 首个控制流发送长度受限的 JSON。其后的可靠数据流携带类型、流标识和偏移量。无序数据报携带消息标识、流标识和分片信息。1.0 只接受自己的协议及文件结构。
+- 可达成员每隔 5 秒交换目录。直接联系过的节点才进入活跃成员表。客户端评估多条候选入口，地址族匹配时并行尝试，保留成功的连接。
+- 会话组由客户端随机生成，出口分配实例标识。同组其他路径可以接管未确认的数据。全部路径消失后重新生成会话组，固定 UDP 入口保留本地端口，建立新的映射。原有 TCP 与 SOCKS 控制连接要重建。
 
-The topology is implementable: independently reachable client–entrance paths can carry symbols belonging to one endpoint session, and nearby relays can forward those paths to one client-selected exit. The expected latency and capacity gains remain workload- and network-dependent.
+## 带宽与排队
 
-| Constraint | Consequence |
-| --- | --- |
-| Several entrances share the client's access link | No capacity multiplication at that bottleneck |
-| Relay backhauls converge on one server uplink | Server/backhaul capacity bounds aggregate goodput |
-| Correlated loss removes several symbols in a block | One XOR parity symbol is insufficient |
-| Repair arrives after the application's deadline | Recovery may succeed without improving useful delivery |
-| Redundancy competes with originals on a congested link | More FEC can increase delay and reduce goodput |
-| Different path RTTs create reordered arrivals | A byte stream still waits for missing earlier bytes |
+两个方向各自按收到的 QUIC 确认调整发送窗口。启动时按已确认的字节增加窗口，监测短时间内的往返耗时变化。对同一批发出的包，如果多次收到分开的确认，就利用确认间隔估计瓶颈速率，在接近估算带宽时提前减缓增长。持续排队、显式拥塞信号和持续丢包会触发收缩。平稳传输时使用滚动的往返耗时基线和近期交付速率调节增长。空闲期间不会按时间持续扩大窗口。
 
-For independent original/repair symbol erasures with probability `p`, a full XOR `k+1` block leaves a particular original unrecovered with probability `p × [1 − (1 − p)^k]`. This is an analytical model, not a performance result. Correlated loss, packet packing, variable sizes, and deadlines invalidate its simplifying assumptions.
+发送端每 50 毫秒更新分路径估计，综合传播耗时、排队、损失、近期速率和已分配的在途字节选择路径。大块数据按预计到达时间分配。交互报文优先用能更早到达的可用路径。相同瓶颈上的多条逻辑路径可能同时探测带宽，建议用上行或总量限制约束共享资源。
 
-## 2. Engineering baseline: encrypted unreliable paths
+总量和上行限速按发送前的字节预算结算。限制只作用于配置所在的一端。加密、底层重传、握手和控制开销会占用额外带宽。设置了显式上限的 UDP 消息会先为全部原始分片一起预留预算，保护包只用剩余预算。
 
-For the first engineering baseline, use **one end-to-end QUIC connection per active interface–entrance pair**, carrying application data and repair symbols in DATAGRAM frames. Quinn is the candidate Rust runtime. This requires neither kernel multipath support nor a Multipath QUIC extension. The QUIC-specific choices below describe this baseline, not mandatory internals of the aggregate core or a finalized deployment profile.
+## TCP 与有序 UDP
 
-QUIC DATAGRAM preserves unreliable delivery while sharing QUIC's security and congestion control. Its data is not automatically retransmitted. Small reliable streams carry session setup and infrequent control operations; bulk payload and time-sensitive receipt reports remain datagrams. These are protocol capabilities, not a claim that FEC defeats congestion. [RFC 9221, sections 5–6](https://www.rfc-editor.org/rfc/rfc9221.html#section-5)
+1. 建立流时捎带已经可读的少量数据。服务端先连接目标，连接成功后返回确认。目标也可先发数据。首个确认未及时返回时，可通过另一条路径提交相同的建连序号。出口只连接和写入一次，其他请求等待同一次操作的结果。每个会话按序号保留最近 4096 个位置，拒绝已完成或过旧的重复请求。此机制只覆盖同一会话内的重试。
+2. 两个方向独立读写。默认每块最多 64 KiB，使用一条原生 QUIC 双向流发送数据和接收回执。小请求和回执优先。避免在同一个原生流里串联所有应用连接。
+3. 接收端按偏移量去重，按序写入。允许每条流提前确认最多 32 个已分配内存的乱序块，整个会话最多为此占用 32 MiB。接收队列总数据预算为 96 MiB，给尚未补齐的缺口保留空间。发送端在途数据预算为 64 MiB，每条流最多 256 个未决块。以上为应用层预算，进程还会使用 QUIC、套接字和运行时内存。
+4. 原生 QUIC 负责路径内的可靠传输。小请求超过等待阈值可走另一条路径补发。批量传输在原路径失去反馈时才启用跨路补发。接收端只写入一次。空块代表半关闭，前面的数据交付完毕且完成写侧关闭后才确认。
+5. 普通 SOCKS5 UDP 按目的地址建立独立的有序流，用长度字段保留数据报边界。丢包重传会推迟同一目标的后续数据报。应用侧 UDP 仍可能丢包。
 
-Responsibilities are explicit:
+## 固定 UDP 与游戏模式
 
-| Layer | Owns |
-| --- | --- |
-| QUIC implementation | TLS keys, transport packet numbers/ACKs, transport loss detection, connection congestion control, pacing, PMTU discovery |
-| BraidPath path adapter | Interface/socket binding, bounded queues, datagram size checks, measured path observations |
-| BraidPath session | Membership, logical data IDs, FEC, application receipt reports, optional reliable recovery, deduplication and flow limits |
-| Application adapter | Datagram deadlines or ordered byte-stream semantics, authorized destination mapping |
-| Relay | Profile-specific forwarding restrictions and return mapping; no application decryption |
+固定 UDP 以及游戏 SOCKS5 UDP 使用 QUIC DATAGRAM。每条数据报最大 4096 字节，加上内部目的地址后按每片 1080 字节切分。接收端保留最近 2048 个消息序号的滑动窗口。分片齐全就交付，不受前一条消息缺口影响。过旧、重复和冲突分片会丢弃。
 
-A custom carrier over UDP would also need a secure handshake, congestion controller, pacing and loss feedback. Retain it as a candidate when deployment reachability or measured runtime limitations justify that engineering cost; do not assume it is more reachable merely because it is not QUIC. In the low-latency baseline, do not replace DATAGRAM payloads with reliable per-path streams: that would add an independent retransmission/ordering layer beneath aggregate recovery.
+默认模式立即发送原始分片。小包在开始阶段有额外保护。链路稳定后根据近期损失在无保护、单校验和双校验之间调整。校验块最多等待 3 毫秒，块满提前关闭。第一份校验使用异或，第二份使用 GF(256) 上不同的系数。两份独立校验均到达时最多补回两个丢失的原始分片。只有一个原始分片的块可分时重发同一份保护数据。
 
-### Reachability under filtering and censorship
+游戏模式优先降低实时等待。原包直接提交，依据信号安排 1–3 份分时副本，有条件时优先使用其他入口。明显排队时削减副本。TCP 使用 4 KiB 小块，整个游戏 TCP 会话只允许 8 KiB 载荷在途。游戏模式适合小包交互，大文件请使用普通端口。
 
-QUIC DATAGRAM is carried over UDP and still establishes a QUIC connection. Choosing DATAGRAM changes payload delivery semantics; it does not disguise the handshake or turn a custom application into ordinary HTTP/3 traffic. QUIC Initial protection is observable by on-path parties; it does not provide the secrecy of established traffic keys. [RFC 9001, sections 5 and 7](https://www.rfc-editor.org/rfc/rfc9001.html#section-5)
-
-Keep three decisions separate: aggregate recovery/scheduling, secure congestion-controlled datagram transport, and the externally visible carrier/encapsulation. The aggregate core consumes authenticated records and bounded path observations; it must not depend on Quinn types, TLS certificate APIs or QUIC packet numbers. A different carrier must provide equivalent authentication, resource and congestion guarantees. Do not disable identity verification to improve handshake success.
-
-The preferred deployment candidate is an independently implemented Rust HTTP/3 service with authenticated HTTP Datagrams. It uses the same QUIC connection for security, congestion control and data delivery; it does not tunnel one QUIC stack through another. Xray is a design reference only, with no runtime dependency or wire-compatibility requirement. The [carrier design](transports.md) explains the applicable lessons from REALITY, Vision, XHTTP, Hysteria and MASQUE, including why an H3 HTTP body is not a DATAGRAM path.
-
-Plain QUIC remains the engineering control. A future HTTPS stream profile and any datagram-preserving packet mask require separate acceptance. Raw UDP probes diagnose basic reachability only. TURN allocation/authentication does not prove censorship resistance either. Any wrapper changes MTU, wire cost, queueing and possibly delivery semantics. Reliable carriers cannot inherit the datagram baseline's latency claims or silently join its coding groups.
-
-FEC helps when enough symbols arrive. It cannot recover a consistently blocked handshake or a route that drops every usable symbol. Co-located entrances may also share filtering policies, so route count is not censorship independence.
-
-Before selecting a deployment default, pass the [deployment reachability gate](validation.md#deployment-reachability-gate) on the intended networks. No current BraidPath test establishes reachability on filtered networks or resistance to active probing. This gate precedes deployment selection; performance-only success cannot waive it.
-
-## 3. Session, path and data identity
-
-Current mesh and proxy profiles verify the selected exit's pinned server
-certificate and authenticate client credentials inside the encrypted application
-exchange before admitting destinations or data. Session joins verify the same
-authorized identity. Profile-specific handshake and resumption policies do not
-replace these checks. Ordinary website requests remain separate from authorized
-proxy use; credential trust, rotation and revocation are deployment requirements.
-
-The first authenticated connection creates a session. Additional connections request a join over a control stream. The server checks the same authorized client identity, session identifier, current session epoch, protocol version and negotiated limits before accepting their data. Knowing a session ID alone grants no access.
-
-A path is a logical interface–entrance pair with a **generation**, not merely a remote IP. Replacing a socket/connection creates a new generation; stale reports must not update the replacement. NAT rebinding requires transport address validation. Interface changes must not silently turn an explicitly bound path into the default-route path.
-
-Use separate identity spaces:
-
-- QUIC packet numbers remain private to each connection and direction.
-- A session epoch and direction scope all BraidPath data/block IDs.
-- Logical data IDs survive FEC recovery and resending on another path.
-- Flow IDs and message IDs / byte offsets describe application delivery.
-- FEC block ID, symbol index, codec profile and actual source count describe coding.
-
-Do not use the current `(block, index)` alone as a session-wide delivery identity. The session must work when FEC is disabled or a repair packet is lost. Reliable flow termination declares the final byte offset so a lost tail cannot look like successful completion.
-
-Control operations need request IDs and idempotent responses so they can be retried through another surviving path. A primary control connection must not become a permanent single point of failure. All-path loss permits bounded reconnection; expiry or selected-exit restart produces an explicit session failure, not silent byte-stream continuation.
-
-## 4. FEC and encryption order
-
-The initial design is **canonical application record → FEC → QUIC encryption on the selected path**. Decode only authenticated records obtained from connections admitted to the session. Relays see ciphertext. Do not XOR different connections' QUIC ciphertext or reuse their keys/nonces.
-
-A source symbol must include enough coded information to recover delivery identity: flow/message ID or byte offset, flags, payload length and bytes. Block metadata is carried inside the authenticated DATAGRAM. Validate counts, lengths, codec profile, direction and block window before allocating decoder state. Recovery derives an application record from authenticated symbols; it does not reconstruct a QUIC packet or generate a transport ACK.
-
-The current codec accepts arbitrary byte payloads, emits originals immediately, and closes a block at `k` or a caller-driven deadline. A network adapter can encode a canonical record into that payload. Its 1200-byte bound is an **in-memory limit**, not a safe network payload size. The decoder is block-scoped, emits unordered deliveries, and should be discarded after an error; error returns do not promise rollback.
-
-FEC capacity and timing are distinct. With one repair symbol, two missing originals remain missing; a failed path often removes several. Multi-erasure codes, retransmission for reliable flows, or expiration for deadline traffic must handle the remainder. Never wait indefinitely for a block to fill or for FEC before considering reliable recovery.
-
-Small symbols can share a QUIC/UDP packet. Losing that packet can therefore erase multiple symbols from one block. The validation harness must model the actual packing boundary instead of treating every codec symbol as an independent network loss. Interleaving or larger codes are later choices, with their delay/CPU cost measured. Sliding-window coding is a candidate, not an assumed improvement. [RFC 8681](https://www.rfc-editor.org/rfc/rfc8681.html)
-
-## 5. Two delivery services, two kinds of acknowledgment
-
-The UDP tunnel provides **unreliable datagrams with optional FEC**. Deliver originals/recovered data once within a bounded deduplication window, drop late messages by policy, and report losses. An expired or unrecoverable datagram is not a reliable-transport failure. Sender queue deadlines use its local monotonic clock; receiver expiry uses a negotiated lifetime/playout policy. Never compare raw monotonic timestamps from different machines. End-to-end deadline success is measured by the requesting application or synchronized instrumentation.
-
-The v0.5.0 TCP proxy implements **reliable ordered streams** with selective
-application ACKs, bounded retransmission, receiver credit, byte offsets,
-FIN/reset semantics and explicit failure. Selective ACKs suppress redundant
-repair; cumulative ACK progress releases retained source bytes. Receiver credit
-includes accepted but undelivered data, which cannot be evicted after
-acknowledgment. Reordering is per flow, not across unrelated streams.
-
-Host-wide admission permits bound TCP to 256 flows across sessions. TX and RX
-each share 32 MiB of retained-data credit, with a 128 KiB progress reserve per
-flow and direction. Idle streams do not preallocate shared data. TX credit is
-acquired before reading a socket, and retries reuse it. RX charges only new
-bytes and retains credit until local delivery or header consumption. Under
-pressure, a cumulative-point repair may use its flow's reserve; other data is
-dropped before SACK state changes. ACK/FIN/RESET processing is independent of
-data credit, and live ACKs precede bounded replay-control responses.
-
-Flow ownership spans the mux and its socket tasks. Cancellation works even when
-the open/attach command channel is full. Explicit session termination closes
-its flows and releases I/O, while half-close preserves the other direction.
-A new session generation cannot inherit old Flow handles or recreate an exit's
-lost external TCP socket. Host-wide TCP payload pacing reuses the proxy's
-combined TCP/UDP rate bucket; the default operational ceiling remains 10 Gbit/s.
-
-| Signal | Meaning | May stop reliable resending? | May erase QUIC loss? |
-| --- | --- | --- | --- |
-| QUIC ACK | A transport packet reached the peer's QUIC stack | No, by itself | QUIC handles its own state |
-| BraidPath accepted-data report | Peer retained an original or recovered record for delivery | Yes | No |
-| BraidPath original-arrival observation | An original arrived on a specific path generation | Used for path statistics | No |
-
-Recovered data must not be credited as original delivery on the failed path. Otherwise FEC hides loss and misleads scheduling. QUIC's actual loss/ECN signals remain intact. [RFC 9002](https://www.rfc-editor.org/rfc/rfc9002.html)
-
-Receipt reports are authenticated, cumulative/selective, bounded and periodically refreshed so a lost report does not cause endless retransmission. Feedback may travel over another active path; same-path probes provide attributable RTT samples. RTT/2 is only a heuristic, not a measured one-way delay.
-
-## 6. Scheduling, queues and budgets
-
-Begin with a bounded, observable scheduler; introduce adaptation after baselines exist. Prefer eligible paths with low estimated completion cost, using application queue age/bytes, transport-buffer availability, delivered original byte rate, RTT/jitter and recent health. Upstream and downstream maintain separate observations. Do not infer precise bandwidth or transmission times from undocumented runtime internals.
-
-Use one sender owner per connection and bounded queues by bytes and age. A full path must not stall all other senders. Quinn exposes datagram limits and queue space; `send_datagram` may replace older queued datagrams, while `send_datagram_wait` waits for capacity. Deliberate cancellation/drop policies and deadlines belong in the adapter. Enqueue success is not wire transmission or application delivery. Do not assume an already-enqueued datagram can be recalled: keep the runtime queue small and enforce receiver expiry too. [Quinn Connection API](https://docs.rs/quinn/0.11.12/quinn/struct.Connection.html)
-
-Maintain bounded probes on suspect paths; probe traffic counts toward the same limits. FEC, retransmissions and probes cannot bypass the transport's congestion control. Repair generation and on-wire transmission are separate timestamps.
-
-Before enabling multiple entrances, implement an aggregate pacer/rate cap plus explicitly configured bottleneck groups. All paths through one client access interface share its initial group; operators can merge other known shared routes and cap server/backhaul use. Rate caps are necessary operational bounds, **not proof of fairness**. Independent QUIC connections can still compete unfairly against one competing flow. Automatic shared-bottleneck detection and coupled congestion control are later research, informed by [RFC 6356](https://www.rfc-editor.org/rfc/rfc6356.html); its TCP algorithm cannot simply be copied into QUIC.
-
-Active redundancy uses a bounded token bucket: credit from original encoded bytes admitted for sending, debit for repair/hedge bytes with the same framing basis, fixed maximum credit and no unbounded idle accumulation. Queue drops and actual wire totals remain separate counters. No silent startup debt. Reliable retransmissions use a separate recovery allowance but still obey the overall pacer and receiver credit.
-
-Sparse traffic exposes a real trade-off: closing every one-packet block with parity costs roughly one extra symbol. A strict 10% budget cannot protect every isolated packet that way. Budget exhaustion must skip repair and report reduced coverage, or the user must explicitly select a higher-overhead policy. FEC overhead must be measured in bytes, including padding, not just `m/k`.
-
-## 7. Relay and interface integration
-
-For the QUIC engineering baseline, the reference authenticated relay route is **TURN over UDP** using an existing TURN server, with one allocation per client path and peer permission for the selected exit. A client adapter exposes the relayed datagrams to Quinn; QUIC still terminates at the selected exit. Allocation/channel refresh, idle timeouts and return mapping are mandatory. TURN over TCP/TLS is outside the initial low-latency baseline because a reliable outer stream can introduce ordering delays. [RFC 8656](https://www.rfc-editor.org/rfc/rfc8656.html)
-
-Restrict TURN relay destinations to the configured selected exit, with host firewall enforcement for the intended UDP port. TURN permissions alone are per IP, not a port allowlist. Bound allocations, per-client bandwidth and idle lifetime. Test wrong credentials, forbidden destinations, expiry and rebinding. An unrestricted transparent UDP forwarder is not a public deployment design.
-
-For the web-facing HTTP/3 candidate, public TURN framing would change the visible protocol. Evaluate a **fixed-destination L4 entrance** that forwards only the configured selected exit service address/port and preserves its encrypted handshake in both directions. Authentication of proxy use remains on the selected exit; normal website requests are permitted without proxy credentials. Bound relay state, traffic and idle lifetime, preserve return mapping, and expose no client-selected destination. This profile has different admission and abuse controls from TURN and requires its own acceptance. TURN integration is not a prerequisite for selecting fixed L4 entrances.
-
-For direct and fixed-L4-entrance paths, supply an explicitly configured UDP socket to Quinn. For TURN paths, use its abstract socket adapter and account for TURN framing, batching and PMTU behavior. Integration must demonstrate correct per-datagram metadata and segmentation rather than assuming default GSO behavior survives a wrapper. [Quinn Endpoint API](https://docs.rs/quinn/0.11.12/quinn/struct.Endpoint.html)
-
-| Platform | Planned binding | Required evidence |
-| --- | --- | --- |
-| Linux | Interface binding, source address and policy route where needed | Traffic on requested device, including competing default routes |
-| macOS | `IP_BOUND_IF` / IPv6 equivalent with an interface index | Capture on the actual interface and reconnection after address change |
-| Windows | `IP_UNICAST_IF` / IPv6 equivalent plus source binding | Actual egress and return delivery; not merely the selected local address |
-
-Use the supported OS APIs and fail clearly when explicit binding cannot be honored. A one-interface mode can use normal routing. See [socket2](https://docs.rs/socket2/0.6.5/socket2/struct.Socket.html#method.bind_device_by_index_v4) and [Microsoft socket options](https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-ip-socket-options). Cross-platform codec CI does not establish any of these network behaviors.
-
-## 8. MTU and bounded state
-
-For each coding group, choose a symbol size fitting all selected data/repair paths. Deduct BraidPath headers and coding length fields from the runtime's current maximum DATAGRAM payload; the relay adapter must also limit the underlying UDP size for its own outer encapsulation. QUIC needs a path capable of 1200-byte UDP payloads; a relay wrapper needs additional space. [RFC 9000, section 14](https://www.rfc-editor.org/rfc/rfc9000.html#section-14)
-
-On a smaller-path join or MTU decrease, close the current block, start a new size/profile generation, and stop sending oversized records on that path. Pending reliable records require explicit resegmentation with stable byte offsets. The v0.3.0 UDP runtime implements bounded message fragmentation/reassembly up to a negotiated 4,096 bytes above the existing 1,000-byte record format (see runtime.md). Larger local messages are rejected with an oversize counter. Never silently truncate or rely on IP fragmentation.
-
-Negotiate and enforce limits for paths, flows, active blocks, symbols, pending bytes, report ranges, retransmit state, reordering and idle time. Expired block IDs stay outside a bounded acceptance window so replaying a retired block cannot allocate it again. Full queues apply backpressure to reliable flows and explicit drop/expiry to datagrams. Authenticated peers still need size and resource checks.
-
-## 9. What still has to be demonstrated
-
-The architecture has a practical implementation route, but runtime selection is gated on bounded queue behavior, profile-specific relay feasibility and real interface binding. The HTTP/3 candidate additionally needs correct HTTP behavior, authenticated datagram mapping and measured fingerprint limitations. Deployment selection requires deployment reachability evidence. Performance acceptance additionally requires shared-bottleneck competition, correlated loss, sparse traffic and both directions. CPU-efficiency optimization is deferred until the latency/throughput behavior is established. Neither a successful codec test nor a local encrypted-path probe proves those properties.
-
-The [validation plan](validation.md) defines those gates. Test records and feasibility-probe outputs stay local; this document contains design decisions and methods only.
-
-The [delivery-frontier research plan](delivery-frontier.md) separates resource
-constraints, failure correlation and deadline utility. Its current tools audit
-historical stage accounting and interpret a proposed rate-pulse contract offline;
-they are not a live scheduler or a claim of measured capacity.
+本地原包提交预算在默认和游戏模式下分别为 25 和 8 毫秒。预算从应用套接字读出后开始计算，检查点位于提交 QUIC 之前。QUIC 内部排队、系统调度、网卡和实际网络耗时都在这个检查范围以外。游戏 UDP 允许丢包和乱序。副本会消耗额外带宽，路径同时中断时仍可能全部丢失。

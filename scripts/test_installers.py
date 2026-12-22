@@ -29,7 +29,7 @@ class InstallerTests(unittest.TestCase):
         self.command('getconf', 'echo "$TEST_BITS"')
         self.command('sysctl', 'echo 0')
         self.binary = self.root / 'fixture'
-        self.binary.write_text('#!/bin/sh\nif [ "$1" = --version ]; then echo "braidpath 0.1.0"; else printf "%s\\n" "$@"; fi\n')
+        self.binary.write_text('#!/bin/sh\nif [ "$1" = --version ]; then echo "braidpath 1.0.0"; else printf "%s\\n" "$@"; fi\n')
         self.binary.chmod(0o755)
 
     def command(self, name, body):
@@ -47,7 +47,7 @@ class InstallerTests(unittest.TestCase):
         (self.root / asset).write_bytes(self.binary.read_bytes())
         digest = hashlib.sha256(self.binary.read_bytes()).hexdigest()
         (self.root / 'SHA256SUMS').write_text(f'{digest}  {asset}\n')
-        (self.root / 'latest').write_text('{"tag_name":"v0.1.0"}')
+        (self.root / 'latest').write_text('{"tag_name":"v1.0.0"}')
         self.command('curl', '''url=; output=
 while [ "$#" -gt 0 ]; do
  case "$1" in https://*) url=$1; shift;; -o) output=$2; shift 2;; *) shift;; esac
@@ -121,8 +121,8 @@ cp "$TEST_PAYLOAD/${url##*/}" "$output"''')
         self.download_fixture()
         self.run_install()
         result=self.run_install('--check')
-        self.assertIn('Installed: braidpath 0.1.0',result.stdout)
-        self.assertIn('Latest: v0.1.0',result.stdout)
+        self.assertIn('Installed: braidpath 1.0.0',result.stdout)
+        self.assertIn('Latest: v1.0.0',result.stdout)
 
     def test_duplicate_missing_and_corrupt_downloads_fail_closed(self):
         self.download_fixture()
@@ -135,7 +135,7 @@ cp "$TEST_PAYLOAD/${url##*/}" "$output"''')
 
     def test_wrong_version_and_unmanaged_binary_are_not_replaced(self):
         self.download_fixture()
-        self.run_install('--version','v9.9.9',success=False)
+        self.run_install('--version','v1.9.9',success=False)
         self.prefix.joinpath('bin').mkdir(parents=True)
         destination=self.prefix/'bin/braidpath'
         destination.write_text('user file')
