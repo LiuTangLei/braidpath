@@ -110,7 +110,7 @@ impl Session {
         tokio::spawn(async move {
             tokio::select! {
                 _ = s.stop.cancelled() => {},
-                _ = path.measure(&s.budget.routes) => {},
+                _ = path.measure(&s.budget.routes,&s.paths) => {},
                 _ = s.read_streams(&path) => {},
                 _ = s.read_datagrams(&path) => {},
             }
@@ -173,6 +173,10 @@ impl Session {
                     self.started.elapsed().as_micros() as u64,
                     &self.measured,
                 );
+            } else if data.first() == Some(&path::startup::DELIVERY) {
+                if !self.game && !p.standby && !self.budget.limited && !self.paths.striped() {
+                    p.record_delivery(&data);
+                }
             } else if matches!(data.first(), Some(5 | 6))
                 && !self.game
                 && !p.standby

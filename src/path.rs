@@ -309,6 +309,7 @@ pub struct Path {
     pub flight: Arc<AtomicU64>,
     pub acknowledged: Arc<AtomicU64>,
     pub pace: Arc<AtomicU64>,
+    pub peer_rate: Arc<startup::PeerRate>,
     pub service: Arc<AtomicU64>,
     accepted: AtomicU64,
     receiver_us: AtomicU64,
@@ -345,6 +346,7 @@ impl Path {
             flight: Arc::default(),
             acknowledged: Arc::default(),
             pace: Arc::default(),
+            peer_rate: Arc::default(),
             service: Arc::default(),
             accepted: 0.into(),
             receiver_us: 0.into(),
@@ -416,11 +418,12 @@ impl Path {
             "tx_bytes":s.udp_tx.bytes,"rx_bytes":s.udp_rx.bytes,"tx_batches":s.udp_tx.ios,"rx_batches":s.udp_rx.ios,
             "payload_tx":self.data.load(Relaxed),"protection_tx":self.repairs.load(Relaxed)})
     }
-    pub async fn measure(&self, routes: &congestion::Routes) {
+    pub async fn measure(&self, routes: &congestion::Routes, paths: &Paths) {
         let mut last = self.conn.stats();
         let mut delivery = Delivery::default();
         let mut acknowledged = self.acknowledged.load(Relaxed);
         let mut time = Instant::now();
+        let mut meter = startup::Meter::default();
         let mut loss = LossWindow::default();
         let mut interval = tokio::time::interval(Duration::from_millis(50));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -436,7 +439,9 @@ impl Path {
                 next.path.rtt,
             );
             self.service.store(rate, Relaxed);
-            if let Some(rx) = received_bulk(&last, &next) {
+            let bulk = received_bulk(&last, &next);
+            self.report(&mut meter, bulk, now.duration_since(time), paths);
+            if let Some(rx) = bulk {
                 routes.receiving(self, now, rx as f64 / interval_secs);
             }
             let mut e = self.estimate.write();
@@ -549,7 +554,10 @@ fn credit(window: u64, estimate: Estimate, striped: bool) -> u64 {
 fn stripe_size(available: usize, window: u64, single_rate: Option<f64>) -> usize {
     let mut quantum = window as usize / 2;
     if let Some(rate) = single_rate {
-        quantum = quantum.min((rate * crate::net::ACK_DELAY.as_secs_f64()) as usize);
+        // Amortize record headers on a slow route while keeping at
+        // least four independent records in a sufficiently large flight.
+        let interval = (rate * crate::net::ACK_DELAY.as_secs_f64()) as usize;
+        quantum = quantum.min(interval.max((window as usize / 4).min(16 * 1024)));
     }
     let quantum = quantum.next_multiple_of(4096).max(8192);
     if available <= quantum + 2048 {
@@ -562,6 +570,9 @@ fn stripe_size(available: usize, window: u64, single_rate: Option<f64>) -> usize
 #[derive(Default)]
 pub struct Paths(pub RwLock<Vec<Arc<Path>>>);
 impl Paths {
+    pub fn striped(&self) -> bool {
+        self.0.read().iter().filter(|p| !p.standby).nth(1).is_some()
+    }
     pub fn assign<'a>(
         &self,
         bytes: usize,

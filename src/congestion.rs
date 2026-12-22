@@ -79,6 +79,7 @@ impl Routes {
             pending: path.flight.clone(),
             acknowledged: path.acknowledged.clone(),
             pace: path.pace.clone(),
+            peer_rate: path.peer_rate.clone(),
             receiver: path.service.clone(),
         });
         w.publish();
@@ -145,6 +146,7 @@ pub fn snapshot(controller: Box<dyn Controller>) -> Option<serde_json::Value> {
     let w = controller.into_any().downcast::<Window>().ok()?;
     Some(serde_json::json!({
         "startup": w.startup,
+        "wire_rate":w.socket_rate*8,
         "return_recovered": w.reverse_drain.get().is_some(),
         "recovery_probes": w.recovery_probes,
         "startup_retested": w.discovery == Discovery::Retested,
@@ -271,6 +273,7 @@ struct Feedback {
     pending: Arc<AtomicU64>,
     acknowledged: Arc<AtomicU64>,
     pace: Arc<AtomicU64>,
+    peer_rate: Arc<crate::path::startup::PeerRate>,
     receiver: Arc<AtomicU64>,
 }
 
@@ -288,6 +291,7 @@ struct Window {
     feedback: Arc<OnceLock<Feedback>>,
     datagrams: Arc<AtomicBool>,
     service: Arc<OnceLock<Arc<Service>>>,
+    socket_rate: u64,
     burst_start: Instant,
     burst_packets: u8,
     warm_bytes: u64,
@@ -335,6 +339,7 @@ impl Window {
             feedback: Arc::default(),
             datagrams: Arc::default(),
             service: Arc::default(),
+            socket_rate: 0,
             burst_start: now,
             burst_packets: 0,
             warm_bytes: 0,
@@ -675,6 +680,7 @@ impl Window {
         fraction > 0.30 && self.loss_fraction > 0.25
     }
     fn clear_history(&mut self) {
+        self.socket_rate = 0;
         if let Some(feedback) = self.feedback.get() {
             feedback.pace.store(0, Relaxed);
         }
@@ -1109,7 +1115,7 @@ impl Window {
         // The transport pacer groups at least ten packets. On a small
         // pipe, release shorter runs to it when real delivery samples
         // show that a single burst can occupy much of a flight.
-        if let Some(feedback) = self.feedback.get() {
+        let pace = if self.feedback.get().is_some() {
             let spread = self.base.saturating_sub(self.min_rtt);
             // Loss can fragment the first train before we can measure
             // packet spacing. A delivered ACK batch and several losses
@@ -1117,7 +1123,7 @@ impl Window {
             let fragmented = self.acked >= 6 * self.mtu
                 && self.lost >= 3 * self.mtu
                 && spread >= crate::net::ACK_DELAY / 2;
-            let pace = if !self.datagrams.load(Relaxed)
+            if !self.datagrams.load(Relaxed)
                 && (self.train.observations >= 2 || fragmented)
                 && self.train.rate < 1_500_000.
                 && spread > Duration::from_millis(3)
@@ -1134,7 +1140,18 @@ impl Window {
                 } else {
                     self.delivered_rate
                 };
-                next = next.min((service * base + 4. * mtu).max(w * 0.86));
+                if self.socket_rate == 0 || queue > goal {
+                    next = next.min((service * base + 4. * mtu).max(w * 0.86));
+                } else if active
+                    && !severe
+                    && self.clear_rounds >= 2
+                    && self.loss_fraction < 0.20
+                    && self.acked >= self.cwnd / 2
+                {
+                    // The ACK train can measure our own pacer. On an empty
+                    // pipe, explore beyond it by a bounded packet train.
+                    next = next.max(w + 3. * mtu * (1. - queue / goal));
+                }
                 // A compressed train can briefly exceed the entire
                 // service rate. Persistent packet loss calls for a
                 // round at delivered service before the next probe.
@@ -1145,16 +1162,52 @@ impl Window {
                 }
             } else {
                 0
-            };
-            feedback.pace.store(pace, Relaxed);
-        }
+            }
+        } else {
+            0
+        };
         self.cwnd = (next as u64).clamp(4 * self.mtu, 32 << 20);
+        let emit = self.cwnd as f64 * 1.25 / rtt.max(0.001);
+        self.socket_rate = if !self.datagrams.load(Relaxed)
+            && !self.startup
+            && self.acked - self.small_acked >= 4 * self.mtu
+            && self.train.observations >= 2
+            && self.train.rate < SHARED_QUEUE_RATE
+            && emit < SHARED_QUEUE_RATE
+            && base > 0.02
+        {
+            // The receiver can limit burstiness, never grant bytes.
+            // Leave room for losses and discovery when delay is low.
+            let measured = self.feedback.get().map_or(0, |f| f.peer_rate.recent(now));
+            // Above one MTU per millisecond, the runtime timer cannot
+            // resolve individual packets. Let the native pacer batch them.
+            if measured == 0 || measured >= self.mtu * 1000 {
+                0
+            } else if queue > goal {
+                emit.min(measured as f64 / (1. - self.loss_fraction.min(0.20))) as u64
+            } else {
+                // A lightly loaded receiver sees our own clock. Let the
+                // congestion window control exploration in this case.
+                emit as u64
+            }
+        } else {
+            0
+        };
+        if let Some(feedback) = self.feedback.get() {
+            // Once the UDP clock is running, its writes include both
+            // retransmissions and payload. Charging payload on a second
+            // clock would lower service after every lossy round.
+            feedback
+                .pace
+                .store(if self.socket_rate == 0 { pace } else { 0 }, Relaxed);
+        }
         self.reset(now);
     }
 }
 
 impl Controller for Window {
     fn on_sent(&mut self, now: Instant, bytes: u64, _number: u64) {
+        crate::net::egress::arm(self.socket_rate, bytes >= self.mtu / 2);
         // Keep the normal initial window for the handshake and idle
         // traffic. Only an actual burst can spend this credit.
         if self.burst_packets >= 4
@@ -1374,6 +1427,7 @@ mod tests {
                     pending: Arc::default(),
                     acknowledged: Arc::default(),
                     pace: Arc::default(),
+                    peer_rate: Arc::default(),
                     receiver: Arc::default(),
                 })
                 .is_ok()
@@ -1419,6 +1473,7 @@ mod tests {
                     pending: pending.clone(),
                     acknowledged: Arc::default(),
                     pace: Arc::default(),
+                    peer_rate: Arc::default(),
                     receiver: Arc::default(),
                 })
                 .is_ok()
@@ -1477,6 +1532,7 @@ mod tests {
                     pending: pending.clone(),
                     acknowledged: Arc::default(),
                     pace: Arc::default(),
+                    peer_rate: Arc::default(),
                     receiver: Arc::default(),
                 })
                 .is_ok()
@@ -1553,6 +1609,7 @@ mod tests {
                     pending: pending.clone(),
                     acknowledged: Arc::default(),
                     pace: Arc::default(),
+                    peer_rate: Arc::default(),
                     receiver: Arc::default(),
                 })
                 .is_ok()
@@ -1585,7 +1642,7 @@ mod tests {
         assert_eq!(w.window(), first);
     }
     #[test]
-    fn packet_limited_pacing_requires_loss_and_expires_with_its_samples() {
+    fn wire_clock_replaces_stream_pacing_and_expires_with_its_samples() {
         let now = Instant::now();
         let mut w = Window::new(now, 1200);
         let pace: Arc<AtomicU64> = Arc::default();
@@ -1597,6 +1654,7 @@ mod tests {
                     pending: Arc::default(),
                     acknowledged: Arc::default(),
                     pace: pace.clone(),
+                    peer_rate: Arc::default(),
                     receiver: Arc::default(),
                 })
                 .is_ok()
@@ -1607,14 +1665,17 @@ mod tests {
         w.train.observations = 4;
         w.train.rate = 320_000.;
         w.cwnd = 32_000;
+        w.feedback.get().unwrap().peer_rate.record(1, now, 320_000);
         for i in 1..=3 {
             w.acked = 28_000;
             w.mean = w.base + Duration::from_millis(1);
             w.loss_fraction = if i == 1 { 0. } else { 0.1 };
             w.finish_round(now + w.base * i);
-            assert_eq!(pace.load(Relaxed) > 0, i != 1);
+            assert!(w.socket_rate > 0);
+            assert_eq!(pace.load(Relaxed), 0);
         }
         w.clear_history();
+        assert_eq!(w.socket_rate, 0);
         assert_eq!(pace.load(Relaxed), 0);
         w.base = Duration::from_millis(94);
         w.min_rtt = Duration::from_millis(84);

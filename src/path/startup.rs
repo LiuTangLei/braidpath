@@ -5,6 +5,60 @@ use super::*;
 use bytes::Bytes;
 use std::sync::OnceLock;
 
+pub const DELIVERY: u8 = 10;
+
+#[derive(Default)]
+pub struct PeerRate(Mutex<Option<(u64, Instant, u32)>>);
+impl PeerRate {
+    pub fn record(&self, seq: u64, now: Instant, rate: u32) {
+        let mut last = self.0.lock();
+        if rate as u64 <= MAX_RATE && last.is_none_or(|(n, _, _)| seq > n) {
+            *last = Some((seq, now, rate));
+        }
+    }
+    pub fn recent(&self, now: Instant) -> u64 {
+        self.0
+            .lock()
+            .filter(|(_, at, _)| now.saturating_duration_since(*at) < Duration::from_millis(350))
+            .map_or(0, |(_, _, rate)| rate as u64)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Meter {
+    first: Option<(u64, Duration)>,
+    active: bool,
+    seq: u64,
+}
+impl Meter {
+    // Count the encrypted packets, including retransmissions, over
+    // two consecutive busy intervals. Idle time is never capacity.
+    pub(super) fn sample(&mut self, bytes: Option<u64>, span: Duration) -> Option<[u8; 13]> {
+        let prior = self.first.take();
+        let bytes = bytes?;
+        if !(Duration::from_millis(25)..=Duration::from_millis(100)).contains(&span) {
+            return None;
+        }
+        let Some((n, dt)) = prior else {
+            self.first = Some((bytes, span));
+            return None;
+        };
+        let mut rate = ((n + bytes) as f64 / (dt + span).as_secs_f64()) as u64;
+        if rate > MAX_RATE {
+            if !self.active {
+                return None;
+            }
+            rate = 0;
+        }
+        self.active = rate > 0;
+        self.seq += 1;
+        let mut msg = [DELIVERY; 13];
+        msg[1..9].copy_from_slice(&self.seq.to_be_bytes());
+        msg[9..].copy_from_slice(&(rate as u32).to_be_bytes());
+        Some(msg)
+    }
+}
+
 const TRAIN: u8 = 5;
 const RATE: u8 = 6;
 const SIZE: usize = 1136;
@@ -24,6 +78,23 @@ impl Startup {
 }
 
 impl Path {
+    pub(super) fn report(&self, meter: &mut Meter, rx: Option<u64>, span: Duration, paths: &Paths) {
+        if self.startup.sent.get().is_some()
+            && let Some(msg) = meter.sample(rx, span)
+            && !paths.striped()
+        {
+            let _ = self.conn.send_datagram(Bytes::copy_from_slice(&msg));
+        }
+    }
+    pub fn record_delivery(&self, data: &[u8]) {
+        if self.startup.sent.get().is_some() && data.len() == 13 {
+            self.peer_rate.record(
+                u64::from_be_bytes(data[1..9].try_into().unwrap()),
+                Instant::now(),
+                u32::from_be_bytes(data[9..].try_into().unwrap()),
+            );
+        }
+    }
     pub fn calibrate(&self) {
         if self.startup.sent.set(Instant::now()).is_err() {
             return;
@@ -125,6 +196,26 @@ impl Arrival {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reports_require_continuous_bulk_and_expire() {
+        let now = Instant::now();
+        let dt = Duration::from_millis(50);
+        let mut meter = Meter::default();
+        for n in [Some(20000), None, Some(30000)] {
+            assert!(meter.sample(n, dt).is_none());
+        }
+        let msg = meter.sample(Some(20000), dt).unwrap();
+        let peer = PeerRate::default();
+        peer.record(2, now, u32::from_be_bytes(msg[9..].try_into().unwrap()));
+        peer.record(1, now, 1);
+        assert_eq!(peer.recent(now + dt), 500000);
+        assert_eq!(peer.recent(now + dt * 7), 0);
+        assert!(meter.sample(Some(200000), dt).is_none());
+        assert_eq!(meter.sample(Some(200000), dt).unwrap()[9..], [0; 4]);
+        for _ in 0..2 {
+            assert!(meter.sample(Some(200000), dt).is_none());
+        }
+    }
     fn sample(times: [u64; COUNT]) -> Option<u64> {
         let start = Instant::now();
         let mut a = Arrival::default();

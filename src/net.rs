@@ -1,3 +1,4 @@
+pub mod egress;
 use crate::*;
 use bytes::{Buf, Bytes};
 use quinn::{
@@ -175,12 +176,7 @@ fn listen(socket: std::net::UdpSocket, id: &credentials::Identity) -> Result<Lis
     );
     let endpoint = {
         let _scope = receiver.0.as_ref().map(tokio::runtime::Runtime::enter);
-        Endpoint::new(
-            endpoint()?,
-            Some(server),
-            socket,
-            Arc::new(quinn::TokioRuntime),
-        )?
+        Endpoint::new(endpoint()?, Some(server), socket, Arc::new(egress::Driver))?
     };
     Ok(Listener {
         endpoint,
@@ -225,7 +221,7 @@ impl Dialer {
             endpoint()?,
             None,
             socket(local, uplink.device.as_deref())?,
-            Arc::new(quinn::TokioRuntime),
+            Arc::new(egress::Driver),
         )?;
         Ok(timeout(
             Duration::from_secs(4),
