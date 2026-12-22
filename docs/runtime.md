@@ -107,6 +107,7 @@ braidpath mesh-client --connect 192.0.2.20:7443 --connection-key local/client-ke
 - 检查 `links[].traffic`、`session.paths`、`rtt_us`、`queue_us`、`loss`、`cwnd`、`tx_bytes`、`rx_bytes`、`protection_tx` 和 `rescued_bytes_tx`。路径的 `loss` 是根据近期已确认和已判丢的 QUIC 字节估算的损失比例，用于调度。应用的实际到达率须从两端收发记录计算。连接更新后路径计数重新开始。时间戳为 UTC Unix 毫秒。
 - `open_retries` 统计附加建连请求，包含并发提交和延迟重试。`late_stripes` 统计到达时流已关闭的分片。`last_stream_error` 记录最近一次入站流错误。路径上的 `protection_tx` 含 UDP 副本、纠错及 TCP 附加校验。`repaired_stream_bytes` 为接收端利用校验提前补齐的原始字节数。
 - 路径上的 `outbound_extra_us` 表示相对当轮最快去程多出的微秒数。没有可比较的样本时为 `null`。`startup_bps` 记录建立路径时测得的窄带起速提示，0 表示未采纳。该值保留用于诊断，实际调速会随反馈更新。
+- 路径的 `controller.recovery_probes` 是本连接在有丢包且排队很低时，按本轮新确认量尝试扩大窗口的累计次数。相邻快照的差值可以用来判断这项探测是否发生。后续的发送节奏和限额仍会影响实测速率。
 - `controller.return_recovered` 表示已观察到本路径的回程延迟先升后降。`controller.startup_retested` 表示控制器据此恢复了起速探测。ECN 或持续拥塞会撤销该状态。
 - 路径上的 `accepted_bytes` 是接收端确认且能唯一归于该路径的数据量，`delivery_bps` 是按接收端时钟估计的比特率。重复发送过的块不参与估计，0 表示没有有效样本。
 - `receiver_pauses` 累计本端写入目标时进入背压的次数，持续等待期间的重复通知不重复计数。`backpressured_streams` 是当前收到对端背压通知、暂停发送的流数。

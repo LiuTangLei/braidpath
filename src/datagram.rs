@@ -61,8 +61,6 @@ impl Message {
 struct Recent {
     next_backup: Option<Instant>,
     bodies: VecDeque<(Instant, Bytes)>,
-    pair: Encoder,
-    first: Option<Instant>,
 }
 impl Recent {
     // An ACK or receive batch can compress two otherwise spaced arrivals.
@@ -76,37 +74,6 @@ impl Recent {
         true
     }
 
-    // A busy narrow route can afford a repair symbol for two messages
-    // more readily than a full extra copy of each. Originals still
-    // leave immediately. Carry the equation in the next datagram only
-    // if both originals are fresh, without a timer or a third packet.
-    fn protect(&mut self, now: Instant, body: &[u8], groups: &AtomicU64) -> Bytes {
-        let mut previous = None;
-        if self
-            .first
-            .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(25))
-        {
-            self.pair = Encoder::default();
-        } else if self.pair.used == 2 {
-            self.pair.close(|p| previous = Some(p));
-        }
-        if self.pair.used == 0 {
-            self.pair.group = groups.fetch_add(1, Relaxed);
-            self.first = Some(now);
-        }
-        let mut original = fec::header(self.pair.group, self.pair.used, 0, body.len());
-        original.extend_from_slice(body);
-        self.pair.push(body, 1);
-        let Some(p) = previous else {
-            return original.freeze();
-        };
-        let mut out = BytesMut::with_capacity(3 + p.len() + original.len());
-        out.put_u8(4);
-        out.put_u16(p.len() as u16);
-        out.extend_from_slice(&p);
-        out.extend_from_slice(&original);
-        out.freeze()
-    }
     fn pack(&mut self, now: Instant, original: Bytes, depth: u8) -> Bytes {
         let mut total = original.len();
         let mut used = 0;
@@ -462,17 +429,8 @@ impl Session {
                     // Copies on one route can be lost together, before the
                     // first ACK even reports a change in capacity. Spread
                     // those copies over time when messages keep arriving.
-                    let depth = if narrow {
-                        u8::from(busy || loss >= 0.01)
-                    } else {
-                        policy(loss).1
-                    };
-                    let mut recent = self.dgrams.recent.lock();
-                    let packed = if narrow && depth > 0 && loss < 0.18 {
-                        recent.protect(start, &frame[1..], &self.dgrams.groups)
-                    } else {
-                        recent.pack(start, frame.clone(), depth)
-                    };
+                    let depth = policy(loss).1.max(u8::from(narrow && busy));
+                    let packed = self.dgrams.recent.lock().pack(start, frame.clone(), depth);
                     if path.udp_room(packed.len(), false) {
                         output = packed;
                     }
@@ -855,7 +813,7 @@ impl Session {
             unpack(data.slice(1..), |part| {
                 dispatch(self, &mut messages, part, false)
             });
-        } else if matches!(data.first(), Some(1 | 4))
+        } else if data.first() == Some(&1)
             && data.len() <= fec::HEADER + PART + 20
             && self.dgrams.incoming.try_send(data).is_err()
         {
@@ -898,25 +856,10 @@ fn dispatch(s: &Arc<Session>, messages: &mut Messages, body: Bytes, recovered: b
     }
 }
 
-fn decode(decoder: &mut Decoder, mut data: Bytes, mut emit: impl FnMut(Bytes, bool)) {
-    if data.first() == Some(&4) {
-        if data.len() < 3 {
-            return;
-        }
-        data.advance(1);
-        let n = data.get_u16() as usize;
-        if n <= fec::HEADER || n + fec::HEADER >= data.len() {
-            return;
-        }
-        decoder.receive(data.split_to(n), &mut emit);
-    }
-    decoder.receive(data, emit);
-}
-
 pub async fn receive(s: &Arc<Session>, mut rx: mpsc::Receiver<Bytes>) {
     let mut decoder = Decoder::default();
     while let Some(data) = rx.recv().await {
-        decode(&mut decoder, data, |body, recovered| {
+        decoder.receive(data, |body, recovered| {
             dispatch(s, &mut s.dgrams.messages.lock(), body, recovered)
         });
     }
@@ -999,45 +942,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn piggybacked_parity_recovers_either_loss_and_expires() {
-        let groups = AtomicU64::new(0);
-        let mut r = Recent::default();
-        let t = Instant::now();
-        let frames: Vec<_> = [0, 9, 18, 27, 43]
-            .into_iter()
-            .enumerate()
-            .map(|(i, ms)| {
-                let mut body = vec![i as u8; 36 + i];
-                body[..2].copy_from_slice(&(16 + i as u16).to_be_bytes());
-                r.protect(t + Duration::from_millis(ms), &body, &groups)
-            })
-            .collect();
-        assert_eq!(frames[2][0], 4);
-        assert_eq!(frames[4][0], 1);
-        assert_eq!(groups.load(Relaxed), 3);
-        for lost in 0..2 {
-            let mut seen = vec![];
-            let mut decoder = Decoder::default();
-            for i in [2, 1 - lost, 2] {
-                decode(&mut decoder, frames[i].clone(), |body, recovered| {
-                    let id = body[2] as usize;
-                    assert_eq!(recovered, id == lost);
-                    assert!(body[2..36 + id].iter().all(|&v| v as usize == id));
-                    seen.push(id);
-                });
-            }
-            seen.sort();
-            assert_eq!(seen, vec![0, 1, 2]);
-        }
-        for n in 0..=3 {
-            decode(
-                &mut Decoder::default(),
-                frames[2].slice(..n),
-                |_, _| panic!(),
-            );
-        }
-    }
     #[tokio::test]
     async fn direct_writes_are_bound_to_the_registered_endpoint() {
         let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1145,6 +1049,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_game_companion_can_recover_an_entire_missing_burst() -> Result<()> {
+        recover_missing_burst(true).await
+    }
+
+    #[tokio::test]
+    async fn narrow_route_recovers_a_burst_in_the_next_original() -> Result<()> {
+        recover_missing_burst(false).await
+    }
+
+    async fn recover_missing_burst(game: bool) -> Result<()> {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
         let listener = net::server(
             "127.0.0.1:0".parse()?,
@@ -1154,10 +1067,10 @@ mod tests {
                 token: String::new(),
             },
         )?;
-        let dialer = net::Dialer::new(&cert.cert.pem(), net::Traffic::Datagram { game: true })?;
+        let dialer = net::Dialer::new(&cert.cert.pem(), net::Traffic::Datagram { game })?;
         let addr = listener.endpoint.local_addr()?;
         let uplink = net::Uplink::default();
-        let s = Session::new([9; 16], true, None, path::Budget::new(None, vec![]));
+        let s = Session::new([9; 16], game, None, path::Budget::new(None, vec![]));
         let mut peers = Vec::new();
         for _ in 0..2 {
             let (local, peer) = tokio::try_join!(dialer.dial(addr, "localhost", &uplink), async {
@@ -1166,12 +1079,30 @@ mod tests {
             s.attach(Path::new(local, 0, "same".into(), 1, false))?;
             peers.push(peer);
         }
+        if !game {
+            let paths = s.paths.0.read();
+            s.budget
+                .routes
+                .receiving(&paths[0], Instant::now(), 500_000.);
+        }
         let mut received = s.dgrams.subscribe(7)?;
         for n in 1..=3 {
             assert!(s.send_datagram(7, Bytes::from(vec![n; 128]), Instant::now()));
         }
-        // Discard the first two messages on both sockets. Only a companion
-        // to the third message can deliver their bodies in the same frame.
+        if !game {
+            // The two earlier bodies share the third original. There
+            // is no separate packet on the companion socket.
+            let extra: u64 = s
+                .paths
+                .0
+                .read()
+                .iter()
+                .map(|p| p.repairs.load(Relaxed))
+                .sum();
+            assert_eq!(extra, 3 * (20 + 128));
+        }
+        // Discard the first two sends. On a narrow link the third
+        // original carries the history. In game mode a companion does.
         let packet = timeout(Duration::from_secs(3), async {
             loop {
                 let packet = tokio::select! {

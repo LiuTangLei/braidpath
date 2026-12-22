@@ -182,8 +182,7 @@ impl Session {
             } else if data.first() == Some(&0) {
                 let _ = p.conn.send_datagram(bytes::Bytes::from_static(&[2]));
             } else {
-                if !self.game && self.services.is_some() && matches!(data.first(), Some(1 | 3 | 4))
-                {
+                if !self.game && self.services.is_some() && matches!(data.first(), Some(1 | 3)) {
                     self.dgrams.last_incoming.store(p.conn.stable_id(), Relaxed);
                 }
                 self.receive_datagram(data);

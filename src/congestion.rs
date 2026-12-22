@@ -146,6 +146,7 @@ pub fn snapshot(controller: Box<dyn Controller>) -> Option<serde_json::Value> {
     Some(serde_json::json!({
         "startup": w.startup,
         "return_recovered": w.reverse_drain.get().is_some(),
+        "recovery_probes": w.recovery_probes,
         "startup_retested": w.discovery == Discovery::Retested,
         "mtu": w.mtu,
         "warm_bytes": w.warm_bytes,
@@ -320,6 +321,7 @@ struct Window {
     rising_bytes: u64,
     last_probe: Instant,
     probe_acked: u64,
+    recovery_probes: u64,
     clear_rounds: u8,
     period: Instant,
     previous_low: Duration,
@@ -366,6 +368,7 @@ impl Window {
             rising_bytes: 0,
             last_probe: now,
             probe_acked: 0,
+            recovery_probes: 0,
             clear_rounds: 0,
             period: now,
             previous_low: Duration::MAX,
@@ -743,6 +746,22 @@ impl Window {
         self.train = Train::new(now);
     }
 
+    // ACK spacing can reflect our own pacing. Check that the smoothed
+    // baseline itself is close to the raw minimum before probing, and
+    // require a whole round of actual service at the current window.
+    fn can_probe_delivery(&self, base: f64, rate: f64) -> bool {
+        self.discovery != Discovery::Revoked
+            && (0.035..0.20).contains(&self.loss_fraction)
+            && self.lost * 4 < self.acked
+            && rate * base >= 0.75 * self.cwnd as f64
+            && self.mean.max(self.round_min).saturating_sub(self.min_rtt)
+                < (self.base / 32).min(Duration::from_millis(2))
+            && self
+                .feedback
+                .get()
+                .is_some_and(|f| f.pending.load(Relaxed) >= self.cwnd)
+    }
+
     fn finish_round(&mut self, now: Instant) {
         let base = self.base.min(self.mean).as_secs_f64();
         // A high mean with repeated returns to the propagation floor is
@@ -1011,7 +1030,10 @@ impl Window {
                 && self.loss_fraction < 0.06
                 && self.lost * 32 <= self.acked
                 && mean_delay < goal * 1.45;
-            if paced {
+            if clear && self.can_probe_delivery(base, rate) {
+                self.recovery_probes += 1;
+                w + self.acked.min(self.cwnd) as f64 / 3.
+            } else if paced {
                 self.clear_rounds = 0;
                 w * if queue < goal * 0.25 { 1.3 } else { 1.18 }
             } else if underestimated {
@@ -1326,6 +1348,70 @@ mod tests {
         w.on_congestion_event(now, now, true, 3600);
         assert_eq!(bytes.load(Relaxed), 4 * w.mtu);
     }
+    #[test]
+    fn a_drained_lossy_flight_can_probe_only_against_live_delivery() {
+        let t = Instant::now();
+        let mut w = Window::new(t, 1200);
+        w.base = Duration::from_millis(68);
+        w.min_rtt = w.base - Duration::from_micros(300);
+        w.startup = false;
+        w.clear_rounds = 2;
+        w.cwnd = 120_000;
+        w.loss_fraction = 0.14;
+        w.lost = 16_800;
+        w.acked = w.cwnd - w.lost;
+        w.peak = w.cwnd;
+        w.mean = w.base + Duration::from_micros(120);
+        w.round_min = w.mean;
+        let pending = Arc::new(AtomicU64::new(w.cwnd));
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    bytes: Arc::default(),
+                    signal: Arc::default(),
+                    pending: pending.clone(),
+                    acknowledged: Arc::default(),
+                    pace: Arc::default(),
+                    receiver: Arc::default(),
+                })
+                .is_ok()
+        );
+        let at = t + w.base;
+        let check = |mut v: Window, end| {
+            v.finish_round(end);
+            assert_eq!(v.recovery_probes, 0);
+        };
+        let mut serialized = w.clone();
+        serialized.min_rtt -= Duration::from_millis(5);
+        check(serialized, at);
+        let mut late = w.clone();
+        late.round_min += Duration::from_millis(3);
+        check(late, at);
+        let mut fresh = w.clone();
+        fresh.clear_rounds = 1;
+        check(fresh, at);
+        let mut marked = w.clone();
+        marked.on_congestion_event(t, t, false, 0);
+        marked.acked = w.acked;
+        marked.lost = w.lost;
+        marked.clear_rounds = w.clear_rounds;
+        marked.mean = w.mean;
+        marked.round_min = w.round_min;
+        check(marked, at);
+        let mut burst = w.clone();
+        burst.lost = 40_000;
+        check(burst, at);
+        check(w.clone(), at + w.base);
+        pending.store(0, Relaxed);
+        check(w.clone(), at);
+        pending.store(w.cwnd, Relaxed);
+        let expected = w.cwnd + w.acked / 3;
+        w.finish_round(at);
+        assert_eq!(w.recovery_probes, 1);
+        assert_eq!(w.cwnd, expected);
+        assert!(!w.startup);
+    }
+
     #[test]
     fn return_recovery_requires_a_fresh_busy_loss_free_flight() {
         let now = Instant::now();
