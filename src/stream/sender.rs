@@ -180,6 +180,7 @@ struct Ledger {
     records: BTreeMap<u64, Record>,
     through: u64,
     sent_bytes: u64,
+    accepted: u64,
     held_to: u64,
     gap_since: Option<Instant>,
     blocked: bool,
@@ -204,6 +205,7 @@ impl Ledger {
             if !report.covers(seq, r.data.is_empty()) {
                 return true;
             }
+            self.accepted += r.data.len() as u64;
             // One complete record earns service on exactly one route.
             // A raced copy cannot be attributed to either path.
             if r.copies.is_empty() && !r.data.is_empty() {
@@ -432,6 +434,7 @@ pub(super) async fn send<R: AsyncRead + Unpin>(
     let mut sent = 0;
     let paused = watch::channel(0u64).0;
     let mut ledger = Ledger::default();
+    let mut blocked_slot = None;
     let mut tick = tokio::time::interval(Duration::from_millis(12));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut idle = None;
@@ -473,11 +476,19 @@ pub(super) async fn send<R: AsyncRead + Unpin>(
         }
         // Staged data has no sequence or peer-side reorder slot yet.
         // Keep half the borrowing pool free for other active transfers.
+        let constrained = !s.game && s.unblocked.available_permits() < MAX_FLOWS;
         let prefetch = !s.game
+            && !constrained
             && !s.budget.limited
             && ready.len() < 32
             && s.bulk.available_permits() >= bulk_limit(false) / 2;
-        let can_read = !ledger.blocked && !finished && ((dispatch && ready.is_empty()) || prefetch);
+        // Once a peer has stopped reading, make new transfers earn their
+        // borrowing window with peer receipts. The first block is
+        // always available even when the shared pool has no space.
+        let room = !constrained
+            || ledger.sent_bytes - ledger.accepted < 2 * BLOCK as u64 + ledger.accepted / 2;
+        let can_read =
+            !ledger.blocked && !finished && room && ((dispatch && ready.is_empty()) || prefetch);
         // A header coalesced with a large write must reach the target in
         // the first flight. The rest can immediately use full-size stripes.
         let limit = if sent == 0 { chunk.min(1024) } else { chunk };
@@ -486,6 +497,11 @@ pub(super) async fn send<R: AsyncRead + Unpin>(
             status=reports.changed()=> {
                 status?;
                 ledger.apply(&reports.borrow_and_update(),sent,finished)?;
+                if ledger.blocked && blocked_slot.is_none() {
+                    blocked_slot = Some(s.unblocked.try_acquire()?);
+                } else if !ledger.blocked {
+                    blocked_slot = None;
+                }
             }
             Some((sequence, status)) = pending.next(), if !pending.is_empty() => {
                 if status.is_err() && let Some(r)=ledger.records.get_mut(&sequence){

@@ -233,6 +233,86 @@ impl Report {
     }
 }
 
+#[derive(Default)]
+struct Delivery {
+    next: u64,
+    ordered: BTreeMap<u64, Stripe>,
+    retained: u64,
+    report: Report,
+}
+
+impl Delivery {
+    fn queue(&mut self, s: &Session, mut stripe: Stripe, writing: bool) -> Result<()> {
+        let seq = stripe.sequence;
+        // While write_all owns the front, a duplicate must not become
+        // another pending write or acquire a selective receipt for bit 0.
+        if seq < self.next || (seq == self.next && writing) {
+            return Ok(());
+        }
+        if let Some(old) = self.ordered.get(&seq) {
+            ensure!(old.data == stripe.data, "conflicting stripe");
+            return Ok(());
+        }
+        if seq > self.next && !stripe.data.is_empty() && self.ordered.len() < SELECTIVE {
+            stripe.retained = s
+                .reorder
+                .clone()
+                .try_acquire_many_owned(stripe.data.len() as u32)
+                .ok();
+            if stripe.retained.is_some() {
+                self.retained += stripe.data.len() as u64;
+            }
+        }
+        self.ordered.insert(seq, stripe);
+        ensure!(
+            self.ordered.len() <= MAX_STRIPES,
+            "receive window exhausted"
+        );
+        Ok(())
+    }
+
+    fn snapshot(&mut self, s: &Session, flow: &Flow, blocked: bool) {
+        flow.consumed.store(self.next, Relaxed);
+        s.count.peak_reorder.fetch_max(self.retained, Relaxed);
+        self.report.snapshot(s, self.next, &self.ordered, blocked);
+    }
+
+    // A paused target still owns the in-progress write. Collect bytes
+    // already sent behind it, transferring ownership only if the bounded
+    // reorder pool can guarantee their retention. Never move the cursor.
+    async fn paused(
+        &mut self,
+        s: &Session,
+        id: u64,
+        flow: &Flow,
+        rx: &mut mpsc::Receiver<Stripe>,
+        batch: &mut std::vec::Drain<'_, Stripe>,
+    ) -> Result<()> {
+        let interval = net::ACK_DELAY * 2;
+        sleep(interval).await;
+        if !self.report.blocked {
+            s.count.receiver_pauses.fetch_add(1, Relaxed);
+        }
+        for stripe in batch.by_ref() {
+            self.queue(s, stripe, true)?;
+        }
+        loop {
+            for _ in 0..MAX_STRIPES {
+                let Ok(stripe) = rx.try_recv() else { break };
+                self.queue(s, stripe, true)?;
+            }
+            self.snapshot(s, flow, true);
+            s.progress.update(id, self.report.clone(), 1);
+            // After the last flight, send just the normal heartbeat.
+            // Bursts update one bitmap per interval, never one per block.
+            if let Ok(stripe) = timeout(IO_TIMEOUT / 3, rx.recv()).await {
+                self.queue(s, stripe.context("receive stream lost")?, true)?;
+                sleep(interval).await;
+            }
+        }
+    }
+}
+
 pub(super) async fn deliver<W: AsyncWrite + Unpin>(
     session: &Session,
     id: u64,
@@ -240,93 +320,51 @@ pub(super) async fn deliver<W: AsyncWrite + Unpin>(
     rx: &mut mpsc::Receiver<Stripe>,
     mut writer: W,
 ) -> Result<()> {
-    let mut ordered = BTreeMap::<u64, Stripe>::new();
-    let mut next = 0;
-    let mut report = Report::default();
+    let mut d = Delivery::default();
     let mut ready = Vec::new();
-    let mut retained_bytes = 0;
     while rx.recv_many(&mut ready, 32).await > 0 {
         let count = ready.len();
-        for mut stripe in ready.drain(..) {
-            let start = stripe.sequence;
-            if start < next {
-                continue;
-            }
-            if let Some(old) = ordered.get(&start) {
-                ensure!(old.data == stripe.data, "conflicting stripe");
-                continue;
-            }
-            if start > next && !stripe.data.is_empty() && ordered.len() < SELECTIVE {
-                stripe.retained = session
-                    .reorder
-                    .clone()
-                    .try_acquire_many_owned(stripe.data.len() as u32)
-                    .ok();
-                if stripe.retained.is_some() {
-                    retained_bytes += stripe.data.len() as u64;
-                }
-            }
-            ordered.insert(start, stripe);
-            ensure!(ordered.len() <= MAX_STRIPES, "receive window exhausted");
-            while let Some(stripe) = ordered.remove(&next) {
+        let mut items = ready.drain(..);
+        while let Some(stripe) = items.next() {
+            d.queue(session, stripe, false)?;
+            while let Some(stripe) = d.ordered.remove(&d.next) {
                 if stripe.data.is_empty() {
-                    ensure!(ordered.is_empty(), "data after FIN");
+                    ensure!(d.ordered.is_empty(), "data after FIN");
                     writer.shutdown().await?;
                     rx.close();
-                    // A half-closed application may continue to send for
-                    // hours. Release any already queued duplicates now.
                     while rx.recv().await.is_some() {}
-                    next |= FIN;
+                    d.next |= FIN;
                     break;
                 }
-                // Pin the original write across notifications. Restarting
-                // write_all after a partial write would duplicate a prefix.
+                // Never restart write_all after a partial write.
                 let write = writer.write_all(&stripe.data);
                 tokio::pin!(write);
                 if let std::task::Poll::Ready(result) = futures_util::poll!(&mut write) {
                     result?;
                 } else {
-                    let mut delay = net::ACK_DELAY * 2;
-                    loop {
-                        tokio::select! {
-                            biased;
-                            result = &mut write => { result?; break; }
-                            _ = sleep(delay) => {
-                                if !report.blocked {
-                                    session.count.receiver_pauses.fetch_add(1, Relaxed);
-                                }
-                                flow.consumed.store(next, Relaxed);
-                                report.snapshot(session, next, &ordered, true);
-                                session.progress.update(id, report.clone(), 1);
-                                delay = IO_TIMEOUT / 3;
-                            }
-                        }
+                    tokio::select! {
+                        biased;
+                        result=&mut write=>result?,
+                        result=d.paused(session,id,flow,rx,&mut items)=>return result,
                     }
                 }
                 if stripe.retained.is_some() {
-                    retained_bytes -= stripe.data.len() as u64;
+                    d.retained -= stripe.data.len() as u64;
                 }
-                next += 1;
+                d.next += 1;
             }
-            if next & FIN != 0 {
+            if d.next & FIN != 0 {
                 break;
             }
         }
-        flow.consumed.store(next, Relaxed);
-        session
-            .count
-            .peak_reorder
-            .fetch_max(retained_bytes, Relaxed);
-        // One monotonic receiver clock for every flow. Preserve strict
-        // ordering even when its resolution is coarser than a burst.
-        report.snapshot(session, next, &ordered, false);
-        if next & FIN != 0 {
+        d.snapshot(session, flow, false);
+        if d.next & FIN != 0 {
             session.progress.remove(id);
-            report.count(session);
-            timeout(IO_TIMEOUT, publish(session, batch([(id, report)]), true)).await??;
+            d.report.count(session);
+            timeout(IO_TIMEOUT, publish(session, batch([(id, d.report)]), true)).await??;
             return Ok(());
         }
-        session.progress.update(id, report.clone(), count);
+        session.progress.update(id, d.report.clone(), count);
     }
     bail!("receive stream lost")
 }
@@ -412,6 +450,59 @@ mod tests {
         r.through |= FIN;
         assert!(Report::decode(r.encode(3)).is_err());
     }
+
+    #[tokio::test]
+    async fn paused_writer_hands_off_only_reserved_following_stripes() -> Result<()> {
+        let s = Session::new([5; 16], false, None, path::Budget::new(None, vec![]));
+        let mut pipe = outgoing(&s)?;
+        let mut state = Delivery::default();
+        let unused = s.reorder.available_permits() - 12;
+        let _busy = s.reorder.clone().try_acquire_many_owned(unused as u32)?;
+        let make = |sequence| Stripe {
+            sequence,
+            data: Bytes::from_static(b"abcdef"),
+            retained: None,
+            _storage: s.received.clone().try_acquire_many_owned(6).unwrap(),
+        };
+        // 0 is already being written. Its duplicate and both copies of
+        // 1 are in the current batch. Only 1 and 2 can transfer ownership.
+        let mut pending = vec![make(0), make(1), make(1)];
+        pipe.flow.tx.try_send(make(2)).unwrap();
+        let arrivals = async {
+            while s.reorder.available_permits() != 0 {
+                sleep(Duration::from_millis(1)).await;
+            }
+            pipe.flow.tx.try_send(make(3)).unwrap();
+            // Allow a second snapshot even while the socket stays blocked.
+            while s.count.reports.load(Relaxed) < 2 {
+                sleep(Duration::from_millis(1)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(1), async {
+            let mut items = pending.drain(..);
+            tokio::select! {
+                status=state.paused(&s,pipe.id,&pipe.flow,&mut pipe.rx,&mut items)=>status,
+                status=arrivals=>status,
+            }
+        })
+        .await??;
+        assert!(state.report.blocked);
+        assert_eq!(state.report.through, 0);
+        assert_eq!(state.ordered.len(), 3);
+        assert_eq!(state.retained, 12);
+        assert!(!state.report.covers(0, false));
+        assert!(state.report.covers(1, false));
+        assert!(state.report.covers(2, false));
+        assert!(!state.report.covers(3, false));
+        assert!(!state.report.covers(3, true));
+        drop(state);
+        assert_eq!(s.reorder.available_permits(), 12);
+        assert_eq!(s.received.available_permits(), 96 << 20);
+        s.stop.cancel();
+        Ok(())
+    }
+
     #[tokio::test]
     async fn wire_ack_frees_the_path_but_only_cross_path_delivery_frees_memory() -> Result<()> {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
@@ -451,6 +542,15 @@ mod tests {
                 sleep(Duration::from_millis(1)).await;
             }
             assert_eq!(pipe.flow.own.available_permits(), capacity - 1024);
+            pipe.flow.feedback.send_replace(Report {
+                tick_us: 99,
+                blocked: true,
+                ..Report::default()
+            });
+            while s.unblocked.available_permits() == MAX_FLOWS {
+                sleep(Duration::from_millis(1)).await;
+            }
+            assert_eq!(pipe.flow.own.available_permits(), capacity - 1024);
             let mut tx = other.open_uni().await?;
             tx.write_chunk(batch([(
                 pipe.id,
@@ -465,6 +565,20 @@ mod tests {
             while pipe.flow.own.available_permits() != capacity {
                 sleep(Duration::from_millis(1)).await;
             }
+            assert_eq!(s.unblocked.available_permits(), MAX_FLOWS);
+            app.write_all(&[43; 1024]).await?;
+            while pipe.flow.own.available_permits() == capacity {
+                sleep(Duration::from_millis(1)).await;
+            }
+            pipe.flow.feedback.send_replace(Report {
+                tick_us: 101,
+                through: 1,
+                blocked: true,
+                ..Report::default()
+            });
+            while s.unblocked.available_permits() == MAX_FLOWS {
+                sleep(Duration::from_millis(1)).await;
+            }
             Ok::<_, anyhow::Error>(())
         };
         timeout(Duration::from_secs(3),async{
@@ -473,6 +587,9 @@ mod tests {
                 res=probe=>res
             }
         }).await??;
+        // The sender was dropped while blocked, without another report.
+        assert_eq!(s.unblocked.available_permits(), MAX_FLOWS);
+        assert_eq!(pipe.flow.own.available_permits(), capacity);
         s.stop.cancel();
         Ok(())
     }

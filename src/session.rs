@@ -42,6 +42,9 @@ pub struct Session {
     pub capacity: Arc<tokio::sync::Notify>,
     pub progress: stream::Publisher,
     pub slots: Arc<Semaphore>,
+    // A sender holds one permit while its peer reports a stalled write.
+    // Dropping the sender also releases that signal on reset or cancellation.
+    pub unblocked: Semaphore,
     pub bulk: Arc<Semaphore>,
     pub received: Arc<Semaphore>,
     pub reorder: Arc<Semaphore>,
@@ -71,6 +74,7 @@ impl Session {
             capacity: Arc::default(),
             progress: stream::Publisher::default(),
             slots: Arc::new(Semaphore::new(stream::MAX_FLOWS)),
+            unblocked: Semaphore::new(stream::MAX_FLOWS),
             received: Arc::new(Semaphore::new(96 << 20)),
             // Even when every selective receipt has been spent, leave the
             // full sender window available to close holes in the sequence.
