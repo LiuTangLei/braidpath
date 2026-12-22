@@ -185,8 +185,24 @@ class Lab(contextlib.ExitStack):
         self.stats = self.path / f"stats{len(self.logs)}"
         return self.start(*args, "--stats-file", self.stats, "--stats-interval-ms", "100")
 
+    @staticmethod
+    def snapshot(path):
+        # Windows can deny opens during the reporter's atomic replace.
+        # Only retry this read. Never resend a probe or reuse stale stats.
+        for delay in (0.002, 0.008, 0.020):
+            try:
+                return json.loads(path.read_text())
+            except PermissionError:
+                if os.name != "nt":
+                    raise
+                time.sleep(delay)
+        return json.loads(path.read_text())
+
     def state(self):
-        return json.loads(self.stats.read_text())
+        return self.snapshot(self.stats)
+
+    def exit_state(self):
+        return self.snapshot(self.server_stats)
 
     def ready(self, paths=1):
         def check():
