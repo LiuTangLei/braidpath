@@ -1,6 +1,8 @@
 //! Each data stripe travels on an independent one-way QUIC stream.
 //! Return traffic describes the receiving flow, independently of the data path.
 //! One ordered delivery cursor and reserved ranges cover all live paths.
+mod control;
+use control::Control;
 mod feedback;
 pub(crate) use feedback::Publisher;
 mod repair;
@@ -22,17 +24,32 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
-    sync::{OwnedSemaphorePermit, mpsc, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
     time::sleep,
 };
 use tokio_util::sync::CancellationToken;
 
 const MAX_STRIPES: usize = 512;
+pub const MAX_FLOWS: usize = 512;
+const GAME_BLOCK: usize = 4096;
 const SELECTIVE: usize = 384;
 const FIN: u64 = 1 << 63;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(12);
 const OPEN_WINDOW: u64 = 4096;
 const IO_TIMEOUT: Duration = Duration::from_secs(45);
+
+// Every admitted socket can make at least one full write, even when all
+// other applications have stopped reading. Only bulk traffic can borrow.
+const fn own_limit(game: bool) -> usize {
+    if game { 2 * GAME_BLOCK } else { BLOCK }
+}
+pub const fn bulk_limit(game: bool) -> usize {
+    if game {
+        0
+    } else {
+        (64 << 20) - MAX_FLOWS * BLOCK
+    }
+}
 
 struct Stripe {
     _storage: OwnedSemaphorePermit,
@@ -41,11 +58,34 @@ struct Stripe {
     retained: Option<OwnedSemaphorePermit>,
 }
 struct Flow {
+    own: Arc<Semaphore>,
     tx: mpsc::Sender<Stripe>,
     feedback: watch::Sender<feedback::Report>,
     consumed: AtomicU64,
     stop: CancellationToken,
     opened: watch::Sender<bool>,
+}
+impl Flow {
+    async fn credit(&self, s: &Session, bytes: usize) -> Result<OwnedSemaphorePermit> {
+        ensure!(bytes <= own_limit(s.game), "write exceeds flow window");
+        let n = bytes as u32;
+        if let Ok(permit) = self.own.clone().try_acquire_many_owned(n) {
+            return Ok(permit);
+        }
+        if s.game {
+            return Ok(self.own.clone().acquire_many_owned(n).await?);
+        }
+        if let Ok(permit) = s.bulk.clone().try_acquire_many_owned(n) {
+            return Ok(permit);
+        }
+        // Either source may become available first. Never queue a flow's
+        // guaranteed write behind someone else's request for shared bytes.
+        Ok(tokio::select! {
+            biased;
+            p = self.own.clone().acquire_many_owned(n) => p?,
+            p = s.bulk.clone().acquire_many_owned(n) => p?,
+        })
+    }
 }
 
 // The client issues monotonically increasing IDs within a session. Retain
@@ -59,6 +99,19 @@ pub struct Flows {
 impl Flows {
     pub fn len(&self) -> usize {
         self.active.len()
+    }
+    pub fn usage(&self, game: bool) -> (usize, usize, usize) {
+        let dedicated = self
+            .active
+            .values()
+            .map(|flow| own_limit(game) - flow.own.available_permits())
+            .sum();
+        let blocked = self
+            .active
+            .values()
+            .filter(|f| f.feedback.borrow().blocked)
+            .count();
+        (self.len(), dedicated, blocked)
     }
     fn claim(&mut self, id: u64) -> bool {
         self.high = self.high.max(id);
@@ -83,20 +136,12 @@ impl Drop for Pipe {
         self.session.progress.remove(self.id);
         // Also release the peer when a SOCKS UDP association is cancelled
         // by closing the controlling TCP socket.
-        if self.notify_reset
-            && !self.flow.stop.is_cancelled()
-            && !self.session.stop.is_cancelled()
-            && let Some(path) = self.session.paths.choose(32, true, &[])
+        if self.notify_reset && !self.flow.stop.is_cancelled() && !self.session.stop.is_cancelled()
         {
             let id = self.id;
+            let session = self.session.clone();
             tokio::spawn(async move {
-                let _ = timeout(Duration::from_secs(2), async {
-                    let (mut tx, rx) = path.conn.open_bi().await?;
-                    tx.write_all(&[wire::RESET]).await?;
-                    wire::send(&mut tx, &id).await?;
-                    receipt(rx).await
-                })
-                .await;
+                let _ = timeout(Duration::from_secs(2), Control::Reset(id).send(&session)).await;
             });
         }
     }
@@ -106,6 +151,7 @@ fn reserve(s: &Arc<Session>, table: &mut Flows, id: u64) -> Result<Pipe> {
     let slot = s.slots.clone().try_acquire_owned().context("flow limit")?;
     let (tx, rx) = mpsc::channel(2 * MAX_STRIPES);
     let flow = Arc::new(Flow {
+        own: Arc::new(Semaphore::new(own_limit(s.game))),
         feedback: watch::channel(feedback::Report::default()).0,
         tx,
         consumed: 0.into(),
@@ -159,6 +205,7 @@ pub async fn fixed(s: &Arc<Session>, socket: TcpStream) -> Result<()> {
 
 pub async fn open(s: &Arc<Session>, target: Target, first: &[u8]) -> Result<Pipe> {
     let pipe = outgoing(s)?;
+    let _credit = pipe.flow.credit(s, first.len()).await?;
     connect(s, pipe.id, target, first).await?;
     Ok(pipe)
 }
@@ -182,12 +229,6 @@ async fn connect(s: &Arc<Session>, id: u64, target: Target, first: &[u8]) -> Res
         first.len() <= datagram::MAX_UDP,
         "initial request exceeds limit"
     );
-    let _credit = s
-        .bytes
-        .clone()
-        .acquire_many_owned(first.len() as u32)
-        .await?;
-
     let service = serde_json::to_vec(&target)?;
     let mut request = BytesMut::with_capacity(11 + service.len() + first.len());
     request.put_u8(wire::OPEN);
@@ -195,70 +236,11 @@ async fn connect(s: &Arc<Session>, id: u64, target: Target, first: &[u8]) -> Res
     request.put_u16(service.len() as u16);
     request.extend_from_slice(&service);
     request.extend_from_slice(first);
-    let request = request.freeze();
-    let n = first.len();
-    let path = s.paths.choose(n, true, &[]).context("no available path")?;
-    s.budget.acquire(path.group, n).await;
-    let grace = path.estimate.read().rtt.mul_f64(1.25) + Duration::from_millis(5);
-    let backup = async {
-        let other = s
-            .paths
-            .choose(n, true, &[&path])
-            .or_else(|| {
-                // A lost single-path OPEN can otherwise wait for a QUIC
-                // probe timeout. A second stream uses the same admission ID.
-                (path.estimate.read().loss >= 0.025 && path.conn.close_reason().is_none())
-                    .then(|| path.clone())
-            })
-            .context("no alternate path")?;
-        let retry = |candidate: Arc<Path>| {
-            let request = &request;
-            async move {
-                s.budget.acquire(candidate.group, n).await;
-                s.count.open_retries.fetch_add(1, Relaxed);
-                s.count.rescued.fetch_add(n as u64, Relaxed);
-                request_open(&candidate, request, n).await
-            }
-        };
-        // A data copy cannot bypass a missing OPEN. Cover a third
-        // entrance for games, or stagger a retry when both copies are
-        // exposed to loss on the same route. All share one admission.
-        if n <= 384 && parallel(s, n) {
-            if s.game
-                && let Some(third) = s.paths.choose(n, true, &[&path, &other])
-            {
-                return race(retry(other), retry(third), std::future::ready(())).await;
-            }
-            if other.route == path.route && path.estimate.read().loss >= 0.025 {
-                return race(
-                    retry(other),
-                    retry(path.clone()),
-                    sleep(Duration::from_millis(2)),
-                )
-                .await;
-            }
-        }
-        retry(other).await
+    let open = Control::Open {
+        frame: request.freeze(),
+        payload: first.len(),
     };
-    let trigger = async {
-        if !parallel(s, n) {
-            sleep(grace).await;
-        }
-    };
-    timeout(
-        OPEN_TIMEOUT,
-        race(request_open(&path, &request, n), backup, trigger),
-    )
-    .await?
-}
-
-async fn request_open(p: &Path, request: &Bytes, n: usize) -> Result<()> {
-    let (mut tx, rx) = p.conn.open_bi().await?;
-    tx.set_priority(100)?;
-    tx.write_chunk(request.clone()).await?;
-    tx.finish()?;
-    p.data.fetch_add(n as u64, Relaxed);
-    receipt(rx).await
+    timeout(OPEN_TIMEOUT, open.send(s)).await?
 }
 
 // A second copy of OPEN can arrive before the first target connect finishes.
@@ -488,12 +470,7 @@ impl Pipe {
         let (reader, writer) = tokio::io::split(socket);
         let directions = async {
             tokio::try_join!(
-                sender::send(
-                    &self.session,
-                    self.id,
-                    self.flow.feedback.subscribe(),
-                    reader
-                ),
+                sender::send(&self.session, self.id, &self.flow, reader),
                 feedback::deliver(&self.session, self.id, &self.flow, &mut self.rx, writer),
             )
         };
@@ -507,28 +484,46 @@ impl Pipe {
     }
 }
 
-async fn race(
-    main: impl Future<Output = Result<()>>,
-    backup: impl Future<Output = Result<()>>,
-    trigger: impl Future<Output = ()>,
-) -> Result<()> {
-    tokio::pin!(main, backup);
-    tokio::select! {
-        result = &mut main => {
-            if result.is_ok() { return result; }
-            return backup.await.or(result);
-        }
-        _ = trigger => {}
-    }
-    tokio::select! {
-        result = &mut main => if result.is_ok() { result } else { backup.await.or(result) },
-        result = &mut backup => if result.is_ok() { result } else { main.await },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn every_open_flow_has_credit_when_the_shared_pool_is_exhausted() -> Result<()> {
+        for game in [false, true] {
+            let session = Session::new([1; 16], game, None, path::Budget::new(None, vec![]));
+            let max = own_limit(game);
+            let bulk = session
+                .bulk
+                .clone()
+                .try_acquire_many_owned(bulk_limit(game) as u32)?;
+            let mut held = Vec::new();
+            for _ in 0..MAX_FLOWS {
+                let pipe = outgoing(&session)?;
+                let credit = pipe
+                    .flow
+                    .credit(&session, max)
+                    .now_or_never()
+                    .expect("own window")?;
+                held.push((pipe, credit));
+            }
+            assert!(outgoing(&session).is_err());
+            assert_eq!(
+                session.status()["stream_bytes_in_flight"],
+                max * MAX_FLOWS + bulk.num_permits()
+            );
+            let (pipe, first) = held.pop().unwrap();
+            let next = pipe.flow.credit(&session, max);
+            tokio::pin!(next);
+            assert!(futures_util::poll!(&mut next).is_pending());
+            drop(first);
+            let restored = next.now_or_never().expect("woken by own delivery")?;
+            assert_eq!(restored.num_permits(), max);
+            session.stop.cancel();
+        }
+        Ok(())
+    }
 
     #[test]
     fn late_open_cannot_replay_a_request_after_close_or_window_advance() {

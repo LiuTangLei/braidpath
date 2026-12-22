@@ -640,6 +640,60 @@ class Transport(unittest.TestCase):
 
         until(drained)
 
+    def test_stalled_reader_isolated_and_resumes_at_the_exact_byte(self):
+        lab = self.lab
+        listener = lab.enter_context(socket.socket())
+        listener.bind((IP, 0))
+        listener.listen()
+        listener.settimeout(8)
+        lab.tcp_port = listener.getsockname()[1]
+        lab.single(stats=True)
+
+        def remote():
+            return json.loads(lab.server_stats.read_text())["sessions"]
+
+        def local():
+            return next(x["session"] for x in lab.state()["links"] if x["traffic"] == "tcp")
+
+        body = os.urandom((6 << 20) + 317)
+        for game in (False, True):
+            with self.subTest(game=game), ThreadPoolExecutor(1) as pool:
+                process = lab.client(game=game)
+                lab.ready(2)
+                with socket.socket() as slow:
+                    slow.settimeout(20)
+                    slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+                    slow.connect((IP, lab.fixed))
+                    slow.shutdown(socket.SHUT_WR)
+                    with listener.accept()[0] as source:
+                        source.settimeout(20)
+                        self.assertEqual(source.recv(1), b"")
+                        sending = pool.submit(source.sendall, body)
+                        until(lambda: local()["receiver_pauses"] and any(
+                            s["backpressured_streams"] for s in remote()
+                        ))
+                        # The first endpoint still isn't consuming anything.
+                        with tcp(lab.fixed) as other, listener.accept()[0] as target:
+                            target.settimeout(8)
+                            other.sendall(b"request")
+                            self.assertEqual(exact(target, 7), b"request")
+                            target.sendall(body[:32769])
+                            target.shutdown(socket.SHUT_WR)
+                            self.assertEqual(exact(other, 32769), body[:32769])
+                            self.assertEqual(other.recv(1), b"")
+                            other.shutdown(socket.SHUT_WR)
+                            self.assertEqual(target.recv(1), b"")
+                        self.assertEqual(exact(slow, len(body)), body)
+                        sending.result()
+                        source.shutdown(socket.SHUT_WR)
+                        self.assertEqual(slow.recv(1), b"")
+                until(lambda: all(
+                    not s["streams"] and not s["backpressured_streams"]
+                    and not s["stream_bytes_in_flight"] and not s["pending_receive_bytes"]
+                    for s in [local(), *remote()]
+                ))
+                lab.kill(process)
+
     def test_delivery_survives_a_one_way_outage_and_releases_both_ends(self):
         lab = self.lab
         lab.single(stats=True)
@@ -681,6 +735,60 @@ class Transport(unittest.TestCase):
             )
 
         until(drained)
+
+    def test_half_close_and_next_open_survive_two_missing_return_paths(self):
+        lab = self.lab
+        listener = lab.enter_context(socket.socket())
+        listener.bind((IP, 0))
+        listener.listen(4)
+        listener.settimeout(6)
+        lab.tcp_port = listener.getsockname()[1]
+        lab.single(stats=True)
+        paths = [
+            Shaper(lab, lab.entry, SimpleNamespace(
+                delay_ms=delay, mbps=95, queue_ms=22, loss=0
+            ), seed)
+            for seed, delay in enumerate([2, 7, 28])
+        ]
+        lab.client([p.port for p in paths], extra=["--paths", "3"])
+        lab.ready(3)
+
+        def remote():
+            return max(json.loads(lab.server_stats.read_text())["sessions"],
+                       key=lambda s: s["progress_reports_tx"])
+
+        def drained():
+            local = next(x["session"] for x in lab.state()["links"] if x["traffic"] == "tcp")
+            return all(not s["streams"] and not s["stream_bytes_in_flight"]
+                       and not s["pending_receive_bytes"] for s in (local, remote()))
+
+        with tcp(lab.fixed) as app, listener.accept()[0] as peer:
+            peer.settimeout(6)
+            app.sendall(b"query")
+            app.shutdown(socket.SHUT_WR)
+            self.assertEqual(exact(peer, 5), b"query")
+            self.assertEqual(peer.recv(1), b"")
+            peer.sendall(b"start")
+            self.assertEqual(exact(app, 5), b"start")
+            until(lambda: remote()["progress_reports_tx"] and not remote()["stream_bytes_in_flight"])
+            for p in paths[:2]:
+                p.channels[0].enabled = False
+            peer.sendall(b"finish")
+            peer.shutdown(socket.SHUT_WR)
+            self.assertEqual(exact(app, 6), b"finish")
+            self.assertEqual(app.recv(1), b"")
+        until(drained, 4)
+        self.assertTrue(all(p.channels[0].stats["blackhole"] for p in paths[:2]))
+
+        with tcp(lab.fixed) as app, listener.accept()[0] as peer:
+            peer.settimeout(6)
+            app.sendall(b"next")
+            app.shutdown(socket.SHUT_WR)
+            self.assertEqual(exact(peer, 4), b"next")
+            self.assertEqual(peer.recv(1), b"")
+            peer.shutdown(socket.SHUT_WR)
+            self.assertEqual(app.recv(1), b"")
+        until(drained, 4)
 
     def test_opaque_path_restart_starts_clean_sequence_space(self):
         lab = self.lab

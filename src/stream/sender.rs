@@ -125,7 +125,7 @@ impl Write<'_> {
             };
             if protect
                 && let Ok(credit) = s
-                    .bytes
+                    .bulk
                     .clone()
                     .try_acquire_many_owned(repair::overhead(n) as u32)
             {
@@ -159,6 +159,8 @@ struct Ledger {
     sent_bytes: u64,
     held_to: u64,
     gap_since: Option<Instant>,
+    blocked: bool,
+    progress: Option<Instant>,
 }
 impl Ledger {
     fn apply(&mut self, report: &Report, sent: u64, finished: bool) -> Result<()> {
@@ -167,6 +169,7 @@ impl Ledger {
             cursor <= sent && report.furthest() <= sent,
             "progress ahead of sender"
         );
+        ensure!(!report.blocked || cursor < sent, "blocked beyond data");
         ensure!(
             report.through & FIN == 0
                 || (finished
@@ -185,12 +188,14 @@ impl Ledger {
             }
             false
         });
-        if cursor != self.through {
+        if cursor != self.through || report.blocked || self.blocked {
             self.gap_since = None;
+            self.progress = Some(Instant::now());
         }
+        self.blocked = report.blocked;
         self.through = cursor;
         self.held_to = report.furthest();
-        if self.held_to > cursor {
+        if !self.blocked && self.held_to > cursor {
             self.gap_since.get_or_insert_with(Instant::now);
         }
         Ok(())
@@ -273,9 +278,23 @@ impl Ledger {
         let mut writes = Vec::new();
         let mut repaired = 0;
         let now = Instant::now();
+        if self.blocked {
+            ensure!(
+                self.progress
+                    .is_some_and(|at| now.duration_since(at) < IO_TIMEOUT),
+                "receiver stopped reporting"
+            );
+            return Ok(writes);
+        }
         for (&sequence, r) in &mut self.records {
             let age = now.saturating_duration_since(r.issued);
-            ensure!(age < IO_TIMEOUT, "delivery timed out");
+            ensure!(
+                age < IO_TIMEOUT
+                    || self
+                        .progress
+                        .is_some_and(|at| now.duration_since(at) < IO_TIMEOUT),
+                "delivery timed out"
+            );
             let first = &r.path;
             let e = *first.estimate.read();
             // Recovery belongs to the flight that created the gap. A
@@ -345,6 +364,7 @@ impl Ledger {
 // The caller owns the buffer so cancellation retains already-read bytes.
 async fn read_chunk<R: AsyncRead + Unpin>(
     s: &Session,
+    flow: &Flow,
     reader: &mut R,
     buffer: &mut BytesMut,
     limit: usize,
@@ -353,19 +373,20 @@ async fn read_chunk<R: AsyncRead + Unpin>(
         buffer.reserve(limit);
         reader.take(limit as u64).read_buf(buffer).await?;
     }
-    Ok(s.bytes
-        .clone()
-        .acquire_many_owned(buffer.len() as u32)
-        .await?)
+    flow.credit(s, buffer.len()).await
 }
 
 pub(super) async fn send<R: AsyncRead + Unpin>(
     s: &Session,
     id: u64,
-    mut reports: watch::Receiver<Report>,
+    flow: &Flow,
     mut reader: R,
 ) -> Result<()> {
-    let chunk = s.budget.chunk().min(if s.game { 4096 } else { BLOCK });
+    let mut reports = flow.feedback.subscribe();
+    let chunk = s
+        .budget
+        .chunk()
+        .min(if s.game { GAME_BLOCK } else { BLOCK });
     let mut sent = 0;
     let paused = watch::channel(0u64).0;
     let mut ledger = Ledger::default();
@@ -381,8 +402,9 @@ pub(super) async fn send<R: AsyncRead + Unpin>(
     let mut ready = VecDeque::<(Bytes, OwnedSemaphorePermit)>::new();
     while !finished || !ready.is_empty() || !ledger.records.is_empty() {
         let capacity = s.capacity.notified();
-        let dispatch =
-            ledger.records.len() < MAX_STRIPES && sent - ledger.through < MAX_STRIPES as u64;
+        let dispatch = !ledger.blocked
+            && ledger.records.len() < MAX_STRIPES
+            && sent - ledger.through < MAX_STRIPES as u64;
         let finishing = finished && ready.len() <= 16;
         if dispatch
             && let Some((data, permit)) = ready.front_mut()
@@ -408,13 +430,12 @@ pub(super) async fn send<R: AsyncRead + Unpin>(
             continue;
         }
         // Staged data has no sequence or peer-side reorder slot yet.
-        // Count it separately from dispatched stripes. Keep a quarter of
-        // the shared budget available for unrelated interactive streams.
+        // Keep half the borrowing pool free for other active transfers.
         let prefetch = !s.game
             && !s.budget.limited
             && ready.len() < 32
-            && s.bytes.available_permits() >= 16 << 20;
-        let can_read = !finished && ((dispatch && ready.is_empty()) || prefetch);
+            && s.bulk.available_permits() >= bulk_limit(false) / 2;
+        let can_read = !ledger.blocked && !finished && ((dispatch && ready.is_empty()) || prefetch);
         // A header coalesced with a large write must reach the target in
         // the first flight. The rest can immediately use full-size stripes.
         let limit = if sent == 0 { chunk.min(1024) } else { chunk };
@@ -429,7 +450,7 @@ pub(super) async fn send<R: AsyncRead + Unpin>(
                     r.retry=true;
                 }
             }
-            _=tick.tick(), if !ledger.records.is_empty()=> {
+            _=tick.tick(), if ledger.blocked || !ledger.records.is_empty()=> {
                 for write in ledger.repair(s,*paused.borrow())?{
                     pending.push(write.run(s,id,&paused));
                 }
@@ -437,7 +458,7 @@ pub(super) async fn send<R: AsyncRead + Unpin>(
             // Transport ACKs can open a much larger window while the
             // first full stripe is still waiting for its delivery receipt.
             _ = capacity, if dispatch && !ready.is_empty() => {}
-            credit = read_chunk(s, &mut reader, &mut buffer, limit), if can_read => {
+            credit = read_chunk(s, flow, &mut reader, &mut buffer, limit), if can_read => {
                 finished = buffer.is_empty();
                 ready.push_back((buffer.split().freeze(), credit?));
             }

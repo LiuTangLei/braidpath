@@ -7,12 +7,15 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use wire::Id;
 
+pub const MAX_PATHS: usize = 8;
+
 #[derive(Default)]
 pub struct Counters {
     pub late_stripes: AtomicU64,
     pub reports: AtomicU64,
     pub feedback_batches: AtomicU64,
     pub reported_gaps: AtomicU64,
+    pub receiver_pauses: AtomicU64,
     pub peak_reorder: AtomicU64,
     pub gap_repairs: AtomicU64,
     pub rescued: AtomicU64,
@@ -38,17 +41,12 @@ pub struct Session {
     pub capacity: Arc<tokio::sync::Notify>,
     pub progress: stream::Publisher,
     pub slots: Arc<Semaphore>,
-    pub bytes: Arc<Semaphore>,
+    pub bulk: Arc<Semaphore>,
     pub received: Arc<Semaphore>,
     pub reorder: Arc<Semaphore>,
     pub dgrams: datagram::Port,
     pub count: Counters,
     pub stop: CancellationToken,
-}
-fn send_limit(game: bool) -> usize {
-    // A game session shares at most two short TCP stripes between all
-    // application connections. Leave the rest of the window to datagrams.
-    if game { 8192 } else { 64 << 20 }
 }
 impl Session {
     pub fn new(
@@ -71,12 +69,12 @@ impl Session {
             measured: tokio::sync::Notify::new(),
             capacity: Arc::default(),
             progress: stream::Publisher::default(),
-            slots: Arc::new(Semaphore::new(512)),
+            slots: Arc::new(Semaphore::new(stream::MAX_FLOWS)),
             received: Arc::new(Semaphore::new(96 << 20)),
             // Even when every selective receipt has been spent, leave the
             // full sender window available to close holes in the sequence.
             reorder: Arc::new(Semaphore::new(if game { 0 } else { 32 << 20 })),
-            bytes: Arc::new(Semaphore::new(send_limit(game))),
+            bulk: Arc::new(Semaphore::new(stream::bulk_limit(game))),
             dgrams: datagram::Port::new(tx, incoming),
             count: Counters::default(),
             stop: CancellationToken::new(),
@@ -96,7 +94,7 @@ impl Session {
     pub fn attach(self: &Arc<Self>, path: Arc<Path>) -> Result<()> {
         let mut paths = self.paths.0.write();
         ensure!(
-            !self.stop.is_cancelled() && paths.len() < 8,
+            !self.stop.is_cancelled() && paths.len() < MAX_PATHS,
             "session full or closed"
         );
         self.budget.routes.join(&path, &self.capacity);
@@ -188,17 +186,21 @@ impl Session {
         }
     }
     pub fn status(&self) -> serde_json::Value {
+        let (streams, dedicated, blocked) = self.streams.lock().usage(self.game);
+        let borrowed = stream::bulk_limit(self.game) - self.bulk.available_permits();
         json!({"mode":if self.game{"game"}else{"default"},"paths":self.paths.status(),
-            "streams":self.streams.lock().len(),"udp_flows":self.dgrams.len(),
+            "streams":streams,"udp_flows":self.dgrams.len(),
             "open_retries":self.count.open_retries.load(Relaxed),
             "late_stripes":self.count.late_stripes.load(Relaxed),
             "progress_batches_tx":self.count.feedback_batches.load(Relaxed),
             "progress_reports_tx":self.count.reports.load(Relaxed),
             "out_of_order_reports_tx":self.count.reported_gaps.load(Relaxed),
+            "receiver_pauses":self.count.receiver_pauses.load(Relaxed),
+            "backpressured_streams":blocked,
             "max_reorder_bytes":self.count.peak_reorder.load(Relaxed),
             "gap_repairs_tx":self.count.gap_repairs.load(Relaxed),
             "pending_receive_bytes":(96<<20)-self.received.available_permits(),
-            "stream_bytes_in_flight":send_limit(self.game)-self.bytes.available_permits(),
+            "stream_bytes_in_flight":dedicated+borrowed,
             "rescued_bytes_tx":self.count.rescued.load(Relaxed),"expired":self.count.expired.load(Relaxed),
             "datagrams_delivered":self.count.delivered.load(Relaxed),
             "recovered_fragments":self.count.recovered.load(Relaxed),

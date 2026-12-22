@@ -109,6 +109,7 @@ braidpath mesh-client --connect 192.0.2.20:7443 --connection-key local/client-ke
 - 路径上的 `outbound_extra_us` 表示相对当轮最快去程多出的微秒数。没有可比较的样本时为 `null`。`startup_bps` 记录建立路径时测得的窄带起速提示，0 表示未采纳。该值保留用于诊断，实际调速会随反馈更新。
 - `controller.return_recovered` 表示已观察到本路径的回程延迟先升后降。`controller.startup_retested` 表示控制器据此恢复了起速探测。ECN 或持续拥塞会撤销该状态。
 - 路径上的 `accepted_bytes` 是接收端确认且能唯一归于该路径的数据量，`delivery_bps` 是按接收端时钟估计的比特率。重复发送过的块不参与估计，0 表示没有有效样本。
+- `receiver_pauses` 累计本端写入目标时进入背压的次数，持续等待期间的重复通知不重复计数。`backpressured_streams` 是当前收到对端背压通知、暂停发送的流数。
 - `progress_batches_tx` 统计发起的进度批次，同批跨路副本只计一次。`progress_reports_tx` 统计批次内的流进度报告数，`out_of_order_reports_tx` 统计包含乱序数据的报告。`max_reorder_bytes` 是单条流在报告时保留的乱序数据峰值，`gap_repairs_tx` 是因交付缺口安排补发的字节数。
 - 中继的 `dropped` 合计上下行限速丢弃 `limited_up`、`limited_down`、队列已满 `queue_full`、映射超限 `peer_limit` 与转发任务错误 `peer_errors`。这些事件不等同于网络丢包。上下行的 `deferred_up`、`deferred_down` 记录进入延迟发送的次数。
 - 同一会话里 `route` 相同的路径使用相同的入口、上行和中继组合。不同编号仍可能共享底层瓶颈。

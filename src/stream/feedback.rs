@@ -6,11 +6,15 @@ use super::*;
 const WORDS: usize = MAX_STRIPES / 64;
 const PREFIX: usize = 24;
 const LIMIT: usize = PREFIX + WORDS * 8;
+// The high bit belongs to the receiver, never to the ordered sequence.
+// A stalled write neither acknowledges its bytes nor implies a lost packet.
+const BLOCKED: u64 = 1 << 63;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Report {
     pub tick_us: u64,
     pub through: u64,
+    pub blocked: bool,
     held: [u64; WORDS],
 }
 
@@ -41,7 +45,7 @@ impl Report {
     fn encode(&self, id: u64) -> Bytes {
         let mut data = BytesMut::with_capacity(LIMIT);
         data.put_u64(id);
-        data.put_u64(self.tick_us);
+        data.put_u64(self.tick_us | if self.blocked { BLOCKED } else { 0 });
         data.put_u64(self.through);
         if let Some(i) = self.held.iter().rposition(|&w| w != 0) {
             for &word in &self.held[..=i] {
@@ -57,14 +61,19 @@ impl Report {
             "invalid progress size"
         );
         let id = data.get_u64();
-        let tick_us = data.get_u64();
+        let clock = data.get_u64();
+        let tick_us = clock & !BLOCKED;
+        let blocked = clock & BLOCKED != 0;
         let through = data.get_u64();
         ensure!(
             id != 0 && tick_us != 0 && (through & !FIN) < FIN - MAX_STRIPES as u64,
             "invalid progress"
         );
         let mut held = [0; WORDS];
-        ensure!(through & FIN == 0 || data.is_empty(), "held data after FIN");
+        ensure!(
+            through & FIN == 0 || (!blocked && data.is_empty()),
+            "nonterminal FIN"
+        );
         let mut count = 0;
         for word in &mut held[..data.len() / 8] {
             *word = data.get_u64();
@@ -79,6 +88,7 @@ impl Report {
             Self {
                 tick_us,
                 through,
+                blocked,
                 held,
             },
         ))
@@ -120,40 +130,9 @@ pub(super) async fn receive(s: &Session, mut rx: RecvStream) -> Result<()> {
     Ok(())
 }
 
-async fn emit(path: &Path, data: Bytes, confirm: bool) -> Result<()> {
-    let mut tx = path.conn.open_uni().await?;
-    tx.set_priority(100)?;
-    tx.write_chunk(data).await?;
-    tx.finish()?;
-    if confirm {
-        ensure!(tx.stopped().await?.is_none(), "progress refused");
-    }
-    Ok(())
-}
-
-async fn publish(s: &Session, data: Bytes, closing: bool) -> Result<()> {
-    let path = s
-        .paths
-        .choose(data.len(), true, &[])
-        .context("no return path")?;
+async fn publish(s: &Session, frame: Bytes, closing: bool) -> Result<()> {
     s.count.feedback_batches.fetch_add(1, Relaxed);
-    let Some(other) = s.paths.choose(data.len(), true, &[&path]) else {
-        return emit(&path, data, false).await;
-    };
-    if closing {
-        let (a, b) = tokio::join!(emit(&path, data.clone(), false), emit(&other, data, false));
-        return a.or(b);
-    }
-    // Control messages do not wait behind one another. Only a missed
-    // transport acknowledgement warrants an extra copy on another path.
-    let deadline = path.conn.rtt() * 2 + net::ACK_DELAY;
-    if !matches!(
-        timeout(deadline, emit(&path, data.clone(), true)).await,
-        Ok(Ok(()))
-    ) {
-        emit(&other, data, false).await?;
-    }
-    Ok(())
+    Control::Progress { frame, closing }.send(s).await
 }
 
 #[derive(Default)]
@@ -177,12 +156,13 @@ impl Publisher {
     fn update(&self, id: u64, report: Report, count: usize) {
         let mut p = self.pending.lock();
         let wake = p.latest.is_empty();
+        let blocked = report.blocked;
         p.latest.insert(id, report);
         p.updates += count;
         if wake {
             self.ready.notify_one();
         }
-        if p.updates >= MAX_STRIPES / 8 || p.latest.len() >= GROUP {
+        if blocked || p.updates >= MAX_STRIPES / 8 || p.latest.len() >= GROUP {
             self.full.notify_one();
         }
     }
@@ -233,6 +213,18 @@ impl Publisher {
 }
 
 impl Report {
+    fn snapshot(&mut self, s: &Session, next: u64, ordered: &BTreeMap<u64, Stripe>, blocked: bool) {
+        self.tick_us = (s.started.elapsed().as_micros() as u64).max(self.tick_us + 1);
+        self.through = next;
+        self.blocked = blocked;
+        self.held.fill(0);
+        for (&seq, stripe) in ordered {
+            if stripe.retained.is_some() {
+                self.retain(seq);
+            }
+        }
+    }
+
     fn count(&self, s: &Session) {
         s.count.reports.fetch_add(1, Relaxed);
         if self.held.iter().any(|&w| w != 0) {
@@ -287,7 +279,30 @@ pub(super) async fn deliver<W: AsyncWrite + Unpin>(
                     next |= FIN;
                     break;
                 }
-                writer.write_all(&stripe.data).await?;
+                // Pin the original write across notifications. Restarting
+                // write_all after a partial write would duplicate a prefix.
+                let write = writer.write_all(&stripe.data);
+                tokio::pin!(write);
+                if let std::task::Poll::Ready(result) = futures_util::poll!(&mut write) {
+                    result?;
+                } else {
+                    let mut delay = net::ACK_DELAY * 2;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            result = &mut write => { result?; break; }
+                            _ = sleep(delay) => {
+                                if !report.blocked {
+                                    session.count.receiver_pauses.fetch_add(1, Relaxed);
+                                }
+                                flow.consumed.store(next, Relaxed);
+                                report.snapshot(session, next, &ordered, true);
+                                session.progress.update(id, report.clone(), 1);
+                                delay = IO_TIMEOUT / 3;
+                            }
+                        }
+                    }
+                }
                 if stripe.retained.is_some() {
                     retained_bytes -= stripe.data.len() as u64;
                 }
@@ -304,14 +319,7 @@ pub(super) async fn deliver<W: AsyncWrite + Unpin>(
             .fetch_max(retained_bytes, Relaxed);
         // One monotonic receiver clock for every flow. Preserve strict
         // ordering even when its resolution is coarser than a burst.
-        report.tick_us = (session.started.elapsed().as_micros() as u64).max(report.tick_us + 1);
-        report.through = next;
-        report.held.fill(0);
-        for (&seq, stripe) in &ordered {
-            if stripe.retained.is_some() {
-                report.retain(seq);
-            }
-        }
+        report.snapshot(session, next, &ordered, false);
         if next & FIN != 0 {
             session.progress.remove(id);
             report.count(session);
@@ -380,6 +388,30 @@ mod tests {
         assert!(r.covers(800, true));
         assert!(!r.covers(799, true));
     }
+
+    #[test]
+    fn blocked_front_keeps_its_credit_and_the_original_report_clock() {
+        let mut r = Report {
+            tick_us: 123,
+            through: 71,
+            blocked: true,
+            ..Default::default()
+        };
+        r.retain(72);
+        r.retain(582);
+        let wire = r.encode(3);
+        assert_eq!(wire.len(), LIMIT);
+        let (_, decoded) = Report::decode(wire).unwrap();
+        assert!(decoded.blocked);
+        assert_eq!(decoded.tick_us, 123);
+        assert!(decoded.covers(70, false));
+        assert!(!decoded.covers(71, false));
+        assert!(decoded.covers(72, false));
+        assert!(decoded.covers(582, false));
+        r.held.fill(0);
+        r.through |= FIN;
+        assert!(Report::decode(r.encode(3)).is_err());
+    }
     #[tokio::test]
     async fn wire_ack_frees_the_path_but_only_cross_path_delivery_frees_memory() -> Result<()> {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
@@ -405,7 +437,7 @@ mod tests {
             peers.push(peer);
         }
         let pipe = outgoing(&s)?;
-        let capacity = s.bytes.available_permits();
+        let capacity = pipe.flow.own.available_permits();
         let (mut app, reader) = tokio::io::duplex(4096);
         let probe = async {
             app.write_all(&[42; 1024]).await?;
@@ -418,7 +450,7 @@ mod tests {
             while s.paths.0.read().iter().any(|p| p.flight.load(Relaxed) > 0) {
                 sleep(Duration::from_millis(1)).await;
             }
-            assert_eq!(s.bytes.available_permits(), capacity - 1024);
+            assert_eq!(pipe.flow.own.available_permits(), capacity - 1024);
             let mut tx = other.open_uni().await?;
             tx.write_chunk(batch([(
                 pipe.id,
@@ -430,14 +462,14 @@ mod tests {
             )]))
             .await?;
             tx.finish()?;
-            while s.bytes.available_permits() != capacity {
+            while pipe.flow.own.available_permits() != capacity {
                 sleep(Duration::from_millis(1)).await;
             }
             Ok::<_, anyhow::Error>(())
         };
         timeout(Duration::from_secs(3),async{
             tokio::select!{
-                res=sender::send(&s,pipe.id,pipe.flow.feedback.subscribe(),reader)=>bail!("sender ended early: {res:?}"),
+                res=sender::send(&s,pipe.id,&pipe.flow,reader)=>bail!("sender ended early: {res:?}"),
                 res=probe=>res
             }
         }).await??;
