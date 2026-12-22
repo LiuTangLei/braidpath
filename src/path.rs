@@ -81,7 +81,10 @@ impl Budget {
         self.relay_at(n, now)
     }
     fn relay_at(&self, n: usize, now: Instant) -> Option<Instant> {
-        let queue = Duration::from_millis(4);
+        // Keep the last half millisecond of admission for short packets.
+        // Otherwise one bulk burst can shut out the reverse ACKs and
+        // independent interactive flows. All packets still pay full cost.
+        let queue = Duration::from_micros(if n <= 512 { 4000 } else { 3500 });
         let wait = self.charge_at(0, n, now, Duration::from_millis(8), queue);
         (wait <= queue).then(|| now + wait)
     }
@@ -423,15 +426,38 @@ mod tests {
         for _ in 0..9 {
             assert_eq!(budget.relay_at(1000, start), Some(start));
         }
-        for i in 1..=4 {
+        for i in 1..=3 {
             assert_eq!(budget.relay_at(1000, start), Some(start + ms(i)));
         }
         assert_eq!(budget.relay_at(1000, start), None);
-        assert_eq!(budget.relay_at(1000, start + ms(1)), Some(start + ms(5)));
+        assert_eq!(budget.relay_at(1000, start + ms(1)), Some(start + ms(4)));
         // Deferred bytes count against the same budget as local traffic.
         assert_eq!(
             budget.charge_at(0, 1000, start, ms(2), Duration::ZERO),
-            ms(12)
+            ms(11)
+        );
+    }
+    #[test]
+    fn bulk_admission_leaves_room_for_short_packets_on_the_same_budget() {
+        let budget = Budget::new(Some(80_000_000), vec![]);
+        let start = Instant::now();
+        // 1250 bytes serialize in 125 us. The next packet would start at
+        // 3625 us of queueing, beyond the bulk cutoff.
+        for _ in 0..93 {
+            assert!(budget.relay_at(1250, start).is_some());
+        }
+        assert_eq!(budget.relay_at(1250, start), None);
+        for i in 0..8 {
+            assert_eq!(
+                budget.relay_at(500, start),
+                Some(start + Duration::from_micros(3625 + i * 50))
+            );
+        }
+        assert_eq!(budget.relay_at(64, start), None);
+        assert_eq!(budget.relay_at(1250, start), None);
+        assert_eq!(
+            budget.relay_at(1250, start + Duration::from_millis(1)),
+            Some(start + Duration::from_micros(4025))
         );
     }
     #[test]
