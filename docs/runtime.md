@@ -110,7 +110,7 @@ braidpath mesh-client --connect 192.0.2.20:7443 --connection-key local/client-ke
 - `controller.return_recovered` 表示已观察到本路径的回程延迟先升后降。`controller.startup_retested` 表示控制器据此恢复了起速探测。ECN 或持续拥塞会撤销该状态。
 - 路径上的 `accepted_bytes` 是接收端确认且能唯一归于该路径的数据量，`delivery_bps` 是按接收端时钟估计的比特率。重复发送过的块不参与估计，0 表示没有有效样本。
 - `receiver_pauses` 累计本端写入目标时进入背压的次数，持续等待期间的重复通知不重复计数。`backpressured_streams` 是当前收到对端背压通知、暂停发送的流数。
-- `progress_batches_tx` 统计发起的进度批次，同批跨路副本只计一次。`progress_reports_tx` 统计批次内的流进度报告数，`out_of_order_reports_tx` 统计包含乱序数据的报告。`max_reorder_bytes` 是单条流在报告时保留的乱序数据峰值，`gap_repairs_tx` 是因交付缺口安排补发的字节数。
+- `progress_batches_tx` 统计发起的进度批次，同批跨路副本只计一次。`progress_reports_tx` 统计批次内的流进度报告数，`out_of_order_reports_tx` 统计包含乱序数据的报告。`max_reorder_bytes` 是单条流在报告时保留的乱序数据峰值，`gap_repairs_tx` 是因交付缺口安排补发的字节数。`tail_probes_tx` 是同一路由上为未获交付确认的短请求及半关闭标记安排的延时补发次数。
 - 中继的 `dropped` 合计上下行限速丢弃 `limited_up`、`limited_down`、队列已满 `queue_full`、映射超限 `peer_limit` 与转发任务错误 `peer_errors`。这些事件不等同于网络丢包。上下行的 `deferred_up`、`deferred_down` 记录进入延迟发送的次数。
 - 同一会话里 `route` 相同的路径使用相同的入口、上行和中继组合。不同编号仍可能共享底层瓶颈。
 - `controller.mtu` 表示当前 QUIC 的 UDP 载荷上限。`controller` 下的 `startup`、`baseline_us`、`delivered_bps` 和 `train_bps` 用于排查启动速度和窗口变化。样本不足时部分估计会为空。`standing_us` 为持续排队的估计值，`variation_us` 为控制器近期观测到的波动。`warm_bytes` 和 `probe_bytes` 分别记录复用近期交付速率和首次 UDP 突发获得的额外窗口字节数。

@@ -736,6 +736,44 @@ class Transport(unittest.TestCase):
 
         until(drained)
 
+    def test_shared_outage_keeps_the_request_before_its_fin(self):
+        lab = self.lab
+        listener = lab.enter_context(socket.socket())
+        listener.bind((IP, 0))
+        listener.listen()
+        listener.settimeout(8)
+        lab.tcp_port = listener.getsockname()[1]
+        lab.single()
+        path = Shaper(lab, lab.entry, SimpleNamespace(
+            delay_ms=56, mbps=100, queue_ms=20, loss=0
+        ), 17)
+        lab.client([path.port], game=True, extra=["--paths", "2"])
+        lab.ready(2)
+
+        def local():
+            return next(x["session"] for x in lab.state()["links"] if x["traffic"] == "tcp")
+
+        with tcp(lab.fixed) as app, listener.accept()[0] as peer:
+            peer.settimeout(6)
+            peer.sendall(b"ready")
+            self.assertEqual(exact(app, 5), b"ready")
+            # Both QUIC connections share this uplink. Discard the entire
+            # first flight, including simultaneous copies and the FIN.
+            upstream = path.channels[0]
+            payload = os.urandom(128)
+            upstream.enabled = False
+            app.sendall(payload)
+            app.shutdown(socket.SHUT_WR)
+            until(lambda: upstream.stats["blackhole"] >= 3)
+            upstream.enabled = True
+            self.assertEqual(exact(peer, len(payload)), payload)
+            self.assertEqual(peer.recv(1), b"")
+            peer.shutdown(socket.SHUT_WR)
+            self.assertEqual(app.recv(1), b"")
+        until(lambda: not local()["streams"] and local()["tail_probes_tx"] > 0)
+        # Data and FIN have independent budgets of two each.
+        self.assertLessEqual(local()["tail_probes_tx"], 4)
+
     def test_half_close_and_next_open_survive_two_missing_return_paths(self):
         lab = self.lab
         listener = lab.enter_context(socket.socket())

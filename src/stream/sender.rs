@@ -15,6 +15,7 @@ struct Record {
     issued: Instant,
     round: Duration,
     retry: bool,
+    tail_probes: u8,
 }
 
 impl Drop for Record {
@@ -63,6 +64,28 @@ impl Record {
         exclude.extend(self.copies.iter().map(Arc::as_ref));
         s.paths
             .choose(self.data.len(), self.data.len() <= 2048, &exclude)
+    }
+
+    // Several connections on one route can lose their first flight together.
+    // Space the remaining attempts over the original RTT. Charge attempts to
+    // this record so later writes cannot replenish an older record's budget.
+    fn tail_probe(&self, s: &Session, e: path::Estimate, age: Duration) -> Option<Arc<Path>> {
+        let n = self.data.len();
+        if n > 384
+            || s.budget.limited
+            || self.tail_probes >= 2
+            || age < self.round * (1 + u32::from(self.tail_probes)) / 4
+            || age >= self.round
+            || self.copies.iter().any(|p| p.route != self.path.route)
+        {
+            return None;
+        }
+        if (!s.game && e.protection_loss(n, false) < 0.025)
+            || e.standing_queue(self.path.conn.min_rtt())
+        {
+            return None;
+        }
+        self.alternate(s).or_else(|| s.paths.choose(n, true, &[]))
     }
 }
 
@@ -227,6 +250,7 @@ impl Ledger {
             cancel: CancellationToken::new(),
             issued,
             retry: false,
+            tail_probes: 0,
         };
         let mut writes = vec![record.write(sequence, flight, false)];
         if n > 0 && parallel(s, n) {
@@ -286,6 +310,15 @@ impl Ledger {
             );
             return Ok(writes);
         }
+        // A FIN immediately following a short request is not a second
+        // application write. Protect both records, otherwise the peer can
+        // have the bytes but wait another transport timeout to see EOF.
+        let isolated_tail = self.records.len() == 1
+            || (self.records.len() == 2
+                && self
+                    .records
+                    .last_key_value()
+                    .is_some_and(|(_, r)| r.data.is_empty()));
         for (&sequence, r) in &mut self.records {
             let age = now.saturating_duration_since(r.issued);
             ensure!(
@@ -303,6 +336,15 @@ impl Ledger {
             let n = r.data.len();
             let urgent = n <= 2048;
             let lost = r.retry || first.conn.close_reason().is_some() || e.no_feedback(2);
+            if isolated_tail
+                && !lost
+                && let Some(path) = r.tail_probe(s, e, age)
+            {
+                r.tail_probes += 1;
+                s.count.tail_probes.fetch_add(1, Relaxed);
+                writes.push(r.copy(s, sequence, path, None));
+                continue;
+            }
             if !r.copies.is_empty()
                 && !r.retry
                 && r.copies
