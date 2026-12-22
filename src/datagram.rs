@@ -59,12 +59,23 @@ impl Message {
 // the original body, never previously bundled data.
 #[derive(Default)]
 struct Recent {
-    last: Option<Instant>,
+    next_backup: Option<Instant>,
     bodies: VecDeque<(Instant, Bytes)>,
     pair: Encoder,
     first: Option<Instant>,
 }
 impl Recent {
+    // An ACK or receive batch can compress two otherwise spaced arrivals.
+    // Charge both intervals and never let unused time accumulate past two.
+    fn allow_backup(&mut self, now: Instant, spacing: Duration) -> bool {
+        let next = self.next_backup.unwrap_or(now).max(now);
+        if next > now + spacing {
+            return false;
+        }
+        self.next_backup = Some(next + spacing);
+        true
+    }
+
     // A busy narrow route can afford a repair symbol for two messages
     // more readily than a full extra copy of each. Originals still
     // leave immediately. Carry the equation in the next datagram only
@@ -382,20 +393,17 @@ impl Session {
         {
             let health = *path.estimate.read();
             let loss = health.protection_loss(len, self.game);
-            let busy = health.standing_queue(path.conn.min_rtt());
+            let busy = if len <= 384 {
+                path.queued_outbound(health)
+            } else {
+                health.standing_queue(path.conn.min_rtt())
+            };
             // Bound speculative copies by the number of messages per
             // flight. A stream of small packets can fill a packet-limited
             // queue even if it occupies very little bandwidth.
             let spacing =
                 (health.rtt / 24).clamp(Duration::from_micros(2500), Duration::from_millis(10));
-            let sparse = self
-                .dgrams
-                .recent
-                .lock()
-                .last
-                .replace(start)
-                .is_none_or(|last| start.saturating_duration_since(last) >= spacing)
-                && len <= 384;
+            let sparse = len <= 384 && self.dgrams.recent.lock().allow_backup(start, spacing);
             msg.sparse = sparse && !self.game;
             let dense = !self.game && len <= 384 && !msg.sparse;
             let alternate = if self.game || (msg.sparse && !busy) {
@@ -976,6 +984,21 @@ async fn serve(s: &Session, flow: u64, first: Bytes, mut rx: mpsc::Receiver<Byte
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_bunched_messages_spend_two_protection_intervals() {
+        let t = Instant::now();
+        let spacing = Duration::from_millis(4);
+        let mut r = Recent::default();
+        for now in [t, t + Duration::from_secs(1)] {
+            assert!(r.allow_backup(now, spacing));
+            assert!(r.allow_backup(now, spacing));
+            assert!(!r.allow_backup(now + spacing / 2, spacing));
+            assert!(r.allow_backup(now + spacing, spacing));
+            assert!(!r.allow_backup(now + spacing, spacing));
+        }
+    }
+
     #[test]
     fn piggybacked_parity_recovers_either_loss_and_expires() {
         let groups = AtomicU64::new(0);

@@ -390,6 +390,12 @@ impl Ledger {
             {
                 continue;
             }
+            // Only speculative gap repair borrows against path loss.
+            // Failure recovery and short exchanges must remain live even
+            // when the path has stopped reporting outcomes altogether.
+            if gap && !lost && !urgent && !tail && !first.spend_gap_credit(n) {
+                continue;
+            }
             if gap {
                 s.count.gap_repairs.fetch_add(n as u64, Relaxed);
             }

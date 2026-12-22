@@ -138,6 +138,7 @@ pub struct Estimate {
     pub loss: f64,
     samples: u64,
     lossy_intervals: u8,
+    gap_credit: u64,
     queue: f64,
     rate: f64,
     // Start and round length of the outstanding flight. A later probe
@@ -146,6 +147,20 @@ pub struct Estimate {
     cwnd: u64,
 }
 impl Estimate {
+    // All TCP flows using a path see the same loss event. Reordering
+    // alone may spend one stripe but cannot keep refilling the budget.
+    fn account_loss(&mut self, lost: u64) {
+        self.gap_credit = self.gap_credit.saturating_add(lost).min(wire::BLOCK as u64);
+    }
+
+    fn spend_gap_credit(&mut self, bytes: usize) -> bool {
+        let Some(left) = self.gap_credit.checked_sub(bytes as u64) else {
+            return false;
+        };
+        self.gap_credit = left;
+        true
+    }
+
     pub fn can_protect_stream(&self, bytes: usize, flight: u64, base: Duration) -> bool {
         self.loss >= 0.035
             && !self.silent()
@@ -328,6 +343,7 @@ impl Path {
                 loss: 0.,
                 samples: 0,
                 lossy_intervals: 0,
+                gap_credit: wire::BLOCK as u64,
                 queue: 0.,
                 rate: 4e6,
                 unanswered: None,
@@ -339,6 +355,10 @@ impl Path {
         self.accepted.fetch_add(bytes as u64, Relaxed);
         self.receiver_us.fetch_max(tick, Relaxed);
     }
+    pub fn spend_gap_credit(&self, bytes: usize) -> bool {
+        self.estimate.write().spend_gap_credit(bytes)
+    }
+
     pub fn repair_room(&self, bytes: usize, e: Estimate, pressure: bool) -> bool {
         // A healthy leg may already hold its entire scheduling credit.
         // Admit a bounded leading repair ahead of that work. A tail
@@ -435,6 +455,7 @@ impl Path {
                 .saturating_sub(last.path.sent_packets);
             e.samples += n;
             let missing = next.path.lost_bytes.saturating_sub(last.path.lost_bytes);
+            e.account_loss(missing);
             if let Some(fraction) = loss.observe(good, missing) {
                 e.loss = fraction;
                 e.lossy_intervals = if missing as f64 >= 0.035 * (good as f64 + missing as f64) {
@@ -812,6 +833,7 @@ mod tests {
             loss: 0.,
             samples: 60,
             lossy_intervals: 0,
+            gap_credit: 0,
             queue: 0.,
             rate: 8e6,
             unanswered: None,
@@ -827,12 +849,39 @@ mod tests {
     }
 
     #[test]
+    fn gap_repair_cannot_multiply_a_single_loss_across_flows() {
+        let mut e = Estimate {
+            rtt: Duration::from_millis(70),
+            loss: 0.,
+            samples: 0,
+            lossy_intervals: 0,
+            gap_credit: wire::BLOCK as u64,
+            queue: 0.,
+            rate: 8e6,
+            unanswered: None,
+            cwnd: 512 << 10,
+        };
+        assert!(e.spend_gap_credit(wire::BLOCK));
+        e.account_loss(0);
+        assert!(!e.spend_gap_credit(1));
+        e.account_loss(1200);
+        assert!(!e.spend_gap_credit(8192));
+        e.account_loss(8192 - 1200);
+        assert!(e.spend_gap_credit(8192));
+        assert!(!e.spend_gap_credit(1));
+        e.account_loss(u64::MAX);
+        assert!(e.spend_gap_credit(wire::BLOCK));
+        assert!(!e.spend_gap_credit(1));
+    }
+
+    #[test]
     fn sporadic_loss_cannot_multiply_the_striped_window() {
         let mut e = Estimate {
             rtt: Duration::from_millis(70),
             loss: 0.15,
             samples: 500,
             lossy_intervals: 1,
+            gap_credit: 0,
             queue: 0.,
             rate: 8e6,
             unanswered: None,
@@ -854,6 +903,7 @@ mod tests {
             loss: 0.,
             samples: 0,
             lossy_intervals: 0,
+            gap_credit: 0,
             rate: 1e6,
             unanswered: None,
             cwnd: 12000,

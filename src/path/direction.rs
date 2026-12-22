@@ -15,6 +15,28 @@ struct Sample {
     sent: u64,
     inbound: Inbound,
     offset: Option<(Instant, i64)>,
+    forward_floor: Option<(Instant, i64)>,
+}
+
+impl Sample {
+    // This comparison is local to a path. An increase in the return
+    // delay changes the reply time but not the timestamp inside it.
+    fn outbound(&mut self, at: Instant, offset: i64) {
+        let floor = self.forward_floor.get_or_insert((at, offset));
+        if offset < floor.1 || at.saturating_duration_since(floor.0) > PERIOD * 8 {
+            *floor = (at, offset);
+        }
+        self.offset = Some((at, offset));
+    }
+
+    fn forward_clear(&self, now: Instant) -> bool {
+        self.offset
+            .zip(self.forward_floor)
+            .is_some_and(|((at, value), (_, floor))| {
+                now.saturating_duration_since(at) <= PERIOD * 2
+                    && value.saturating_sub(floor) <= 8_000
+            })
+    }
 }
 
 // Measure changes on the return leg separately from local send time.
@@ -125,12 +147,20 @@ impl Path {
             if current.sent == sent {
                 current.sent = 0;
                 let peer = u64::from_be_bytes(data[9..].try_into().unwrap());
-                current.offset = i64::try_from(peer)
-                    .ok()
-                    .map(|us| (Instant::now(), us - sent as i64));
+                if let Ok(us) = i64::try_from(peer) {
+                    current.outbound(Instant::now(), us - sent as i64);
+                }
                 changed.notify_one();
             }
         }
+    }
+
+    // Never use this exception to raise congestion windows, admit a
+    // bulk stripe or infer spare capacity on an unmeasured path.
+    pub fn queued_outbound(&self, estimate: Estimate) -> bool {
+        estimate.standing_queue(self.conn.min_rtt())
+            && (self.extra_us().is_none()
+                || !self.direction.pending.lock().forward_clear(Instant::now()))
     }
 
     pub fn extra_us(&self) -> Option<u64> {
@@ -216,6 +246,25 @@ impl Paths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_reply_is_distinct_from_a_late_forward_arrival() {
+        let now = Instant::now();
+        for offset in [-5_000_000, 3_000_000] {
+            let mut s = Sample::default();
+            assert!(!s.forward_clear(now));
+            s.outbound(now, offset);
+            let late = now + Duration::from_millis(150);
+            s.outbound(late, offset + 250);
+            assert!(s.forward_clear(late));
+            assert!(!s.forward_clear(late + 3 * PERIOD));
+            s.outbound(late + PERIOD, offset + 13_000);
+            assert!(!s.forward_clear(late + PERIOD));
+            s.outbound(late + 2 * PERIOD, offset - 5_000);
+            assert!(s.forward_clear(late + 2 * PERIOD));
+        }
+    }
+
     #[test]
     fn return_recovery_requires_a_rise_and_fall_in_the_same_epoch() {
         let t = Instant::now();
