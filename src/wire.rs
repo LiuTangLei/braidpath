@@ -12,6 +12,7 @@ pub const OPEN: u8 = 1;
 pub const CHUNK: u8 = 2;
 pub const RESET: u8 = 3;
 pub const PROTECTED: u8 = 4;
+pub const PROGRESS: u8 = 5;
 pub const BLOCK: usize = 64 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -23,6 +24,7 @@ pub struct Hello {
 pub enum Request {
     Directory,
     Health,
+    QualifyGame,
     Peer(Node),
     Lease {
         exit: String,
@@ -36,6 +38,7 @@ pub enum Request {
 }
 #[derive(Serialize, Deserialize)]
 pub enum Reply {
+    Qualified,
     Members {
         nodes: Vec<Node>,
         health: Option<serde_json::Value>,

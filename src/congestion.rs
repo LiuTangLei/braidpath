@@ -16,6 +16,23 @@ use std::{
 
 pub struct Adaptive;
 
+// At this rate the pacer's ten full packets take about 5 ms. Prefer
+// piggybacked protection over another UDP tuple while they are busy.
+const SHARED_QUEUE_RATE: f64 = 3_000_000.;
+
+// A busy handshake serializes several full packets and a small
+// acknowledgement. Start with four packets per observed delay spread
+// until the first stream ACKs can replace that estimate.
+pub fn initial_rate(packet: u64, spread: Duration) -> f64 {
+    (4. * packet as f64 / spread.as_secs_f64().max(0.001)).min(850_000.)
+}
+
+pub fn return_recovered(conn: &quinn::Connection) {
+    if let Ok(w) = conn.congestion_state().into_any().downcast::<Window>() {
+        let _ = w.reverse_drain.set(Instant::now());
+    }
+}
+
 pub fn mark_datagrams(conn: &quinn::Connection) {
     if let Ok(w) = conn.congestion_state().into_any().downcast::<Window>() {
         w.datagrams.store(true, Relaxed);
@@ -29,6 +46,28 @@ pub fn mark_datagrams(conn: &quinn::Connection) {
 pub struct Routes(parking_lot::Mutex<HashMap<(usize, IpAddr), Weak<Service>>>);
 
 impl Routes {
+    fn related(&self, path: &crate::path::Path) -> Option<Arc<Service>> {
+        let key = (path.group, path.conn.remote_address().ip().to_canonical());
+        self.0.lock().get(&key).and_then(Weak::upgrade)
+    }
+    // A busy, low-rate sibling can be sharing a packet-limited queue.
+    // This applies to both directions: each additional UDP tuple used for
+    // a request can also cost an ACK on the download path.
+    pub fn narrow(&self, path: &crate::path::Path, now: Instant) -> bool {
+        self.related(path).is_some_and(|route| {
+            route
+                .narrow
+                .lock()
+                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(500))
+        })
+    }
+    pub fn receiving(&self, path: &crate::path::Path, now: Instant, rate: f64) {
+        if rate < SHARED_QUEUE_RATE
+            && let Some(service) = self.related(path)
+        {
+            *service.narrow.lock() = Some(now);
+        }
+    }
     pub fn join(&self, path: &crate::path::Path, signal: &Arc<tokio::sync::Notify>) {
         let conn = &path.conn;
         let Ok(w) = conn.congestion_state().into_any().downcast::<Window>() else {
@@ -37,6 +76,10 @@ impl Routes {
         let _ = w.feedback.set(Feedback {
             bytes: path.window.clone(),
             signal: signal.clone(),
+            pending: path.flight.clone(),
+            acknowledged: path.acknowledged.clone(),
+            pace: path.pace.clone(),
+            receiver: path.service.clone(),
         });
         w.publish();
         let key = (path.group, conn.remote_address().ip().to_canonical());
@@ -54,7 +97,10 @@ impl Routes {
 }
 
 #[derive(Default)]
-struct Service(parking_lot::Mutex<Option<Sample>>);
+struct Service {
+    sample: parking_lot::Mutex<Option<Sample>>,
+    narrow: parking_lot::Mutex<Option<Instant>>,
+}
 
 struct Sample {
     at: Instant,
@@ -70,7 +116,7 @@ impl Sample {
 }
 impl Service {
     fn record(&self, now: Instant, base: Duration, rate: f64) {
-        let mut sample = self.0.lock();
+        let mut sample = self.sample.lock();
         let confirmed = sample
             .as_ref()
             .filter(|s| s.current(now, base))
@@ -85,7 +131,7 @@ impl Service {
     // None is reserved for a genuinely new route. Stale or invalidated
     // measurements must not turn into permission to probe a second time.
     fn credit(&self, now: Instant, base: Duration) -> Option<u64> {
-        self.0.lock().as_ref().map(|s| {
+        self.sample.lock().as_ref().map(|s| {
             if s.current(now, base) {
                 (s.confirmed * base.as_secs_f64() / 4.) as u64
             } else {
@@ -99,9 +145,12 @@ pub fn snapshot(controller: Box<dyn Controller>) -> Option<serde_json::Value> {
     let w = controller.into_any().downcast::<Window>().ok()?;
     Some(serde_json::json!({
         "startup": w.startup,
+        "return_recovered": w.reverse_drain.get().is_some(),
+        "startup_retested": w.discovery == Discovery::Retested,
         "mtu": w.mtu,
         "warm_bytes": w.warm_bytes,
         "probe_bytes": w.probe_bytes,
+        "stream_pacing_bps": w.feedback.get().map_or(0, |f| f.pace.load(Relaxed) * 8),
         "baseline_us": (w.base != Duration::MAX).then_some(w.base.as_micros() as u64),
         "delivered_bps": (w.delivered_rate * 8.) as u64,
         "standing_us": w.standing.as_micros() as u64,
@@ -218,10 +267,23 @@ impl Train {
 struct Feedback {
     bytes: Arc<AtomicU64>,
     signal: Arc<tokio::sync::Notify>,
+    pending: Arc<AtomicU64>,
+    acknowledged: Arc<AtomicU64>,
+    pace: Arc<AtomicU64>,
+    receiver: Arc<AtomicU64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Discovery {
+    Initial,
+    Retested,
+    Revoked,
 }
 
 #[derive(Clone)]
 struct Window {
+    reverse_drain: Arc<OnceLock<Instant>>,
+    discovery: Discovery,
     feedback: Arc<OnceLock<Feedback>>,
     datagrams: Arc<AtomicBool>,
     service: Arc<OnceLock<Arc<Service>>>,
@@ -234,6 +296,7 @@ struct Window {
     start: Instant,
     last_ack: Instant,
     base: Duration,
+    min_rtt: Duration,
     mean: Duration,
     acked: u64,
     small_acked: u64,
@@ -265,6 +328,8 @@ struct Window {
 impl Window {
     fn new(now: Instant, mtu: u16) -> Self {
         Self {
+            reverse_drain: Arc::default(),
+            discovery: Discovery::Initial,
             feedback: Arc::default(),
             datagrams: Arc::default(),
             service: Arc::default(),
@@ -277,6 +342,7 @@ impl Window {
             start: now,
             last_ack: now,
             base: Duration::MAX,
+            min_rtt: Duration::MAX,
             mean: Duration::ZERO,
             acked: 0,
             small_acked: 0,
@@ -383,15 +449,31 @@ impl Window {
         }
         // A single delayed ACK cannot end discovery. Require a sustained
         // train, measured in bytes so ACK coalescing does not alter the rule.
-        let sustained = 6 * self.mtu;
+        let sustained = (self.cwnd / 6).clamp(6 * self.mtu, 24 * self.mtu);
         if self.rising_bytes >= sustained && self.cwnd >= 16 * self.mtu {
             self.startup = false;
             self.last_cut = now;
             // A modest overshoot after a measured, clean flight does not
             // require abandoning a quarter of the proven service rate.
             let delivered = (self.delivered_rate * self.base.as_secs_f64()) as u64;
-            let keep = if self.lost == 0 && self.loss_fraction < 0.01 && queue < threshold * 2 {
-                delivered.min(self.cwnd * 9 / 10)
+            let keep = if self.lost <= self.mtu * 2
+                && self.loss_fraction < 0.01
+                && queue < threshold * 2
+            {
+                // At low service rates even the minimum pacing burst
+                // can end discovery before the first full round. Count
+                // the delivery of this train, with the usual time margin.
+                let train = if self.probe_bytes > 0
+                    && self.cwnd <= 64 * self.mtu
+                    && self.train.last == now
+                    && self.train.delivered >= 6 * self.mtu
+                {
+                    let floor = self.base.min(self.min_rtt);
+                    (self.train.service(floor) * self.base.as_secs_f64()) as u64
+                } else {
+                    0
+                };
+                delivered.min(self.cwnd * 9 / 10).max(train.min(self.cwnd))
             } else {
                 0
             };
@@ -405,23 +487,87 @@ impl Window {
             // Rate hints can be compressed by the receiver. Use them
             // only to bootstrap a small window. Once several full
             // trains are in flight, rely on the ordinary ACK clock.
+            // On a short RTT a single compressed ACK spans much of the
+            // flight. Use a new full train at the floor and a smaller cap.
+            let short = self.base <= Duration::from_millis(30);
+            let prompt = short
+                && self.probe_acked >= 6 * self.mtu
+                && self.train.delivered >= 6 * self.mtu
+                && self.train.last == now
+                && raw <= self.base + Duration::from_micros(900);
             if self.cwnd <= 128 * self.mtu
-                && !near
                 && !missing
                 && self.loss_fraction < 0.01
                 && queue < threshold / 2
-                && self.base > Duration::from_millis(30)
+                // A slow handshake can overstate the propagation floor
+                // until several ACKs have arrived. Compressed ACKs alone
+                // must not turn that initial delay into a large jump.
+                && (self.base.saturating_sub(self.min_rtt) <= threshold
+                    || raw <= self.min_rtt.saturating_add(threshold))
+                && (!short || prompt)
                 && now.saturating_duration_since(self.last_probe) >= self.base
             {
                 // A few early ACKs for the new flight can precede the
                 // first loss declarations. Require fresh data from that
                 // flight before using a large pair of rate estimates.
-                let limit = if self.probe_acked < 32 * self.mtu {
+                let early = self.probe_bytes > 0
+                    && self.probe_acked >= 8 * self.mtu
+                    && raw <= self.base + Duration::from_millis(2);
+                let limit = if prompt {
+                    // A second full train at the propagation floor can
+                    // use the same limit as a confirmed longer flight.
+                    if self.cwnd >= 24 * self.mtu && raw <= self.base + Duration::from_micros(500) {
+                        8 * self.cwnd
+                    } else {
+                        6 * self.cwnd
+                    }
+                } else if self.probe_acked < 32 * self.mtu && !early {
                     64 * self.mtu
+                } else if early && self.train.delivered >= 6 * self.mtu {
+                    12 * self.cwnd
                 } else {
                     8 * self.cwnd
                 };
-                let target = self.train.initial_target(self.base, self.mtu).min(limit);
+                // A short train returning just above the propagation floor
+                // can invalidate a stale, sender-paced rate estimate. Require
+                // feedback from the new flight before using its full rate.
+                let fresh = if prompt {
+                    let extra = raw.saturating_sub(self.base) + Duration::from_micros(175);
+                    (self.train.delivered as f64 * self.base.as_secs_f64() / extra.as_secs_f64())
+                        as u64
+                } else if (self.probe_acked >= 32 * self.mtu || early)
+                    && self.train.delivered >= 6 * self.mtu
+                    && self.train.last == now
+                    && queue < threshold / 3
+                {
+                    let gain = if raw <= self.base + Duration::from_millis(1) {
+                        1.
+                    } else {
+                        0.75
+                    };
+                    (self.train.service(self.base) * self.base.as_secs_f64() * gain) as u64
+                } else {
+                    0
+                };
+                // A slow handshake can skew the smoothed floor by
+                // several packets. In that case the ACK spacing of
+                // complete trains bounds a newly compressed sample.
+                let limit = if self.base.saturating_sub(self.min_rtt) > Duration::from_millis(3)
+                    && self.train.observations >= 2
+                    && raw > self.min_rtt.saturating_add(Duration::from_millis(1))
+                {
+                    limit.min(
+                        (self.train.rate * self.base.as_secs_f64() * 1.25) as u64 + 8 * self.mtu,
+                    )
+                } else {
+                    limit
+                };
+                let target = if near {
+                    fresh
+                } else {
+                    self.train.initial_target(self.base, self.mtu).max(fresh)
+                }
+                .min(limit);
                 if target > self.cwnd * 8 / 5 {
                     self.cwnd = target.min(32 << 20);
                     self.last_probe = now;
@@ -450,8 +596,25 @@ impl Window {
                     && self.standing < threshold / 8
                     && queue < threshold / 6
                     && self.loss_fraction < 0.20;
-                let gain = if clear && loss {
-                    0.28
+                let gain = if !loss
+                    && (self.probe_bytes > 0 || prompt)
+                    && self.standing < threshold / 4
+                    && queue < threshold / 3
+                    && raw <= self.base + threshold / 2
+                    && self.cwnd < 2 * 1024 * 1024
+                {
+                    // With a paced first flight, its spacing mostly measures
+                    // our own pacing rate. Clean, prompt ACKs can sustain
+                    // normal slow start until the first increase in delay.
+                    // Once several trains have stretched out, converge
+                    // gradually even with the last few prompt ACKs.
+                    if queue > threshold / 8 && self.train.observations >= 5 {
+                        (bdp / self.cwnd as f64).clamp(0.25, 1.)
+                    } else {
+                        1.
+                    }
+                } else if clear {
+                    0.5
                 } else if loss || queue > threshold / 3 {
                     0.04
                 } else {
@@ -470,7 +633,7 @@ impl Window {
                     && queue < threshold / 4
                     && delivered >= self.cwnd as f64 * 0.55
                 {
-                    bytes / 2
+                    bytes
                 } else {
                     bytes / 3
                 }
@@ -509,6 +672,9 @@ impl Window {
         fraction > 0.30 && self.loss_fraction > 0.25
     }
     fn clear_history(&mut self) {
+        if let Some(feedback) = self.feedback.get() {
+            feedback.pace.store(0, Relaxed);
+        }
         self.previous_flight = None;
         self.variation = Duration::ZERO;
         self.previous_min = Duration::MAX;
@@ -546,6 +712,37 @@ impl Window {
             self.variation = self.variation.max(quiet.min(self.base));
         }
     }
+    // A transient return queue can interrupt discovery before there
+    // is a reliable forward rate. Resume only after a fresh return
+    // timestamp and our own busy, clean ACK round both show recovery.
+    // Only the ordinary ACK clock can grow the window after this point.
+    fn recheck_startup(&mut self, now: Instant, drained: bool) {
+        if self.startup
+            || self.discovery != Discovery::Initial
+            || !drained
+            || self.clear_rounds == 0
+            || self.lost + self.loss_missing != 0
+            || self.loss_fraction >= 0.01
+            || self.acked < self.cwnd * 3 / 4
+            || !self
+                .reverse_drain
+                .get()
+                .is_some_and(|t| now.saturating_duration_since(*t) < self.base * 3)
+            || !self
+                .feedback
+                .get()
+                .is_some_and(|f| f.pending.load(Relaxed) >= self.cwnd)
+        {
+            return;
+        }
+        self.discovery = Discovery::Retested;
+        self.startup = true;
+        self.last_probe = now;
+        self.probe_acked = 0;
+        self.rising_bytes = 0;
+        self.train = Train::new(now);
+    }
+
     fn finish_round(&mut self, now: Instant) {
         let base = self.base.min(self.mean).as_secs_f64();
         // A high mean with repeated returns to the propagation floor is
@@ -574,7 +771,24 @@ impl Window {
                 < (self.base * 6).max(Duration::from_secs(1));
         let stable = !variable && trained;
         let filter = if stable { 0.55 } else { 1. };
-        let queue = mean_delay + blend * filter * (1. - pressure) * (low_delay - mean_delay);
+        // When a flight is only a few pacer bursts, a coalesced ACK
+        // moves the mean by a sizable fraction of a short RTT. If a
+        // fresh sample drained, discount at most three packets' worth
+        // of that transient. Never discount a standing queue or loss.
+        let batch = if stable
+            && self.lost == 0
+            && self.loss_fraction < 0.01
+            && self.delivered_rate > 0.
+            && self.cwnd <= 40 * self.mtu
+        {
+            (3. * self.mtu as f64 / self.delivered_rate)
+                .min(base * 0.15)
+                .min((mean_delay - low_delay) * 0.6)
+        } else {
+            0.
+        };
+        let queue = mean_delay + blend * filter * (1. - pressure) * (low_delay - mean_delay)
+            - (1. - blend) * batch;
         self.standing = Duration::from_secs_f64(queue);
         let rtt = base + queue;
         // The QUIC pacer can release a train of ten packets at once. At
@@ -586,6 +800,20 @@ impl Window {
             .max(base)
             .max(0.001);
         let active = self.peak * 4 >= self.cwnd * 3 || self.acked + self.lost >= self.cwnd * 3 / 4;
+        // A scheduler pause can keep the smoothed RTT high for another
+        // flight after the queue drained. Do not cut twice on the same
+        // spike. Require both a falling mean after a cut and fresh ACKs
+        // near the propagation floor. A held window cannot qualify again.
+        let draining = trained
+            && blend == 0.
+            && self.lost == 0
+            && self.loss_fraction < 0.01
+            && self.acked >= self.cwnd * 3 / 4
+            && self.round_min <= self.base + (self.base / 10).min(Duration::from_millis(1))
+            && self.latest < self.mean
+            && self.previous_flight.is_some_and(|(window, mean)| {
+                self.cwnd < window && mean.saturating_sub(self.mean) >= self.base / 4
+            });
         let previous_loss = self.loss_fraction;
         let severe = self.loss_feedback();
         self.observe_flight(active);
@@ -594,15 +822,31 @@ impl Window {
         let rate = self.acked as f64 / elapsed;
 
         if let Some(service) = self.service.get() {
+            // A busy low-capacity route needs fewer packets most when
+            // congestion has already invalidated its warm-start credit.
+            if active && self.acked >= 4 * self.mtu && !self.datagrams.load(Relaxed) {
+                *service.narrow.lock() = (rate < SHARED_QUEUE_RATE).then_some(now);
+            }
             if severe {
                 service.record(now, self.base, 0.);
-            } else if active && self.acked >= 32 * self.mtu && self.loss_fraction < 0.05 {
+            } else if active && self.acked >= 16 * self.mtu && self.loss_fraction < 0.05 {
                 service.record(now, self.base, rate);
             }
         }
         self.delivered_rate = (self.delivered_rate * 0.98).max(rate);
-        let goal =
-            (0.003 + base * (0.012 + blend * 0.032 * filter)).min(0.010) * (1. - 0.6 * pressure);
+        // Even an uncongested packet train occupies part of the RTT.
+        // Keep room for up to four packets of serialization after
+        // delivery is established. Revoke it on persistent loss.
+        let serialization = if trained && self.acked >= 16 * self.mtu && self.loss_fraction < 0.035
+        {
+            (4. * mtu / self.delivered_rate).min(base * 0.10).min(0.007)
+        } else {
+            0.
+        };
+        let goal = (0.003 + base * (0.012 + blend * 0.032 * filter))
+            .max(serialization)
+            .min((base * 0.20).clamp(0.0012, 0.010))
+            * (1. - 0.6 * pressure);
         // A new burst of drops together with a rising mean delay can
         // precede a standing queue by a round. Drain once on that edge.
         // An already lossy route at its propagation floor is unaffected.
@@ -643,6 +887,7 @@ impl Window {
         } else {
             self.clear_rounds = 0;
         }
+        self.recheck_startup(now, mean_delay < goal && queue < goal);
         let floor = self.delivered_rate * (base + goal * 0.5);
         // A drained, loss-free flight gives fresh propagation evidence. If
         // the path got longer, release the old floor and resume discovery.
@@ -671,20 +916,42 @@ impl Window {
             && self.loss_fraction < 0.02
             && self.cwnd < 32 * self.mtu
             && self.peak.max(self.acked) * 2 >= self.cwnd;
-        let next = if interactive && !severe {
+        let mut next = if interactive && !severe {
             (w * 1.2).min(32. * mtu)
         } else if !active {
-            w
+            // A backlog of complete stripes may outlive a burst of
+            // coalesced ACKs. When even the peak service cannot fill
+            // this window, stop admitting extra work behind the queue.
+            if !self.startup
+                && self.acked >= 96 * self.mtu
+                && w > floor * 1.5
+                && self
+                    .feedback
+                    .get()
+                    .is_some_and(|f| f.pending.load(Relaxed) >= self.cwnd)
+            {
+                (w * 0.93).max(floor * 1.4)
+            } else {
+                w
+            }
         } else if onset && !severe {
             w * 0.875
         } else if spare && !severe {
             (w * 1.4).min(probe_limit)
         } else if discovery && !severe {
             (w * 1.35).min(32. * mtu)
+        } else if draining && !severe && queue > goal {
+            w
         } else if severe || queue > goal * 1.75 || (queue > goal && self.loss_fraction > 0.18) {
             self.startup = false;
             let drain = ((base + goal * 0.6) / rtt.max(1e-6)).clamp(0.6, 0.96);
-            if severe {
+            if severe && self.lost > self.acked && self.acked >= 8 * self.mtu && queue > goal {
+                // Most of a full flight was lost *and* the bottleneck
+                // is still queued. The old service peak is no longer a
+                // floor. Let the surviving delivery rate bound the drain.
+                self.delivered_rate = self.delivered_rate.min(rate * 1.25);
+                (rate * (base + goal) * 1.15).clamp(w * 0.35, w * 0.8)
+            } else if severe {
                 w * drain.min(0.8)
             } else {
                 let cap = if stable { 0.94 } else { 0.99 };
@@ -702,7 +969,54 @@ impl Window {
             // as the measured capacity. Three clear flights with almost
             // no delay warrant another probe even at that estimate.
             let clear = self.clear_rounds >= 3 && queue < goal * 0.2 && mean_delay < goal * 0.4;
-            if self.clear_rounds >= 2 && (!near || clear) && self.loss_fraction < 0.20 {
+            // Measure a whole application flight on the receiver clock.
+            // It can disprove our own pacing even if return-path jitter
+            // compresses or stretches the wire ACKs. The local delivery
+            // envelope still limits the influence of an external report.
+            let remote = self
+                .feedback
+                .get()
+                .map_or(0., |f| f.receiver.load(Relaxed) as f64);
+            let service = if remote > 0. {
+                remote.min(self.delivered_rate * 1.25)
+            } else {
+                rate
+            };
+            let filled = service * base / w;
+            let busy = near
+                && blend > 0.5
+                && self.clear_rounds >= 2
+                && self.acked >= 48 * self.mtu
+                && self.acked >= self.cwnd / 2;
+            let drained = self.round_min.saturating_sub(self.base).as_secs_f64() < goal * 0.35
+                && mean_delay <= goal + self.variation.as_secs_f64().min(base * 0.5);
+            let paced = busy
+                && self.lost == 0
+                && self.loss_fraction < 0.025
+                && ((filled > 0.8 && drained && self.acked >= self.cwnd * 3 / 4)
+                    || (service > self.train.rate * 1.15
+                        && queue < goal * 0.55
+                        && mean_delay < goal)
+                    || (remote > 0.
+                        && filled > 0.85
+                        && queue < goal * 0.5
+                        && mean_delay < goal * 1.25));
+            // Do not pay for one loss twice; require agreement between
+            // delivered service and a low queue before a smaller probe.
+            let underestimated = busy
+                && filled > 0.85
+                && queue < goal * 0.6
+                && service > self.train.rate * 1.7
+                && self.loss_fraction < 0.06
+                && self.lost * 32 <= self.acked
+                && mean_delay < goal * 1.45;
+            if paced {
+                self.clear_rounds = 0;
+                w * if queue < goal * 0.25 { 1.3 } else { 1.18 }
+            } else if underestimated {
+                self.clear_rounds = 0;
+                w * 1.10
+            } else if self.clear_rounds >= 2 && (!near || clear) && self.loss_fraction < 0.20 {
                 // Re-probe after two busy rounds without a standing queue.
                 let gain = if near {
                     if w < 96. * mtu { 0.15 } else { 0.065 }
@@ -721,6 +1035,48 @@ impl Window {
                 w + (w * step).max(mtu) * margin
             }
         };
+        // The transport pacer groups at least ten packets. On a small
+        // pipe, release shorter runs to it when real delivery samples
+        // show that a single burst can occupy much of a flight.
+        if let Some(feedback) = self.feedback.get() {
+            let spread = self.base.saturating_sub(self.min_rtt);
+            // Loss can fragment the first train before we can measure
+            // packet spacing. A delivered ACK batch and several losses
+            // in the same round already justify spreading the next one.
+            let fragmented = self.acked >= 6 * self.mtu
+                && self.lost >= 3 * self.mtu
+                && spread >= crate::net::ACK_DELAY / 2;
+            let pace = if !self.datagrams.load(Relaxed)
+                && (self.train.observations >= 2 || fragmented)
+                && self.train.rate < 1_500_000.
+                && spread > Duration::from_millis(3)
+                && (self.loss_fraction > 0.015 || self.lost >= 2 * self.mtu)
+                && self.delivered_rate > 120_000.
+                && self.delivered_rate < 1_100_000.
+                && self.delivered_rate * base < 32. * mtu
+            {
+                // Slow start and loss recovery still need room to
+                // discover service above the most recent deliveries.
+                let service = if self.train.observations >= 2 {
+                    self.delivered_rate
+                        .max(self.train.rate.min(self.delivered_rate * 1.5))
+                } else {
+                    self.delivered_rate
+                };
+                next = next.min((service * base + 4. * mtu).max(w * 0.86));
+                // A compressed train can briefly exceed the entire
+                // service rate. Persistent packet loss calls for a
+                // round at delivered service before the next probe.
+                if self.loss_fraction > 0.065 && self.lost != 0 {
+                    self.delivered_rate as u64
+                } else {
+                    (service * 1.05) as u64
+                }
+            } else {
+                0
+            };
+            feedback.pace.store(pace, Relaxed);
+        }
         self.cwnd = (next as u64).clamp(4 * self.mtu, 32 << 20);
         self.reset(now);
     }
@@ -741,36 +1097,79 @@ impl Controller for Window {
         let Some(service) = self.service.get() else {
             return;
         };
+        // MTU discovery can send several full-size probes while the
+        // application is idle. Do not consume the first real burst on them.
+        let datagram = self.datagrams.load(Relaxed);
+        let pending = self.feedback.get().map(|q| q.pending.load(Relaxed));
+        if !datagram && pending.is_some_and(|n| n < 8192) {
+            return;
+        }
         if now.saturating_duration_since(self.burst_start) > Duration::from_millis(16) {
             self.burst_packets = 0;
             self.burst_start = now;
         }
-        self.burst_packets += 1;
+        // Quinn may report one whole UDP segmentation batch in one
+        // callback. Count the full-sized datagrams in the batch rather
+        // than waiting for four system calls on a fast sender.
+        self.burst_packets = (self.burst_packets + (bytes / self.mtu).clamp(1, 4) as u8).min(4);
         if self.burst_packets == 4
             && self.lost == 0
-            && self.loss_missing == 0
+            && (self.loss_missing == 0
+                || (!datagram
+                    && self.loss_missing <= 2 * self.mtu
+                    && self.loss_observed < 8 * self.mtu))
             && self.loss_fraction < 0.01
             && self.standing < Duration::from_millis(5)
         {
             let credit = service.credit(now, self.base);
-            let target = credit.unwrap_or(0).min(128 * self.mtu);
+            let target = if self.loss_missing == 0 {
+                credit.unwrap_or(0).min(128 * self.mtu)
+            } else {
+                0
+            };
             self.warm_bytes = target.saturating_sub(self.cwnd);
             self.cwnd += self.warm_bytes;
             // Unreliable data has no flow control back to its source.
             // Four large datagrams in 16 ms establish demand. Probe once
             // on a clean, authenticated path with no delivery history.
             // Bound this first flight by demand, time and packet count.
-            if self.datagrams.load(Relaxed)
-                && self.variation < self.base / 8
-                && self.latest <= self.base + crate::net::ACK_DELAY
-                && credit.is_none()
-            {
-                let span = now
-                    .saturating_duration_since(self.burst_start)
-                    .max(Duration::from_micros(100));
-                let rate = (4. * self.mtu as f64 / span.as_secs_f64()).min(1_600_000.);
+            let quiet =
+                self.variation < self.base / 8 && self.latest <= self.base + crate::net::ACK_DELAY;
+            // A late handshake ACK should limit a stream's initial
+            // allowance without keeping it at the handshake window.
+            let delayed = !datagram
+                && self.variation < self.base / 4
+                && self.latest <= self.base + 2 * crate::net::ACK_DELAY;
+            if (quiet || delayed) && credit.is_none() {
+                let rate = if datagram {
+                    let span = now
+                        .saturating_duration_since(self.burst_start)
+                        .max(Duration::from_micros(100));
+                    (4. * self.mtu as f64 / span.as_secs_f64()).min(1_600_000.)
+                } else if pending.is_some() {
+                    // Only a backlogged authenticated stream can use this
+                    // cold probe. The first packets still leave at the
+                    // ordinary initial window. Wait for ACKs for more.
+                    // Limit the initial flight if the handshake shows
+                    // substantial serialization or ACK delay.
+                    let spread = self.base.saturating_sub(self.min_rtt);
+                    // An ACK just past the delayed-ACK timer does not
+                    // imply that usable service suddenly halved. Bound the
+                    // first flight continuously as serialization grows.
+                    initial_rate(self.mtu, spread)
+                } else {
+                    0.
+                };
                 let allowance = (rate * self.base.as_secs_f64()) as u64;
-                self.probe_bytes = allowance.min(96 * self.mtu).saturating_sub(self.cwnd);
+                // Isolated losses from sparse control traffic are not
+                // evidence for a large probe. Permit at most one extra
+                // initial window until the first data ACKs arrive.
+                let packets = if quiet && self.loss_missing == 0 {
+                    96
+                } else {
+                    16
+                };
+                self.probe_bytes = allowance.min(packets * self.mtu).saturating_sub(self.cwnd);
                 self.cwnd += self.probe_bytes;
             }
             self.publish();
@@ -792,6 +1191,7 @@ impl Controller for Window {
             self.clear_history();
         }
         self.last_ack = now;
+        self.min_rtt = rtt.min();
         if self.startup && sent >= self.last_probe && bytes >= self.mtu / 2 {
             self.probe_acked += bytes;
         }
@@ -819,6 +1219,11 @@ impl Controller for Window {
         self.acked = n;
     }
     fn on_end_acks(&mut self, now: Instant, in_flight: u64, _limited: bool, _largest: Option<u64>) {
+        if self.batch > 0
+            && let Some(feed) = self.feedback.get()
+        {
+            feed.acknowledged.fetch_add(self.batch, Relaxed);
+        }
         let previous = self.cwnd;
         self.startup_ack(now, in_flight);
         self.peak = self.peak.max(in_flight);
@@ -836,6 +1241,9 @@ impl Controller for Window {
             && let Some(service) = self.service.get()
         {
             service.record(now, self.base, 0.);
+        }
+        if persistent || lost == 0 {
+            self.discovery = Discovery::Revoked;
         }
         if persistent {
             self.clear_history();
@@ -892,10 +1300,15 @@ mod tests {
                 .feedback
                 .set(Feedback {
                     bytes: bytes.clone(),
-                    signal: signal.clone()
+                    signal: signal.clone(),
+                    pending: Arc::default(),
+                    acknowledged: Arc::default(),
+                    pace: Arc::default(),
+                    receiver: Arc::default(),
                 })
                 .is_ok()
         );
+        let feedback = w.feedback.get().unwrap().acknowledged.clone();
         let mut waiter = std::pin::pin!(signal.notified());
         w.base = Duration::from_millis(65);
         w.latest = w.base;
@@ -906,11 +1319,59 @@ mod tests {
         w.on_end_acks(now, 9600, false, None);
         assert!(futures_util::poll!(&mut waiter).is_ready());
         assert_eq!(bytes.load(Relaxed), w.window());
+        assert_eq!(feedback.load(Relaxed), 6000);
+        w.on_end_acks(now, 9600, false, None);
+        assert_eq!(feedback.load(Relaxed), 6000);
         w.on_congestion_event(now, now, true, 3600);
         assert_eq!(bytes.load(Relaxed), 4 * w.mtu);
     }
     #[test]
-    fn only_cold_datagram_demand_can_probe_and_congestion_revokes_it() {
+    fn return_recovery_requires_a_fresh_busy_loss_free_flight() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1200);
+        w.base = Duration::from_millis(70);
+        w.cwnd = 72_000;
+        w.startup = false;
+        w.acked = w.cwnd;
+        w.clear_rounds = 2;
+        let pending = Arc::new(AtomicU64::new(0));
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    bytes: Arc::default(),
+                    signal: Arc::default(),
+                    pending: pending.clone(),
+                    acknowledged: Arc::default(),
+                    pace: Arc::default(),
+                    receiver: Arc::default(),
+                })
+                .is_ok()
+        );
+        w.reverse_drain.set(now).unwrap();
+        w.recheck_startup(now, true);
+        assert!(!w.startup);
+        pending.store(w.cwnd, Relaxed);
+        w.recheck_startup(now, false);
+        assert!(!w.startup);
+        let mut congested = w.clone();
+        congested.on_congestion_event(now, now, false, 0);
+        assert!(congested.discovery == Discovery::Revoked);
+        w.lost = w.mtu;
+        w.recheck_startup(now, true);
+        assert!(!w.startup);
+        w.lost = 0;
+        w.recheck_startup(now + Duration::from_secs(16), true);
+        assert!(!w.startup);
+        w.recheck_startup(now, true);
+        assert!(w.startup);
+        assert_eq!(w.cwnd, 72_000);
+        w.startup = false;
+        w.recheck_startup(now, true);
+        assert!(!w.startup);
+    }
+
+    #[test]
+    fn datagram_demand_can_probe_and_congestion_revokes_it() {
         let now = Instant::now();
         let base = Duration::from_millis(95);
         let route = Arc::new(Service::default());
@@ -940,6 +1401,100 @@ mod tests {
         sibling.datagrams.store(true, Relaxed);
         send(&mut sibling, 1200);
         assert_eq!(sibling.window(), sibling.initial_window());
+    }
+    #[test]
+    fn segmented_stream_probe_requires_demand_and_is_debited_once() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1200);
+        w.base = Duration::from_millis(70);
+        w.latest = w.base;
+        let pending = Arc::new(AtomicU64::new(0));
+        let signal = Arc::new(tokio::sync::Notify::new());
+        let bytes = Arc::new(AtomicU64::new(w.window()));
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    bytes: bytes.clone(),
+                    signal,
+                    pending: pending.clone(),
+                    acknowledged: Arc::default(),
+                    pace: Arc::default(),
+                    receiver: Arc::default(),
+                })
+                .is_ok()
+        );
+        assert!(w.service.set(Arc::default()).is_ok());
+        // MTU discovery must not spend the opportunity before demand exists.
+        for n in 0..5 {
+            w.on_sent(now, 1200, n);
+        }
+        assert_eq!(w.window(), w.initial_window());
+        pending.store(24000, Relaxed);
+        let mut lossy = w.clone();
+        lossy.lost = 1200;
+        lossy.on_sent(now + w.base, 4800, 9);
+        assert_eq!(lossy.window(), w.initial_window());
+        let mut control = w.clone();
+        control.loss_observed = 3 * w.mtu;
+        control.loss_missing = w.mtu;
+        let mut burst = control.clone();
+        burst.loss_missing = 3 * w.mtu;
+        burst.on_sent(now + w.base, 4800, 9);
+        assert_eq!(burst.window(), w.initial_window());
+        control.on_sent(now + w.base, 4800, 9);
+        assert!(control.window() > w.initial_window() && control.window() <= 16 * w.mtu);
+        w.on_sent(now + w.base, 4800, 9);
+        assert!(w.probe_bytes > 0 && w.window() <= 96 * w.mtu);
+        assert_eq!(bytes.load(Relaxed), w.window());
+        let first = w.window();
+        w.on_sent(now + w.base * 2, 9600, 17);
+        assert_eq!(w.window(), first);
+    }
+    #[test]
+    fn packet_limited_pacing_requires_loss_and_expires_with_its_samples() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1200);
+        let pace: Arc<AtomicU64> = Arc::default();
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    bytes: Arc::default(),
+                    signal: Arc::default(),
+                    pending: Arc::default(),
+                    acknowledged: Arc::default(),
+                    pace: pace.clone(),
+                    receiver: Arc::default(),
+                })
+                .is_ok()
+        );
+        w.startup = false;
+        w.base = Duration::from_millis(90);
+        w.min_rtt = Duration::from_millis(84);
+        w.train.observations = 4;
+        w.train.rate = 320_000.;
+        w.cwnd = 32_000;
+        for i in 1..=3 {
+            w.acked = 28_000;
+            w.mean = w.base + Duration::from_millis(1);
+            w.loss_fraction = if i == 1 { 0. } else { 0.1 };
+            w.finish_round(now + w.base * i);
+            assert_eq!(pace.load(Relaxed) > 0, i != 1);
+        }
+        w.clear_history();
+        assert_eq!(pace.load(Relaxed), 0);
+        w.base = Duration::from_millis(94);
+        w.min_rtt = Duration::from_millis(84);
+        w.train = Train::new(now);
+        w.loss_fraction = 0.;
+        w.acked = 28_000;
+        w.mean = w.base;
+        w.lost = 4 * w.mtu;
+        w.finish_round(now + w.base * 4);
+        assert!(pace.load(Relaxed) > 0);
+        w.acked = 28_000;
+        w.mean = w.base;
+        w.finish_round(now + w.base * 5);
+        assert_eq!(pace.load(Relaxed), 0);
     }
     #[test]
     fn warm_credit_needs_recent_matching_deliveries_and_demand() {
@@ -1060,6 +1615,28 @@ mod tests {
         assert!(w.cwnd < first + 1000);
     }
     #[test]
+    fn short_rtt_probe_requires_a_prompt_current_train() {
+        let start = Instant::now();
+        let mut w = Window::new(start, 1200);
+        w.base = Duration::from_millis(6);
+        w.latest = w.base;
+        let now = start + w.base;
+        w.train.last = now;
+        w.train.delivered = 8 * w.mtu;
+        w.probe_acked = w.train.delivered;
+        w.batch = w.train.delivered;
+        w.ack_min = w.base;
+        let mut delayed = w.clone();
+        delayed.ack_min += Duration::from_millis(3);
+        let initial = w.cwnd;
+        delayed.startup_ack(now, initial);
+        assert!(delayed.cwnd <= initial * 2);
+        w.startup_ack(now, initial);
+        assert!(w.cwnd > initial * 2 && w.cwnd <= initial * 6);
+        assert_eq!(w.probe_acked, 0);
+    }
+
+    #[test]
     fn a_second_large_jump_needs_feedback_from_the_first() {
         let t = Instant::now();
         let mut w = Window::new(t, 1200);
@@ -1167,6 +1744,62 @@ mod tests {
         assert!(w.cwnd > 35 * w.mtu);
     }
     #[test]
+    fn short_flight_only_discounts_transient_delay_after_training() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1400);
+        w.base = Duration::from_millis(11);
+        w.mean = Duration::from_millis(14);
+        w.round_min = w.base;
+        w.cwnd = 36_400;
+        w.startup = false;
+        w.acked = w.cwnd;
+        w.delivered_rate = 2_500_000.;
+        let measure = |mut s: Window| {
+            s.finish_round(now + s.mean);
+            s.standing
+        };
+        let full = w.mean - w.base;
+        assert_eq!(measure(w.clone()), full);
+        w.train.observations = 5;
+        let discount = full - measure(w.clone());
+        assert!(discount > Duration::ZERO && discount <= w.base * 15 / 100);
+        let mut standing = w.clone();
+        standing.round_min = w.mean;
+        assert_eq!(measure(standing), full);
+        w.lost = w.mtu;
+        assert_eq!(measure(w), full);
+    }
+
+    #[test]
+    fn a_short_path_can_hold_once_after_a_delay_spike_drains() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1400);
+        w.base = Duration::from_millis(12);
+        w.cwnd = 28_000;
+        w.train.observations = 5;
+        w.startup = false;
+        w.previous_flight = Some((35_000, Duration::from_millis(40)));
+        w.mean = Duration::from_millis(25);
+        w.latest = Duration::from_millis(19);
+        w.round_min = w.base + Duration::from_micros(500);
+        w.acked = w.cwnd;
+        let measure = |mut s: Window| {
+            s.finish_round(now + s.mean);
+            s.cwnd
+        };
+        assert_eq!(measure(w.clone()), w.cwnd);
+        let mut held = w.clone();
+        held.previous_flight.as_mut().unwrap().0 = w.cwnd;
+        assert!(measure(held) < w.cwnd);
+        let mut queued = w.clone();
+        queued.round_min = w.latest;
+        assert!(measure(queued) < w.cwnd);
+        let mut lossy = w.clone();
+        lossy.lost = w.mtu;
+        assert!(measure(lossy) < w.cwnd);
+    }
+
+    #[test]
     fn delayed_ack_is_not_a_standing_queue() {
         let now = Instant::now();
         let mut w = Window::new(now, 1200);
@@ -1238,6 +1871,133 @@ mod tests {
         assert!(w.variation.is_zero());
         assert_eq!(w.train.observations, 0);
     }
+    #[test]
+    fn a_capacity_drop_retires_the_old_delivery_peak_only_with_queueing() {
+        let t = Instant::now();
+        let mut w = Window::new(t, 1200);
+        w.base = Duration::from_millis(66);
+        w.cwnd = 2_000_000;
+        w.startup = false;
+        w.delivered_rate = 30_000_000.;
+        w.acked = 250_000;
+        w.lost = 1_750_000;
+        w.mean = w.base;
+        let mut queued = w.clone();
+        w.finish_round(t + w.base);
+        queued.mean += Duration::from_millis(12);
+        queued.finish_round(t + queued.mean);
+        assert!(w.cwnd >= 1_500_000 && w.delivered_rate > 28_000_000.);
+        assert_eq!(queued.cwnd, 700_000);
+        assert!(queued.delivered_rate < 5_000_000.);
+    }
+    #[test]
+    fn faster_delivery_can_disprove_a_paced_train_once() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1200);
+        w.base = Duration::from_millis(70);
+        w.cwnd = 640_000;
+        w.train.rate = 5_000_000.;
+        w.train.observations = 5;
+        w.startup = false;
+        w.clear_rounds = 1;
+        w.acked = w.cwnd;
+        w.mean = w.base + Duration::from_millis(2);
+        w.round_min = w.base + Duration::from_millis(1);
+        let mut lost = w.clone();
+        lost.lost = w.mtu;
+        let initial = w.cwnd;
+        lost.finish_round(now + w.base);
+        w.finish_round(now + w.base);
+        assert!(lost.cwnd <= initial * 11 / 10);
+        assert!(w.cwnd > initial * 11 / 10);
+        let probe = w.cwnd;
+        w.acked = probe;
+        w.mean = w.base + Duration::from_millis(2);
+        w.round_min = w.base + Duration::from_millis(1);
+        w.finish_round(now + w.base * 2);
+        assert!(w.cwnd <= probe * 11 / 10);
+    }
+    #[test]
+    fn scattered_loss_allows_a_smaller_probe_only_with_delivery_evidence() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1200);
+        w.base = Duration::from_millis(70);
+        w.cwnd = 640_000;
+        w.acked = 576_000;
+        w.lost = 6 * w.mtu;
+        w.train.rate = 3_500_000.;
+        w.train.observations = 5;
+        w.startup = false;
+        w.clear_rounds = 1;
+        w.mean = w.base + Duration::from_millis(3);
+        w.round_min = w.base + Duration::from_millis(2);
+        let mut slow = w.clone();
+        slow.train.rate = 6_000_000.;
+        let mut burst = w.clone();
+        burst.lost = 56 * w.mtu;
+        for sample in [&mut w, &mut slow, &mut burst] {
+            sample.finish_round(now + sample.base);
+        }
+        assert_eq!(w.cwnd, 704_000);
+        assert_eq!(w.clear_rounds, 0);
+        assert!(slow.cwnd < w.cwnd && burst.cwnd < w.cwnd);
+    }
+
+    #[test]
+    fn jitter_needs_a_full_delivery_before_early_recovery() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1200);
+        w.base = Duration::from_millis(70);
+        w.cwnd = 100_000;
+        w.train.rate = 1_200_000.;
+        w.train.observations = 5;
+        w.startup = false;
+        w.clear_rounds = 1;
+        w.acked = w.cwnd;
+        w.mean = w.base + Duration::from_millis(5);
+        w.round_min = w.base;
+        w.variation = Duration::from_millis(5);
+        let mut partial = w.clone();
+        partial.acked /= 2;
+        partial.peak = w.cwnd;
+        let mut lossy = w.clone();
+        lossy.lost = w.mtu;
+        for path in [&mut w, &mut partial, &mut lossy] {
+            path.finish_round(now + path.base);
+        }
+        assert!(w.cwnd > 110_000);
+        assert!(partial.cwnd <= 110_000 && lossy.cwnd <= 110_000);
+    }
+    #[test]
+    fn reverse_jitter_needs_a_new_minimum_and_a_busy_loss_free_round() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1400);
+        w.base = Duration::from_millis(70);
+        w.mean = Duration::from_millis(85);
+        w.previous_min = w.base;
+        w.round_min = w.base + Duration::from_micros(500);
+        w.variation = Duration::from_millis(20);
+        w.startup = false;
+        w.train.observations = 6;
+        w.train.rate = 4_000_000.;
+        w.cwnd = 512_000;
+        w.acked = w.cwnd;
+        w.clear_rounds = 1;
+        let probe = |mut path: Window| {
+            path.finish_round(now + path.mean);
+            path.cwnd > 600_000
+        };
+        assert!(probe(w.clone()));
+        let mut stale = w.clone();
+        stale.round_min = stale.mean;
+        assert!(!probe(stale));
+        let mut partial = w.clone();
+        partial.acked /= 2;
+        assert!(!probe(partial));
+        w.lost = w.mtu;
+        assert!(!probe(w));
+    }
+
     #[test]
     fn compressed_feedback_cannot_override_a_stable_queue() {
         let now = Instant::now();

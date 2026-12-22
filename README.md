@@ -8,8 +8,8 @@ This tree contains the 1.0 implementation. Build from source for evaluation. Bot
 
 | Mode | Behavior |
 | --- | --- |
-| Default | Distribute bulk transfers over available routes. Prioritize small requests and missing data, adjust the window from delivery and delay measurements, and protect fixed UDP according to loss. SOCKS UDP stays ordered per destination. |
-| Game | Send the original immediately and use another available queue for a simultaneous copy. Stagger further copies as needed. Discard overdue work on admission and restrict TCP in flight. Use a separate Game listener per exit. |
+| Default | Share each route’s capacity across concurrent transfers. Prioritize short requests and stalled data, adjust the window from delivery and delay measurements, and protect fixed UDP according to loss. SOCKS UDP stays ordered per destination. |
+| Game | Rank each direction separately, send the original immediately and race copies over independent routes when available. Stagger further copies as needed. Discard overdue work on admission and restrict TCP in flight. Use a separate Game listener per exit. |
 
 TCP and UDP use independent QUIC connections. Both share the configured traffic ceilings. Real gains depend on route diversity, propagation delay, access capacity and endpoint load. The measurement tools report completion, goodput and latency together.
 

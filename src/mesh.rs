@@ -107,7 +107,7 @@ impl Mesh {
             .take(31)
             .map(|n| (n.id.clone(), (n, None)))
             .collect();
-        let dialer = Dialer::new(&cluster.client.trust, false, false)?;
+        let dialer = Dialer::new(&cluster.client.trust, net::Traffic::Stream)?;
         Ok(Arc::new(Self {
             me,
             ports,

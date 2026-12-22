@@ -8,6 +8,7 @@ use crate::{
     wire::{Id, Reply, Request},
 };
 use bytes::{BufMut, BytesMut};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use parking_lot::Mutex;
 use quinn::Connection;
 use serde_json::json;
@@ -62,7 +63,7 @@ async fn discover(
 
 pub async fn query(args: cli::Discovery, health: bool) -> Result<()> {
     let key: ClientKey = credentials::read(&args.connection_key)?;
-    let dialer = Dialer::new(&key.trust, false, false)?;
+    let dialer = Dialer::new(&key.trust, net::Traffic::Stream)?;
     let (nodes, stats) = discover(&dialer, &key.access, &args.connect, health).await?;
     credentials::directory(&args.dir)?;
     credentials::save(
@@ -132,7 +133,7 @@ impl Setup {
     }
     fn mesh(d: cli::Discovery, net: &cli::Network) -> Result<Self> {
         let key: ClientKey = credentials::read(&d.connection_key)?;
-        let dial = Dialer::new(&key.trust, false, false)?;
+        let dial = Dialer::new(&key.trust, net::Traffic::Stream)?;
         let secret = key.access.clone();
         credentials::directory(&d.dir)?;
         let file = d.dir.join("directory.json");
@@ -319,6 +320,13 @@ impl Route {
         format!("{}@{}", self.label, self.uplink.group)
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    Single,
+    First,
+    Measured,
+}
+
 pub struct Link {
     exit: String,
     game: bool,
@@ -331,7 +339,14 @@ pub struct Link {
 }
 impl Link {
     fn new(setup: Arc<Setup>, exit: String, game: bool, udp: bool) -> Result<Arc<Self>> {
-        let dial = Dialer::new(&setup.key.trust, game, false)?;
+        let traffic = if udp {
+            net::Traffic::Datagram { game }
+        } else if game {
+            net::Traffic::Game
+        } else {
+            net::Traffic::Stream
+        };
+        let dial = Dialer::new(&setup.key.trust, traffic)?;
         let current = watch::channel(None).0;
         Ok(Arc::new(Self {
             exit,
@@ -363,31 +378,70 @@ impl Link {
             "session":self.current.borrow().as_ref().filter(|s|!s.stop.is_cancelled()).map(|s|s.status())})
     }
 
-    async fn connect(&self, r: &Route, race: bool) -> Result<(Connection, Option<Connection>)> {
+    async fn connect(
+        &self,
+        r: &Route,
+        selection: Selection,
+    ) -> Result<(Connection, Option<Connection>)> {
         let name = r
             .relay
             .as_ref()
             .map(|id| node_name(id))
             .unwrap_or_else(|| r.name.clone());
-        let mut probes = JoinSet::new();
-        // A different UDP source port can traverse a different equal-cost
-        // route. Race the authenticated handshakes once and keep the first
-        // successful socket. Real entrances take precedence over this probe.
-        let second = r
+        // Keep a cold start on the shortest possible path to admission.
+        // For additional game slots compare application RTT *after* TLS.
+        // A lost handshake must not make all other candidates wait for it.
+        let extra = match selection {
+            Selection::Single => 0,
+            Selection::First => 1,
+            Selection::Measured => 2,
+        };
+        let mut probes = r
             .hosts
-            .first()
-            .filter(|_| race && r.hosts.len() == 1 && r.relay.is_none());
-        for &addr in r.hosts.iter().chain(second) {
-            let (dial, uplink, name) = (self.dial.clone(), r.uplink.clone(), name.clone());
-            probes.spawn(async move { dial.dial(addr, &name, &uplink).await });
-        }
-        let conn = loop {
-            match probes.join_next().await.context("unreachable entrance")?? {
-                Ok(c) => break c,
+            .iter()
+            .cycle()
+            .take(r.hosts.len() + extra)
+            .map(|&addr| {
+                let name = &name;
+                async move {
+                    let conn = self.dial.dial(addr, name, &r.uplink).await?;
+                    let start = Instant::now();
+                    if selection == Selection::Measured {
+                        let reply =
+                            wire::exchange(&conn, &self.setup.key.access, Request::QualifyGame)
+                                .await?;
+                        ensure!(
+                            matches!(reply, Reply::Qualified),
+                            "game qualification refused"
+                        );
+                    }
+                    Ok::<_, anyhow::Error>((conn, start.elapsed()))
+                }
+            })
+            .collect::<FuturesUnordered<_>>();
+        let (mut conn, mut best) = loop {
+            match probes.next().await.context("unreachable entrance")? {
+                Ok(pair) => break pair,
                 Err(e) if probes.is_empty() => return Err(e),
                 _ => {}
             }
         };
+        if selection == Selection::Measured {
+            let grace = (best / 4).min(Duration::from_millis(12));
+            let _ = timeout(grace, async {
+                while let Some(result) = probes.next().await {
+                    if let Ok((other, sample)) = result
+                        && sample < best
+                        && other.close_reason().is_none()
+                    {
+                        conn = other;
+                        best = sample;
+                    }
+                }
+            })
+            .await;
+        }
+        drop(probes);
         if r.relay.is_none() {
             return Ok((conn, None));
         }
@@ -406,8 +460,8 @@ impl Link {
         Ok((self.dial.dial(host, &r.name, &r.uplink).await?, Some(conn)))
     }
 
-    async fn route(&self, r: &Route, race: bool) -> Result<()> {
-        let (conn, lease) = self.connect(r, race).await?;
+    async fn route(&self, r: &Route, selection: Selection) -> Result<()> {
+        let (conn, lease) = self.connect(r, selection).await?;
         // Once the last path is lost we cannot know which packets a still
         // running exit remembers. Never reuse that group's sequence space.
         let group = {
@@ -469,6 +523,9 @@ impl Link {
             });
         }
         result?;
+        if !self.game && !self.udp && !r.standby && !self.setup.budget.limited {
+            path.calibrate();
+        }
         self.errors.lock().remove(&r.key());
         struct Close(Connection);
         impl Drop for Close {
@@ -502,15 +559,32 @@ impl Link {
     async fn maintain(self: Arc<Self>) {
         let mut tasks = HashMap::<Route, JoinHandle<Result<()>>>::new();
         let mut retry = HashMap::<Route, (Instant, Duration)>::new();
+        let mut interactive = self.game;
         loop {
             let mut desired = self.setup.routes(&self.exit);
-            // Real routes and leases take priority. Game traffic can
-            // keep spare sockets on several entrances so a transient
-            // queue on one UDP tuple does not eliminate a whole route.
+            // Keep speculative handshakes off busy low-rate uplinks.
+            // Once a normal UDP flow is active it can compare more
+            // tuples. Keep those sockets instead of repeatedly retiring
+            // and reopening them as sibling demand changes.
+            if self.udp
+                && !interactive
+                && !self.setup.budget.limited
+                && desired.len() < self.setup.paths.min(4)
+                && let Some(s) = self.current.borrow().as_ref()
+                && s.count.delivered.load(Relaxed) >= 32
+            {
+                let now = Instant::now();
+                interactive = s
+                    .paths
+                    .0
+                    .read()
+                    .iter()
+                    .any(|p| !s.budget.routes.narrow(p, now));
+            }
             let limit = self
                 .setup
                 .paths
-                .min(if self.game && !self.setup.budget.limited {
+                .min(if interactive && !self.setup.budget.limited {
                     4
                 } else {
                     2
@@ -570,7 +644,11 @@ impl Link {
                     )
                 });
                 candidates.truncate(self.setup.paths);
-                let race = !self.setup.budget.limited && 2 * candidates.len() <= self.setup.paths;
+                // A temporary handshake does not occupy an authenticated
+                // path slot. Bound concurrent dials even when every slot is
+                // filled by a different entrance.
+                let race =
+                    !self.setup.budget.limited && self.setup.paths > 1 && candidates.len() <= 4;
                 tasks.retain(|r, t| {
                     if candidates.contains(&r) {
                         true
@@ -579,15 +657,22 @@ impl Link {
                         false
                     }
                 });
-                for r in candidates {
+                for (position, r) in candidates.into_iter().enumerate() {
                     if tasks.contains_key(r) {
                         continue;
                     }
+                    let selection = if !race || r.hosts.len() != 1 || r.relay.is_some() {
+                        Selection::Single
+                    } else if self.game && position != 0 {
+                        Selection::Measured
+                    } else {
+                        Selection::First
+                    };
                     let link = self.clone();
                     let route = r.clone();
                     tasks.insert(
                         route.clone(),
-                        tokio::spawn(async move { link.route(&route, race).await }),
+                        tokio::spawn(async move { link.route(&route, selection).await }),
                     );
                 }
             }
@@ -854,7 +939,7 @@ async fn fixed_udp(socket: tokio::net::UdpSocket, link: Arc<Link>) -> Result<()>
             id
         } else {
             let id = rand::random();
-            let Ok(mut rx) = s.dgrams.subscribe(id) else {
+            let Ok(mut rx) = s.dgrams.local(id, socket.clone(), peer) else {
                 s.count.rejected.fetch_add(1, Relaxed);
                 continue;
             };

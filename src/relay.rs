@@ -11,6 +11,9 @@ use std::{
 };
 use tokio::{net::UdpSocket, sync::mpsc, task::JoinSet};
 
+#[cfg(target_os = "linux")]
+mod batch;
+
 #[derive(Default)]
 pub struct Traffic {
     up: AtomicU64,
@@ -138,6 +141,10 @@ async fn relay_peer(
 ) -> Result<()> {
     let upstream = net::udp(net::wildcard(target))?;
     upstream.connect(target).await?;
+    #[cfg(target_os = "linux")]
+    if !budget.limited {
+        return batch::forward(&upstream, &listener, source, &mut packets, &stats).await;
+    }
     let mut buf = vec![0; 65536];
     // Each direction keeps FIFO order. A delayed upload must not block
     // return traffic, or put the shared listener to sleep. The receive

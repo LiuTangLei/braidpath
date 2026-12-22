@@ -1,5 +1,7 @@
 //! One QUIC congestion controller per path. Application scheduling compares
 //! arrival times, accounting for work already assigned but not yet delivered.
+pub mod direction;
+pub mod startup;
 use crate::*;
 use parking_lot::{Mutex, RwLock};
 use quinn::Connection;
@@ -8,7 +10,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering::Relaxed},
     time::Instant,
 };
-use tokio::time::sleep;
+use tokio::{sync::Notify, time::sleep};
 
 #[derive(Debug)]
 struct Bucket {
@@ -135,9 +137,12 @@ pub struct Estimate {
     pub rtt: Duration,
     pub loss: f64,
     samples: u64,
+    lossy_intervals: u8,
     queue: f64,
     rate: f64,
-    unanswered: Option<Instant>,
+    // Start and round length of the outstanding flight. A later probe
+    // timeout can increase QUIC's RTT without proving any new progress.
+    unanswered: Option<(Instant, Duration)>,
     cwnd: u64,
 }
 impl Estimate {
@@ -169,8 +174,15 @@ impl Estimate {
         }
     }
     pub fn silent(&self) -> bool {
-        self.unanswered
-            .is_some_and(|since| since.elapsed() > Duration::from_millis(110).max(self.rtt * 3))
+        self.no_feedback(2)
+    }
+    pub fn no_feedback(&self, rounds: u32) -> bool {
+        self.unanswered.is_some_and(|(since, round)| {
+            since.elapsed() > Duration::from_millis(100).max(round * rounds)
+        })
+    }
+    fn pending(&mut self, since: Instant) {
+        self.unanswered.get_or_insert((since, self.rtt));
     }
 
     fn cost(self, flight: u64, bytes: usize, urgent: bool) -> f64 {
@@ -195,6 +207,44 @@ impl Estimate {
     }
 }
 
+// A cumulative application delivery clock per path. Compare times on
+// the peer only. A burst of ACKs cannot make the elapsed time disappear.
+#[derive(Default)]
+struct Delivery {
+    sample: Option<(Instant, u64, u64)>,
+    rate: u64,
+}
+impl Delivery {
+    fn sample(&mut self, now: Instant, tick: u64, total: u64, rtt: Duration) -> u64 {
+        if tick == 0 {
+            return 0;
+        }
+        let horizon = rtt.max(Duration::from_millis(50));
+        let next = Some((now, tick, total));
+        let Some((at, first, bytes)) = self.sample else {
+            self.sample = next;
+            return 0;
+        };
+        let span = Duration::from_micros(tick.saturating_sub(first));
+        if now.saturating_duration_since(at) > horizon * 4 || span > horizon * 4 {
+            self.rate = 0;
+            self.sample = next;
+        } else if span >= horizon {
+            let n = total.saturating_sub(bytes);
+            let measured = (n as f64 / span.as_secs_f64()) as u64;
+            // Age the last peak over several busy flights, not over idle
+            // time. A partial interactive write is not a bandwidth sample.
+            self.rate = if n >= 64 * 1024 {
+                measured.max(self.rate * 7 / 8)
+            } else {
+                0
+            };
+            self.sample = next;
+        }
+        self.rate
+    }
+}
+
 pub struct Path {
     pub conn: Connection,
     pub route: u64,
@@ -202,10 +252,17 @@ pub struct Path {
     pub group: usize,
     pub label: String,
     pub window: Arc<AtomicU64>,
-    pub flight: AtomicU64,
+    pub flight: Arc<AtomicU64>,
+    pub acknowledged: Arc<AtomicU64>,
+    pub pace: Arc<AtomicU64>,
+    pub service: Arc<AtomicU64>,
+    accepted: AtomicU64,
+    receiver_us: AtomicU64,
     pub data: AtomicU64,
     pub repairs: AtomicU64,
     pub estimate: RwLock<Estimate>,
+    direction: direction::Direction,
+    startup: startup::Startup,
     udp_empty: usize,
     udp_active: std::sync::Once,
     ready: Mutex<Instant>,
@@ -220,6 +277,8 @@ impl Path {
     ) -> Arc<Self> {
         let rtt = conn.rtt().max(Duration::from_micros(100));
         Arc::new(Self {
+            direction: direction::Direction::default(),
+            startup: startup::Startup::default(),
             udp_empty: conn.datagram_send_buffer_space(),
             udp_active: std::sync::Once::new(),
             ready: Mutex::new(Instant::now()),
@@ -229,19 +288,41 @@ impl Path {
             group,
             label,
             window: Arc::new(AtomicU64::new(12000)),
-            flight: 0.into(),
+            flight: Arc::default(),
+            acknowledged: Arc::default(),
+            pace: Arc::default(),
+            service: Arc::default(),
+            accepted: 0.into(),
+            receiver_us: 0.into(),
             data: 0.into(),
             repairs: 0.into(),
             estimate: RwLock::new(Estimate {
                 rtt,
                 loss: 0.,
                 samples: 0,
+                lossy_intervals: 0,
                 queue: 0.,
                 rate: 4e6,
                 unanswered: None,
                 cwnd: 12000,
             }),
         })
+    }
+    pub fn received(&self, tick: u64, bytes: usize) {
+        self.accepted.fetch_add(bytes as u64, Relaxed);
+        self.receiver_us.fetch_max(tick, Relaxed);
+    }
+    pub fn repair_room(&self, bytes: usize, e: Estimate, pressure: bool) -> bool {
+        // A healthy leg may already hold its entire scheduling credit.
+        // Admit a bounded leading repair ahead of that work. A tail
+        // without evidence of a hole only uses spare transport capacity.
+        let window = self.window.load(Relaxed);
+        let limit = if pressure {
+            credit(window, e, true) + (window / 4).clamp(bytes as u64, 256 << 10)
+        } else {
+            window
+        };
+        self.flight.load(Relaxed) + bytes as u64 <= limit
     }
     pub fn udp_room(&self, bytes: usize, game: bool) -> bool {
         let space = self.conn.datagram_send_buffer_space();
@@ -262,21 +343,24 @@ impl Path {
     pub fn udp_arrival(&self, now: Instant) -> f64 {
         let e = *self.estimate.read();
         let wait = self.ready.lock().saturating_duration_since(now);
-        e.cost(0, 0, true) + wait.as_secs_f64()
+        self.urgent_cost(e, 0, 0) + wait.as_secs_f64()
     }
     pub fn status(&self) -> serde_json::Value {
         let s = self.conn.stats();
         let e = *self.estimate.read();
         json!({"path":self.label,"uplink":self.group,"route":self.route,"remote":self.conn.remote_address(),"standby":self.standby,
-            "rtt_us":e.rtt.as_micros(),"base_us":self.conn.min_rtt().as_micros(),
+            "outbound_extra_us":self.extra_us(),"rtt_us":e.rtt.as_micros(),"base_us":self.conn.min_rtt().as_micros(),
             "loss":e.loss,"queue_us":(e.queue*1e6) as u64,"flight":self.flight.load(Relaxed),
+            "startup_bps":self.startup.rate()*8,"delivery_bps":self.service.load(Relaxed)*8,"accepted_bytes":self.accepted.load(Relaxed),
             "controller":congestion::snapshot(self.conn.congestion_state()),
             "cwnd":s.path.cwnd,"sent_packets":s.path.sent_packets,"lost_packets":s.path.lost_packets,
             "tx_bytes":s.udp_tx.bytes,"rx_bytes":s.udp_rx.bytes,"tx_batches":s.udp_tx.ios,"rx_batches":s.udp_rx.ios,
             "payload_tx":self.data.load(Relaxed),"protection_tx":self.repairs.load(Relaxed)})
     }
-    pub async fn measure(&self) {
+    pub async fn measure(&self, routes: &congestion::Routes) {
         let mut last = self.conn.stats();
+        let mut delivery = Delivery::default();
+        let mut acknowledged = self.acknowledged.load(Relaxed);
         let mut time = Instant::now();
         let mut pending = 0u64;
         let mut lost = 0u64;
@@ -286,17 +370,32 @@ impl Path {
             interval.tick().await;
             let now = Instant::now();
             let next = self.conn.stats();
+            let interval_secs = now.duration_since(time).as_secs_f64().max(0.001);
+            let rate = delivery.sample(
+                now,
+                self.receiver_us.load(Relaxed),
+                self.accepted.load(Relaxed),
+                next.path.rtt,
+            );
+            self.service.store(rate, Relaxed);
+            let rx = next.udp_rx.bytes.saturating_sub(last.udp_rx.bytes);
+            if rx >= 8 * 1024 && next.frame_rx.stream.saturating_sub(last.frame_rx.stream) >= 4 {
+                routes.receiving(self, now, rx as f64 / interval_secs);
+            }
             let mut e = self.estimate.write();
-            // An idle route has no ACK to return. Age only outstanding
-            // traffic, otherwise a healthy idle backup loses every race
-            // between the 300 ms keepalives.
-            if next.udp_rx.datagrams != last.udp_rx.datagrams {
+            // Peer probes and repeated ACK ranges can still arrive
+            // during a one-way outage. Count newly acknowledged bytes.
+            let delivered = self.acknowledged.load(Relaxed);
+            let good = delivered.wrapping_sub(acknowledged);
+            acknowledged = delivered;
+            if good != 0 {
                 e.unanswered = None;
             } else if next.frame_tx.datagram != last.frame_tx.datagram
                 || next.frame_tx.stream != last.frame_tx.stream
                 || next.frame_tx.ping != last.frame_tx.ping
+                || self.flight.load(Relaxed) > 0
             {
-                e.unanswered.get_or_insert(time);
+                e.pending(time);
             }
             let rtt = next.path.rtt.max(Duration::from_micros(100));
             let floor = self.conn.min_rtt();
@@ -320,14 +419,17 @@ impl Path {
                 // React quickly to a burst and decay only on fresh evidence.
                 let alpha = if current > e.loss { 0.55 } else { 0.2 };
                 e.loss += alpha * (current - e.loss);
+                e.lossy_intervals = if current >= 0.035 {
+                    e.lossy_intervals.saturating_add(1)
+                } else {
+                    0
+                };
                 pending = 0;
                 lost = 0;
             }
-            let tx = next.udp_tx.bytes.saturating_sub(last.udp_tx.bytes);
-            let good = tx.saturating_sub(next.path.lost_bytes.saturating_sub(last.path.lost_bytes));
-            let sample = good as f64 / now.duration_since(time).as_secs_f64().max(0.001);
+            let sample = good as f64 / interval_secs;
             let ceiling = next.path.cwnd as f64 / rtt.as_secs_f64();
-            if tx > 16000 {
+            if good > 16000 {
                 e.rate = (0.75 * e.rate + 0.25 * sample)
                     .max(sample)
                     .min(ceiling * 1.25)
@@ -341,30 +443,191 @@ impl Path {
     }
 }
 
+// One path has one QUIC window, irrespective of the number of application
+// sockets. Reserve before assigning the offset to a path. A wire ACK or
+// cancellation releases this credit independently of flow storage.
+pub struct Flight<'a> {
+    pub path: Arc<Path>,
+    pub release: Option<Instant>,
+    bytes: u64,
+    capacity: &'a Notify,
+}
+
+impl<'a> Flight<'a> {
+    pub fn len(&self) -> usize {
+        self.bytes as usize
+    }
+    pub fn extra(path: Arc<Path>, bytes: usize, capacity: &'a Notify) -> Self {
+        path.flight.fetch_add(bytes as u64, Relaxed);
+        Self {
+            path,
+            bytes: bytes as u64,
+            release: None,
+            capacity,
+        }
+    }
+}
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        self.path.flight.fetch_sub(self.bytes, Relaxed);
+        // One released stripe can ordinarily satisfy one blocked
+        // writer. Window growth separately wakes the full set.
+        self.capacity.notify_one();
+    }
+}
+
+fn credit(window: u64, estimate: Estimate, striped: bool) -> u64 {
+    // A loss burst can collapse the transport window in under one RTT.
+    // Do not put several more flights on a leg that is already behind.
+    // For scattered loss on a clear path leave room for delayed receipts.
+    if striped {
+        let slack = if estimate.lossy_intervals >= 3 && estimate.queue < 0.003 {
+            (window * 3).min(2 << 20)
+        } else {
+            (window / 2).min(1024 * 1024)
+        };
+        return window + slack;
+    }
+    let loss = estimate.loss;
+    // A delivery receipt includes reassembly time. Leave one flight for
+    // feedback and a bounded allowance for native retransmissions.
+    window * 2 + (window as f64 * (loss * 35.).min(3.)) as u64
+}
+
+// Distribute the first few flights in fractions of a window. A 64 KiB
+// stripe can otherwise pin the head of a stream for several slow RTTs.
+fn stripe_size(available: usize, window: u64) -> usize {
+    let quantum = (window as usize / 2).next_multiple_of(4096).max(8192);
+    if available <= quantum + 2048 {
+        available
+    } else {
+        quantum
+    }
+}
+
 #[derive(Default)]
 pub struct Paths(pub RwLock<Vec<Arc<Path>>>);
 impl Paths {
-    pub fn pipeline(&self, chunk: usize, game: bool) -> usize {
-        // Bound both userspace queueing and the amount a failed path strands.
+    pub fn assign<'a>(
+        &self,
+        bytes: usize,
+        finishing: bool,
+        capacity: &'a Notify,
+    ) -> Option<Flight<'a>> {
+        if bytes <= 2048 {
+            return self
+                .choose(bytes, true, &[])
+                .map(|p| Flight::extra(p, bytes, capacity));
+        }
         let paths = self.0.read();
-        let active = |p: &&Arc<Path>| !p.estimate.read().silent();
-        let primary = paths.iter().filter(active).any(|p| !p.standby);
-        paths
+        let striped = paths.iter().filter(|p| !p.standby).nth(1).is_some();
+        // A companion socket on the same path cannot go around a
+        // congested queue. Give the primary time for local recovery.
+        let rounds = if striped { 2 } else { 4 };
+        let fastest = paths
             .iter()
-            .filter(active)
-            .filter(|p| !p.standby || !primary)
-            .map(|p| {
-                let window = p.window.load(Relaxed);
-                (if game {
-                    window as usize
-                } else {
-                    // Keep spare credit for native loss recovery. Selective
-                    // receipts also have a bounded reassembly window.
-                    (window as f64 * (2. + (p.estimate.read().loss * 35.).min(3.))) as usize
-                }) + chunk * 2
+            .filter(|p| !p.standby && p.conn.close_reason().is_none())
+            .filter_map(|p| {
+                let e = *p.estimate.read();
+                (!e.no_feedback(rounds)).then_some(e.rtt)
             })
-            .sum::<usize>()
-            .max(chunk)
+            .min();
+        let (path, _, used, size) = paths
+            .iter()
+            .filter_map(|p| {
+                if (fastest.is_some() && p.standby) || p.conn.close_reason().is_some() {
+                    return None;
+                }
+                let mut e = *p.estimate.read();
+                let flight = p.flight.load(Relaxed);
+                let window = p.window.load(Relaxed);
+                // Delivery on a high-latency leg can strand many earlier
+                // fast-path arrivals. Give it shorter stripes and less
+                // work beyond one transport flight.
+                let distant =
+                    fastest.is_some_and(|t| e.rtt > t + (t / 3).max(Duration::from_millis(8)));
+                // Once EOF is staged, avoid making the last bytes wait
+                // for a much longer route to complete another flight.
+                if distant && finishing {
+                    return None;
+                }
+                let mut limit = if distant {
+                    window * 5 / 4
+                } else {
+                    credit(window, e, striped)
+                };
+                // Time reserved before a paced write also consumes credit.
+                // Avoid stacking several flights on the same wakeup.
+                let pace = p.pace.load(Relaxed);
+                if pace != 0 {
+                    limit = limit.min((pace as f64 * e.rtt.as_secs_f64() * 2.).max(8192.) as u64);
+                }
+                if flight >= limit || (fastest.is_some() && e.no_feedback(rounds)) {
+                    return None;
+                }
+                // During startup the live window can grow several times before
+                // the next periodic delivery sample. Use its ACK clock now.
+                let pace = window as f64 / e.rtt.as_secs_f64();
+                let delivered = p.service.load(Relaxed) as f64;
+                e.rate = if delivered > 0. {
+                    delivered.clamp(pace * 0.5, pace * 1.25)
+                } else {
+                    e.rate.clamp(pace * 0.8, pace * 1.25)
+                };
+                let size = stripe_size(bytes, if distant { window / 4 } else { window });
+                Some((p, e.cost(flight, size, false), flight, size))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        let mut pace = path.pace.load(Relaxed);
+        if pace == 0 {
+            pace = path.cold_pace();
+        }
+        // If the train yielded no usable sample a slow handshake
+        // still warns that the pacer burst may fill this link.
+        // Space the initial stripes on a single path. The live
+        // transport clock supersedes this hint within a few flights.
+        if pace == 0 && !striped && path.acknowledged.load(Relaxed) < 64 * 1024 {
+            let rtt = path.estimate.read().rtt;
+            let spread = rtt.saturating_sub(path.conn.min_rtt());
+            if spread > crate::net::ACK_DELAY {
+                let packet = path.conn.max_datagram_size().unwrap_or(1150);
+                let rate = congestion::initial_rate(packet as u64, spread);
+                pace = rate.max(path.window.load(Relaxed) as f64 / rtt.as_secs_f64()) as u64;
+            }
+        }
+        let size = if pace != 0 {
+            let packet = path
+                .conn
+                .max_datagram_size()
+                .unwrap_or(1150)
+                .saturating_sub(24);
+            // A tiny remainder would bypass the bulk clock as if it
+            // were an isolated interactive write.
+            let run = 3 * packet.max(1024);
+            if size <= run + 2048 { size } else { run }
+        } else {
+            size
+        };
+        // Independent socket tasks may race for the final stripe. At most
+        // one stripe may extend past the current byte limit.
+        path.flight
+            .compare_exchange(used, used + size as u64, Relaxed, Relaxed)
+            .ok()?;
+        let release = (pace != 0).then(|| {
+            let now = Instant::now();
+            let horizon = now + 2 * path.estimate.read().rtt;
+            let mut ready = path.ready.lock();
+            let slot = (*ready).clamp(now, horizon);
+            *ready = slot + Duration::from_secs_f64(size as f64 / pace as f64);
+            slot
+        });
+        Some(Flight {
+            release,
+            path: path.clone(),
+            bytes: size as u64,
+            capacity,
+        })
     }
     pub fn datagram(&self, bytes: usize, game: bool, except: &[usize]) -> Option<Arc<Path>> {
         let now = Instant::now();
@@ -376,39 +639,42 @@ impl Paths {
                     && p.udp_room(bytes, game)
                     && p.conn.close_reason().is_none()
             })
-            .min_by(|a, b| a.udp_arrival(now).total_cmp(&b.udp_arrival(now)))
-            .cloned()
+            .map(|p| (p, p.udp_arrival(now)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(p, _)| p.clone())
     }
-    pub fn choose(&self, bytes: usize, urgent: bool, except: Option<usize>) -> Option<Arc<Path>> {
+    pub fn choose(&self, bytes: usize, urgent: bool, except: &[&Path]) -> Option<Arc<Path>> {
         let paths = self.0.read();
-        let previous = except.and_then(|id| paths.iter().find(|p| p.conn.stable_id() == id));
+        let eligible = |p: &Path| !except.iter().any(|used| std::ptr::eq(*used, p));
         // One direct route can have a second socket to protect small
         // exchanges. Do not let two bulk controllers fill the same queue.
         let primary = !urgent
             && paths.iter().any(|p| {
                 !p.standby
-                    && Some(p.conn.stable_id()) != except
+                    && eligible(p)
                     && !p.estimate.read().silent()
                     && p.conn.close_reason().is_none()
             });
         paths
             .iter()
             .filter(|p| !p.standby || !primary)
-            .filter(|p| Some(p.conn.stable_id()) != except && p.conn.close_reason().is_none())
-            .min_by(|a, b| {
-                let cost = |p: &Path| {
-                    let shared = previous.is_some_and(|prior| prior.route == p.route);
-                    let estimate = *p.estimate.read();
-                    estimate.cost(p.flight.load(Relaxed), bytes, urgent)
-                        + if shared {
-                            estimate.rtt.as_secs_f64().max(0.020)
-                        } else {
-                            0.
-                        }
+            .filter(|p| eligible(p) && p.conn.close_reason().is_none())
+            .map(|p| {
+                let shared = except.iter().any(|prior| prior.route == p.route);
+                let e = *p.estimate.read();
+                let flight = p.flight.load(Relaxed);
+                let mut cost = if urgent {
+                    p.urgent_cost(e, flight, bytes)
+                } else {
+                    e.cost(flight, bytes, false)
                 };
-                cost(a).total_cmp(&cost(b))
+                if shared {
+                    cost += e.rtt.as_secs_f64().max(0.020);
+                }
+                (p, cost)
             })
-            .cloned()
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(p, _)| p.clone())
     }
     pub fn status(&self) -> Vec<serde_json::Value> {
         self.0.read().iter().map(|p| p.status()).collect()
@@ -418,6 +684,25 @@ impl Paths {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reverse_bunching_does_not_inflate_forward_delivery() {
+        let mut d = Delivery::default();
+        let t = Instant::now();
+        let rtt = Duration::from_millis(70);
+        assert_eq!(d.sample(t, 10000, 0, rtt), 0);
+        assert_eq!(
+            d.sample(t + Duration::from_millis(1), 110000, 2_000_000, rtt),
+            20_000_000
+        );
+        assert_eq!(
+            d.sample(t + Duration::from_millis(101), 110000, 2_000_000, rtt),
+            20_000_000
+        );
+        assert_eq!(
+            d.sample(t + Duration::from_millis(301), 110000, 2_000_000, rtt),
+            0
+        );
+    }
     #[test]
     fn relay_burst_is_debited_against_future_admission() {
         let budget = Budget::new(Some(8_000_000), vec![]);
@@ -461,12 +746,54 @@ mod tests {
         );
     }
     #[test]
+    fn outstanding_flight_keeps_its_deadline_until_fresh_delivery() {
+        let mut path = Estimate {
+            rtt: Duration::from_millis(70),
+            loss: 0.,
+            samples: 60,
+            lossy_intervals: 0,
+            queue: 0.,
+            rate: 8e6,
+            unanswered: None,
+            cwnd: 512 << 10,
+        };
+        path.pending(Instant::now() - Duration::from_millis(180));
+        path.rtt = Duration::from_millis(234);
+        path.pending(Instant::now());
+        assert!(path.silent());
+        path.unanswered = None;
+        path.pending(Instant::now() - Duration::from_millis(180));
+        assert!(!path.silent());
+    }
+
+    #[test]
+    fn sporadic_loss_cannot_multiply_the_striped_window() {
+        let mut e = Estimate {
+            rtt: Duration::from_millis(70),
+            loss: 0.15,
+            samples: 500,
+            lossy_intervals: 1,
+            queue: 0.,
+            rate: 8e6,
+            unanswered: None,
+            cwnd: 512 << 10,
+        };
+        let regular = credit(e.cwnd, e, true);
+        assert!(regular < e.cwnd * 2);
+        e.lossy_intervals = 3;
+        assert!(credit(e.cwnd, e, true) > regular);
+        e.queue = 0.012;
+        assert_eq!(credit(e.cwnd, e, true), regular);
+    }
+
+    #[test]
     fn queue_changes_arrival_order() {
         let fast = Estimate {
             rtt: Duration::from_millis(10),
             queue: 0.,
             loss: 0.,
             samples: 0,
+            lossy_intervals: 0,
             rate: 1e6,
             unanswered: None,
             cwnd: 12000,

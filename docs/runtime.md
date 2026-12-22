@@ -106,6 +106,10 @@ braidpath mesh-client --connect 192.0.2.20:7443 --connection-key local/client-ke
 - 使用 `--stats-file` 原子更新最新 JSON，或用 `--stats-jsonl` 按 `--stats-interval-ms` 追加采样，默认间隔为 1000 毫秒。自行轮换日志。Unix 客户端可用 `--status-socket local/status.sock` 和 `braidpath client-status --socket local/status.sock` 实时查询。
 - 检查 `links[].traffic`、`session.paths`、`rtt_us`、`queue_us`、`loss`、`cwnd`、`tx_bytes`、`rx_bytes`、`protection_tx` 和 `rescued_bytes_tx`。估算损失和排队是调度输入，实际到达率要从两端应用记录计算。连接更新后路径计数重新开始。时间戳为 UTC Unix 毫秒。
 - `open_retries` 统计附加建连请求，包含并发提交和延迟重试。`late_stripes` 统计到达时流已关闭的分片。`last_stream_error` 记录最近一次入站流错误。路径上的 `protection_tx` 含 UDP 副本、纠错及 TCP 附加校验。`repaired_stream_bytes` 为接收端利用校验提前补齐的原始字节数。
+- 路径上的 `outbound_extra_us` 表示相对当轮最快去程多出的微秒数。没有可比较的样本时为 `null`。`startup_bps` 记录建立路径时测得的窄带起速提示，0 表示未采纳。该值保留用于诊断，实际调速会随反馈更新。
+- `controller.return_recovered` 表示已观察到本路径的回程延迟先升后降。`controller.startup_retested` 表示控制器据此恢复了起速探测。ECN 或持续拥塞会撤销该状态。
+- 路径上的 `accepted_bytes` 是接收端确认且能唯一归于该路径的数据量，`delivery_bps` 是按接收端时钟估计的比特率。重复发送过的块不参与估计，0 表示没有有效样本。
+- `progress_batches_tx` 统计发起的进度批次，同批跨路副本只计一次。`progress_reports_tx` 统计批次内的流进度报告数，`out_of_order_reports_tx` 统计包含乱序数据的报告。`max_reorder_bytes` 是单条流在报告时保留的乱序数据峰值，`gap_repairs_tx` 是因交付缺口安排补发的字节数。
 - 中继的 `dropped` 合计上下行限速丢弃 `limited_up`、`limited_down`、队列已满 `queue_full`、映射超限 `peer_limit` 与转发任务错误 `peer_errors`。这些事件不等同于网络丢包。上下行的 `deferred_up`、`deferred_down` 记录进入延迟发送的次数。
 - 同一会话里 `route` 相同的路径使用相同的入口、上行和中继组合。不同编号仍可能共享底层瓶颈。
 - `controller.mtu` 表示当前 QUIC 的 UDP 载荷上限。`controller` 下的 `startup`、`baseline_us`、`delivered_bps` 和 `train_bps` 用于排查启动速度和窗口变化。样本不足时部分估计会为空。`standing_us` 为持续排队的估计值，`variation_us` 为控制器近期观测到的波动。`warm_bytes` 和 `probe_bytes` 分别记录复用近期交付速率和首次 UDP 突发获得的额外窗口字节数。

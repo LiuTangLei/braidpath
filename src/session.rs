@@ -10,6 +10,11 @@ use wire::Id;
 #[derive(Default)]
 pub struct Counters {
     pub late_stripes: AtomicU64,
+    pub reports: AtomicU64,
+    pub feedback_batches: AtomicU64,
+    pub reported_gaps: AtomicU64,
+    pub peak_reorder: AtomicU64,
+    pub gap_repairs: AtomicU64,
     pub rescued: AtomicU64,
     pub open_retries: AtomicU64,
     pub expired: AtomicU64,
@@ -22,13 +27,16 @@ pub struct Counters {
 
 pub struct Session {
     pub epoch: Id,
+    pub started: std::time::Instant,
     pub game: bool,
     pub services: Option<Arc<cli::Services>>,
     pub paths: Paths,
     pub budget: Arc<Budget>,
     pub streams: Mutex<stream::Flows>,
     pub registered: tokio::sync::Notify,
+    pub measured: tokio::sync::Notify,
     pub capacity: Arc<tokio::sync::Notify>,
+    pub progress: stream::Publisher,
     pub slots: Arc<Semaphore>,
     pub bytes: Arc<Semaphore>,
     pub received: Arc<Semaphore>,
@@ -52,6 +60,7 @@ impl Session {
         let (tx, rx) = mpsc::channel(1024);
         let (incoming, received) = mpsc::channel(2048);
         let session = Arc::new(Self {
+            started: std::time::Instant::now(),
             epoch,
             game,
             services,
@@ -59,7 +68,9 @@ impl Session {
             budget,
             streams: Mutex::default(),
             registered: tokio::sync::Notify::new(),
+            measured: tokio::sync::Notify::new(),
             capacity: Arc::default(),
+            progress: stream::Publisher::default(),
             slots: Arc::new(Semaphore::new(512)),
             received: Arc::new(Semaphore::new(96 << 20)),
             // Even when every selective receipt has been spent, leave the
@@ -75,6 +86,8 @@ impl Session {
             tokio::select! {
                 _ = s.stop.cancelled() => {},
                 _ = datagram::transmit(&s, rx) => {},
+                _ = s.progress.run(&s) => {},
+                _ = s.paths.track_directions(&s), if !s.budget.limited => {},
                 _ = datagram::receive(&s, received) => {},
             }
         });
@@ -89,17 +102,19 @@ impl Session {
         self.budget.routes.join(&path, &self.capacity);
         paths.push(path.clone());
         drop(paths);
+        self.capacity.notify_waiters();
         let s = self.clone();
         tokio::spawn(async move {
             tokio::select! {
                 _ = s.stop.cancelled() => {},
-                _ = path.measure() => {},
+                _ = path.measure(&s.budget.routes) => {},
                 _ = s.read_streams(&path) => {},
                 _ = s.read_datagrams(&path) => {},
             }
             path.conn.close(0u32.into(), b"path ended");
             let mut paths = s.paths.0.write();
             paths.retain(|p| !Arc::ptr_eq(p, &path));
+            s.capacity.notify_waiters();
             if paths.is_empty() {
                 s.stop.cancel();
             }
@@ -107,8 +122,24 @@ impl Session {
         Ok(())
     }
     async fn read_streams(self: &Arc<Self>, p: &Path) {
+        let mut marks = path::direction::Marks::default();
         let permits = Arc::new(Semaphore::new(1024));
-        while let Ok((tx, rx)) = p.conn.accept_bi().await {
+        loop {
+            let (tx, rx) = tokio::select! {
+                result = p.conn.accept_bi() => match result {
+                    Ok((tx,rx)) => (Some(tx),rx),
+                    Err(_) => break,
+                },
+                result = p.conn.accept_uni() => match result {
+                    Ok(rx) => {
+                        if !self.game && !self.budget.limited {
+                            marks.send(p,self.started);
+                        }
+                        (None,rx)
+                    },
+                    Err(_) => break,
+                },
+            };
             let Ok(permit) = permits.clone().acquire_owned().await else {
                 break;
             };
@@ -127,14 +158,32 @@ impl Session {
             });
         }
     }
-    async fn read_datagrams(&self, p: &Path) {
+    async fn read_datagrams(self: &Arc<Self>, p: &Path) {
+        let mut arrival = path::startup::Arrival::default();
         while let Ok(data) = p.conn.read_datagram().await {
-            if data.first() == Some(&0) {
-                let _ = p.conn.send_datagram(bytes::Bytes::from_static(&[2]));
-            } else if matches!(data.first(), Some(1 | 3))
-                && self.dgrams.incoming.try_send(data).is_err()
+            if matches!(
+                data.first().copied(),
+                Some(path::direction::PULSE | path::direction::REPLY | path::direction::MARK)
+            ) {
+                p.sample_direction(
+                    &data,
+                    self.started.elapsed().as_micros() as u64,
+                    &self.measured,
+                );
+            } else if matches!(data.first(), Some(5 | 6))
+                && !self.game
+                && !p.standby
+                && !self.budget.limited
             {
-                self.count.expired.fetch_add(1, Relaxed);
+                arrival.on_frame(p, &data, self.services.is_some());
+            } else if data.first() == Some(&0) {
+                let _ = p.conn.send_datagram(bytes::Bytes::from_static(&[2]));
+            } else {
+                if !self.game && self.services.is_some() && matches!(data.first(), Some(1 | 3 | 4))
+                {
+                    self.dgrams.last_incoming.store(p.conn.stable_id(), Relaxed);
+                }
+                self.receive_datagram(data);
             }
         }
     }
@@ -143,6 +192,11 @@ impl Session {
             "streams":self.streams.lock().len(),"udp_flows":self.dgrams.len(),
             "open_retries":self.count.open_retries.load(Relaxed),
             "late_stripes":self.count.late_stripes.load(Relaxed),
+            "progress_batches_tx":self.count.feedback_batches.load(Relaxed),
+            "progress_reports_tx":self.count.reports.load(Relaxed),
+            "out_of_order_reports_tx":self.count.reported_gaps.load(Relaxed),
+            "max_reorder_bytes":self.count.peak_reorder.load(Relaxed),
+            "gap_repairs_tx":self.count.gap_repairs.load(Relaxed),
             "pending_receive_bytes":(96<<20)-self.received.available_permits(),
             "stream_bytes_in_flight":send_limit(self.game)-self.bytes.available_permits(),
             "rescued_bytes_tx":self.count.rescued.load(Relaxed),"expired":self.count.expired.load(Relaxed),

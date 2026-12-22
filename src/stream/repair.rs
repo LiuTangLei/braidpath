@@ -4,7 +4,7 @@
 use crate::{Result, ensure, fec, wire::BLOCK};
 use bytes::Bytes;
 
-pub const HEADER: usize = 19;
+pub const HEADER: usize = 21;
 pub const COMPLETE: u32 = 1;
 pub const MIN: usize = 8192;
 const ROWS: usize = 4;

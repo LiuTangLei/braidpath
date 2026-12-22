@@ -24,8 +24,17 @@ use cli::{Command, Options};
 use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // A shared UDP socket can fill while a batch of completed stripes
+    // keeps the task queue runnable. Check I/O between shorter batches.
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .event_interval(13)
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> Result<()> {
     match Options::parse().command {
         Command::Init { dir, name } => credentials::init(&dir, name),
         Command::Server(args) => server::standalone(args).await,

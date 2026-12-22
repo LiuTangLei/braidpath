@@ -16,6 +16,7 @@ const ALPN: &[u8] = b"braidpath/1";
 const H3: &[u8] = b"h3";
 pub const INITIAL_RTT: Duration = Duration::from_millis(80);
 pub const ACK_DELAY: Duration = Duration::from_millis(8);
+pub const DATAGRAM_ACK_DELAY: Duration = Duration::from_millis(18);
 
 #[derive(Clone, Default, Debug, PartialEq, Eq, Hash)]
 pub struct Uplink {
@@ -64,18 +65,40 @@ fn endpoint() -> Result<quinn::EndpointConfig> {
     cfg.max_udp_payload_size(MAX_PROBE)?;
     Ok(cfg)
 }
-fn transport(game: bool) -> Arc<TransportConfig> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Traffic {
+    Stream,
+    Datagram { game: bool },
+    Game,
+    Web,
+}
+fn transport(traffic: Traffic) -> Arc<TransportConfig> {
+    let game = matches!(traffic, Traffic::Game | Traffic::Datagram { game: true });
     let mut t = TransportConfig::default();
     let mut discovery = quinn::MtuDiscoveryConfig::default();
     discovery.upper_bound(MAX_PROBE);
     t.mtu_discovery_config(Some(discovery));
     let mut ack = quinn::AckFrequencyConfig::default();
     // Leave enough time for an interactive reply to carry its own ACK.
-    // Busy streams still trigger feedback every three packets.
-    ack.ack_eliciting_threshold(2u32.into())
-        .max_ack_delay(Some(ACK_DELAY));
+    // Batch ACKs on bulk flights, keeping prompt loss feedback for gaps.
+    ack.ack_eliciting_threshold(6u32.into()).max_ack_delay(Some(
+        if matches!(traffic, Traffic::Datagram { .. }) {
+            // Fixed UDP has its own lane. Allow a reply to carry the ACK,
+            // even if the application emits just one packet per frame.
+            DATAGRAM_ACK_DELAY
+        } else {
+            ACK_DELAY
+        },
+    ));
     t.max_concurrent_bidi_streams(1024u32.into())
-        .max_concurrent_uni_streams(8u32.into())
+        .max_concurrent_uni_streams(
+            if matches!(traffic, Traffic::Web) {
+                8u32
+            } else {
+                1024
+            }
+            .into(),
+        )
         .stream_receive_window((128u32 << 10).into())
         .receive_window((32u32 << 20).into())
         .send_window(16 << 20)
@@ -88,7 +111,30 @@ fn transport(game: bool) -> Arc<TransportConfig> {
         .congestion_controller_factory(Arc::new(congestion::Adaptive));
     Arc::new(t)
 }
-pub fn server(addr: SocketAddr, id: &credentials::Identity) -> Result<Endpoint> {
+// The server multiplexes every incoming path on one UDP socket. With
+// a small kernel queue a single busy application task can exhaust the
+// available space before the next receive poll. Isolate just the socket
+// and endpoint driver, leaving connection processing on the worker pool.
+struct Receiver(Option<tokio::runtime::Runtime>);
+
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        // The listener can be dropped inside another async context.
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+pub struct Listener {
+    pub endpoint: Endpoint,
+    _receiver: Receiver,
+}
+
+pub fn server(addr: SocketAddr, id: &credentials::Identity) -> Result<Listener> {
+    listen(socket(addr, None)?, id)
+}
+
+fn listen(socket: std::net::UdpSocket, id: &credentials::Identity) -> Result<Listener> {
     let certs =
         rustls_pemfile::certs(&mut id.cert.as_bytes()).collect::<std::io::Result<Vec<_>>>()?;
     let key =
@@ -98,13 +144,33 @@ pub fn server(addr: SocketAddr, id: &credentials::Identity) -> Result<Endpoint> 
         .with_single_cert(certs, key)?;
     tls.alpn_protocols = vec![ALPN.to_vec(), H3.to_vec()];
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-    server.transport_config(transport(false));
-    Ok(Endpoint::new(
-        endpoint()?,
-        Some(server),
-        socket(addr, None)?,
-        Arc::new(quinn::TokioRuntime),
-    )?)
+    server.transport_config(transport(Traffic::Stream));
+    let receiver = Receiver(
+        if socket2::SockRef::from(&socket).recv_buffer_size()? < 1 << 20 {
+            Some(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .thread_name("braidpath-udp")
+                    .enable_all()
+                    .build()?,
+            )
+        } else {
+            None
+        },
+    );
+    let endpoint = {
+        let _scope = receiver.0.as_ref().map(tokio::runtime::Runtime::enter);
+        Endpoint::new(
+            endpoint()?,
+            Some(server),
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )?
+    };
+    Ok(Listener {
+        endpoint,
+        _receiver: receiver,
+    })
 }
 
 #[derive(Clone)]
@@ -112,7 +178,7 @@ pub struct Dialer {
     config: quinn::ClientConfig,
 }
 impl Dialer {
-    pub fn new(trust: &str, game: bool, web: bool) -> Result<Self> {
+    pub fn new(trust: &str, traffic: Traffic) -> Result<Self> {
         let mut roots = rustls::RootCertStore::empty();
         for item in rustls_pemfile::certs(&mut trust.as_bytes()) {
             roots.add(item?)?;
@@ -121,9 +187,9 @@ impl Dialer {
         let mut tls = rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        tls.alpn_protocols = vec![if web { H3 } else { ALPN }.to_vec()];
+        tls.alpn_protocols = vec![if traffic == Traffic::Web { H3 } else { ALPN }.to_vec()];
         let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-        config.transport_config(transport(game));
+        config.transport_config(transport(traffic));
         Ok(Self { config })
     }
     pub async fn dial(
@@ -178,7 +244,7 @@ pub async fn web(conn: Connection) -> Result<()> {
     Ok(())
 }
 pub async fn get(entrance: SocketAddr, name: String, ca: PathBuf) -> Result<()> {
-    let config = Dialer::new(&fs::read_to_string(ca)?, false, true)?;
+    let config = Dialer::new(&fs::read_to_string(ca)?, Traffic::Web)?;
     let conn = config.dial(entrance, &name, &Uplink::default()).await?;
     let (mut driver, mut client) = h3::client::new(h3_quinn::Connection::new(conn)).await?;
     tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
@@ -199,4 +265,39 @@ pub async fn get(entrance: SocketAddr, name: String, ca: PathBuf) -> Result<()> 
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn small_socket_uses_a_separate_driver_and_shuts_down_in_async_context() -> Result<()> {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+        let dialer = Dialer::new(&cert.cert.pem(), Traffic::Stream)?;
+        let id = credentials::Identity {
+            cert: cert.cert.pem(),
+            key: cert.signing_key.serialize_pem(),
+            token: String::new(),
+        };
+        let socket = socket("127.0.0.1:0".parse()?, None)?;
+        socket2::SockRef::from(&socket).set_recv_buffer_size(64 << 10)?;
+        let listener = listen(socket, &id)?;
+        assert!(listener._receiver.0.is_some());
+        let addr = listener.endpoint.local_addr()?;
+        let uplink = Uplink::default();
+        let (client, server) = timeout(Duration::from_secs(5), async {
+            tokio::try_join!(dialer.dial(addr, "localhost", &uplink), async {
+                Ok(listener.endpoint.accept().await.context("closed")?.await?)
+            })
+        })
+        .await??;
+        client.send_datagram(bytes::Bytes::from_static(b"one"))?;
+        assert_eq!(
+            timeout(Duration::from_secs(2), server.read_datagram()).await??,
+            &b"one"[..]
+        );
+        drop((server, client, listener));
+        Ok(())
+    }
 }

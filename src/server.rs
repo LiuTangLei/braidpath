@@ -88,8 +88,10 @@ impl Server {
             return timeout(Duration::from_secs(15), net::web(conn)).await?;
         }
         let (mut tx, mut rx) = timeout(Duration::from_secs(5), conn.accept_bi()).await??;
-        let Hello { secret, request } =
-            timeout(Duration::from_secs(5), wire::read(&mut rx, 4096)).await??;
+        let Hello {
+            secret,
+            mut request,
+        } = timeout(Duration::from_secs(5), wire::read(&mut rx, 4096)).await??;
         let valid = match &request {
             Request::Peer(_) => self
                 .mesh
@@ -99,6 +101,24 @@ impl Server {
         };
         if !valid {
             return reply(tx, Reply::Denied).await;
+        }
+        // A measured candidate does not own a session or a path slot.
+        // Only the winner can continue, once, as a game attachment.
+        if matches!(request, Request::QualifyGame) {
+            wire::send(&mut tx, &Reply::Qualified).await?;
+            let Ok((next, mut rx)) = timeout(Duration::from_secs(5), conn.accept_bi()).await?
+            else {
+                return Ok(());
+            };
+            tx = next;
+            let attach: Hello =
+                timeout(Duration::from_secs(5), wire::read(&mut rx, 4096)).await??;
+            if !matches!(&attach.request, Request::Attach { game: true, .. })
+                || !matches(&attach.secret, &self.token)
+            {
+                return reply(tx, Reply::Denied).await;
+            }
+            request = attach.request;
         }
         if let Request::Attach {
             group,
@@ -169,7 +189,7 @@ impl Server {
                     r = relay::forward(socket, dest, vec![source], self.budget.clone(), self.relay.clone(), 1) => r,
                 }
             }
-            Request::Attach { .. } => unreachable!(),
+            Request::Attach { .. } | Request::QualifyGame => unreachable!(),
         }
     }
 }
@@ -179,7 +199,8 @@ async fn run(config: cli::Services, id: Identity, mesh: Option<Arc<Mesh>>) -> Re
         mesh.is_some() || config.target.is_some() || config.tcp_target.is_some() || config.proxy,
         "exit has no service"
     );
-    let endpoint = net::server(config.listen, &id)?;
+    let listener = net::server(config.listen, &id)?;
+    let endpoint = &listener.endpoint;
     let state = Arc::new(Server {
         budget: Budget::new(config.max_rate_bps, vec![]),
         services: Arc::new(config),

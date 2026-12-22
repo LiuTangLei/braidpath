@@ -10,7 +10,8 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    net::SocketAddr,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
     time::Instant,
 };
 use tokio::{net::UdpSocket, sync::mpsc, time::sleep_until};
@@ -60,8 +61,41 @@ impl Message {
 struct Recent {
     last: Option<Instant>,
     bodies: VecDeque<(Instant, Bytes)>,
+    pair: Encoder,
+    first: Option<Instant>,
 }
 impl Recent {
+    // A busy narrow route can afford a repair symbol for two messages
+    // more readily than a full extra copy of each. Originals still
+    // leave immediately. Carry the equation in the next datagram only
+    // if both originals are fresh, without a timer or a third packet.
+    fn protect(&mut self, now: Instant, body: &[u8], groups: &AtomicU64) -> Bytes {
+        let mut previous = None;
+        if self
+            .first
+            .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(25))
+        {
+            self.pair = Encoder::default();
+        } else if self.pair.used == 2 {
+            self.pair.close(|p| previous = Some(p));
+        }
+        if self.pair.used == 0 {
+            self.pair.group = groups.fetch_add(1, Relaxed);
+            self.first = Some(now);
+        }
+        let mut original = fec::header(self.pair.group, self.pair.used, 0, body.len());
+        original.extend_from_slice(body);
+        self.pair.push(body, 1);
+        let Some(p) = previous else {
+            return original.freeze();
+        };
+        let mut out = BytesMut::with_capacity(3 + p.len() + original.len());
+        out.put_u8(4);
+        out.put_u16(p.len() as u16);
+        out.extend_from_slice(&p);
+        out.extend_from_slice(&original);
+        out.freeze()
+    }
     fn pack(&mut self, now: Instant, original: Bytes, depth: u8) -> Bytes {
         let mut total = original.len();
         let mut used = 0;
@@ -111,34 +145,100 @@ pub enum Outgoing {
     Spare(CopyFrame),
 }
 
+enum Destination {
+    Local(Arc<UdpSocket>, SocketAddr),
+    Connected(Arc<UdpSocket>, Bytes),
+}
+
+struct Inbox {
+    tx: mpsc::Sender<Bytes>,
+    destination: Option<Destination>,
+    last: Instant,
+}
+
+impl Inbox {
+    fn deliver(&mut self, packet: Bytes) -> bool {
+        // The mapping is already known. Avoid a task wakeup for the
+        // common writable case, retaining the bounded queue for backpressure.
+        if self.tx.capacity() == self.tx.max_capacity()
+            && let Some(target) = &self.destination
+        {
+            let sent = match target {
+                Destination::Local(socket, addr) => socket.try_send_to(&packet, *addr),
+                Destination::Connected(socket, key) => {
+                    let Some(payload) = packet.strip_prefix(key.as_ref()) else {
+                        return false;
+                    };
+                    if payload.len() > MAX_UDP {
+                        return false;
+                    }
+                    socket.try_send(payload)
+                }
+            };
+            if sent.is_ok() {
+                self.last = Instant::now();
+                return true;
+            }
+        }
+        self.tx.try_send(packet).is_ok()
+    }
+}
+
 pub struct Port {
     sequence: AtomicU64,
+    groups: AtomicU64,
+    pub last_incoming: AtomicUsize,
     recent: Mutex<Recent>,
     tx: mpsc::Sender<Outgoing>,
-    pub incoming: mpsc::Sender<Bytes>,
-    routes: Mutex<HashMap<u64, mpsc::Sender<Bytes>>>,
+    incoming: mpsc::Sender<Bytes>,
+    messages: Mutex<Messages>,
+    routes: Mutex<HashMap<u64, Inbox>>,
 }
 impl Port {
     pub fn new(tx: mpsc::Sender<Outgoing>, incoming: mpsc::Sender<Bytes>) -> Self {
         Self {
             sequence: 1.into(),
+            groups: 0.into(),
+            last_incoming: 0.into(),
             recent: Mutex::default(),
             tx,
             incoming,
+            messages: Mutex::default(),
             routes: Mutex::default(),
         }
+    }
+    pub fn serial(&self) -> u64 {
+        self.sequence.load(Relaxed)
     }
     pub fn len(&self) -> usize {
         self.routes.lock().len()
     }
     pub fn subscribe(&self, id: u64) -> Result<mpsc::Receiver<Bytes>> {
+        self.register(id, None)
+    }
+    pub fn local(
+        &self,
+        id: u64,
+        socket: Arc<UdpSocket>,
+        peer: SocketAddr,
+    ) -> Result<mpsc::Receiver<Bytes>> {
+        self.register(id, Some(Destination::Local(socket, peer)))
+    }
+    fn register(&self, id: u64, destination: Option<Destination>) -> Result<mpsc::Receiver<Bytes>> {
         let mut routes = self.routes.lock();
         ensure!(
             routes.len() < MAX_FLOWS && !routes.contains_key(&id),
             "UDP flow limit"
         );
         let (tx, rx) = mpsc::channel(128);
-        routes.insert(id, tx);
+        routes.insert(
+            id,
+            Inbox {
+                tx,
+                destination,
+                last: Instant::now(),
+            },
+        );
         Ok(rx)
     }
     pub fn remove(&self, id: u64) {
@@ -287,7 +387,7 @@ impl Session {
             // flight. A stream of small packets can fill a packet-limited
             // queue even if it occupies very little bandwidth.
             let spacing =
-                (health.rtt / 12).clamp(Duration::from_millis(4), Duration::from_millis(15));
+                (health.rtt / 24).clamp(Duration::from_micros(2500), Duration::from_millis(10));
             let sparse = self
                 .dgrams
                 .recent
@@ -299,65 +399,155 @@ impl Session {
             msg.sparse = sparse && !self.game;
             let dense = !self.game && len <= 384 && !msg.sparse;
             let alternate = if self.game || (msg.sparse && !busy) {
-                alternative(self, &path, len + 21, None)
+                alternative(self, &path, len + 21, &[])
             } else {
                 None
             };
+            let shared = alternate.as_ref().is_some_and(|p| p.route == path.route);
+            let narrow = !self.game
+                && len <= 384
+                && (shared || alternate.is_none())
+                && self.budget.routes.narrow(&path, start);
             let direct = if self.game {
-                copies(loss, busy, len) == 1 && alternate.is_some()
+                (len <= 384 || copies(loss, busy, len) == 1) && alternate.is_some()
             } else {
-                dense || policy(loss).1 == 0 || (alternate.is_some() && policy(loss).1 == 1)
+                narrow || dense || policy(loss).1 == 0 || alternate.is_some()
             };
             if direct {
+                // On a narrow route, prefer a healthy companion that
+                // just carried the request. Its ACK can ride on this reply
+                // without another packet in the shared queue.
+                let path = if narrow && self.services.is_some() {
+                    let incoming = self.dgrams.last_incoming.load(Relaxed);
+                    self.paths
+                        .0
+                        .read()
+                        .iter()
+                        .find(|p| {
+                            p.conn.stable_id() == incoming
+                                && p.route == path.route
+                                && p.conn.close_reason().is_none()
+                                && p.udp_room(len + 21, false)
+                                && {
+                                    let e = *p.estimate.read();
+                                    // The request socket can look slower
+                                    // precisely because it had no reply
+                                    // on which to piggyback its last ACK.
+                                    !e.silent() && e.rtt <= health.rtt + net::DATAGRAM_ACK_DELAY
+                                }
+                        })
+                        .cloned()
+                        .unwrap_or(path)
+                } else {
+                    path
+                };
                 let frame = msg.fragment(self.dgrams.sequence.fetch_add(1, Relaxed), 0, 1, None);
                 let deadline = msg.deadline(self.game);
-                if dense {
-                    if Instant::now() >= deadline {
-                        return false;
-                    }
-                    let depth = policy(loss).1;
-                    let packed = self.dgrams.recent.lock().pack(start, frame.clone(), depth);
-                    let original = frame.len();
-                    let output = if path.udp_room(packed.len(), false) {
-                        packed
-                    } else {
-                        frame
-                    };
-                    return emit(&path, output, original);
-                }
-                if Instant::now() >= deadline || !submit(self, &path, frame.clone(), false) {
+                if Instant::now() >= deadline {
                     return false;
                 }
-                if let Some(alt) = alternate {
-                    if Instant::now() >= deadline || !submit(self, &alt, frame.clone(), true) {
-                        self.count.expired.fetch_add(1, Relaxed);
+                // A single congested uplink does not benefit from sending
+                // two full datagrams back to back on different source ports.
+                let original = frame.len();
+                let mut output = frame.clone();
+                if !self.game && len <= 384 {
+                    // Copies on one route can be lost together, before the
+                    // first ACK even reports a change in capacity. Spread
+                    // those copies over time when messages keep arriving.
+                    let depth = if narrow {
+                        u8::from(busy || loss >= 0.01)
+                    } else {
+                        policy(loss).1
+                    };
+                    let mut recent = self.dgrams.recent.lock();
+                    let packed = if narrow && depth > 0 && loss < 0.18 {
+                        recent.protect(start, &frame[1..], &self.dgrams.groups)
+                    } else {
+                        recent.pack(start, frame.clone(), depth)
+                    };
+                    if path.udp_room(packed.len(), false) {
+                        output = packed;
                     }
-                    // A burst can erase simultaneous packets on both
-                    // routes. Put a spaced copy on a third socket when
-                    // available, without delaying the original or waiting
-                    // for an entire RTT of congestion feedback.
-                    if self.game && sparse && !busy {
-                        let spare =
-                            alternative(self, &path, frame.len(), Some(&alt)).unwrap_or(path);
-                        let copy = CopyFrame {
-                            due: start + Duration::from_micros(1400),
-                            deadline,
-                            route: CopyRoute::Selected(spare),
-                            data: frame,
-                        };
-                        if self.dgrams.tx.try_send(Outgoing::Spare(copy)).is_err() {
-                            self.count.expired.fetch_add(1, Relaxed);
-                        }
-                    }
+                }
+                if !emit(&path, output, original) {
+                    return false;
+                }
+                if let Some(alt) = alternate.filter(|_| !narrow) {
+                    self.interactive_copies([path, alt], frame, &msg, sparse, loss, busy);
                 }
                 return true;
             }
         }
         self.dgrams.tx.try_send(Outgoing::Message(msg)).is_ok()
     }
+    fn interactive_copies(
+        &self,
+        [path, alt]: [Arc<Path>; 2],
+        frame: Bytes,
+        msg: &Message,
+        sparse: bool,
+        loss: f64,
+        busy: bool,
+    ) {
+        let deadline = msg.deadline(self.game);
+        let send = |p: &Path| {
+            if Instant::now() >= deadline || !submit(self, p, frame.clone(), true) {
+                self.count.expired.fetch_add(1, Relaxed);
+            }
+        };
+        send(&alt);
+        if busy || msg.data.len() > 384 {
+            return;
+        }
+        let loss = loss.max(alt.estimate.read().loss);
+        let protect = loss >= 0.035;
+        if !self.game && !protect && path.route == alt.route {
+            return;
+        }
+        // Use an independent third entrance for isolated exchanges.
+        // Extra sockets on the same route are reserved for game or loss.
+        let third = alternative(self, &path, frame.len(), &[&alt])
+            .filter(|p| self.game || protect || (p.route != path.route && p.route != alt.route));
+        if let Some(p) = &third {
+            send(p);
+        }
+        if (self.game && sparse) || protect {
+            let schedule = |spare, delay| {
+                let copy = CopyFrame {
+                    due: msg.start + Duration::from_micros(delay),
+                    deadline,
+                    route: CopyRoute::Selected(spare),
+                    data: frame.clone(),
+                };
+                if self.dgrams.tx.try_send(Outgoing::Spare(copy)).is_err() {
+                    self.count.expired.fetch_add(1, Relaxed);
+                }
+            };
+            // Immediate copies provide route diversity. If the spare
+            // takes longer than the stagger just to traverse its extra
+            // distance, protect the fastest outbound leg again instead.
+            let fourth = third
+                .as_ref()
+                .and_then(|p| alternative(self, &path, frame.len(), &[&alt, p]));
+            if self.game
+                && let Some(p) = &fourth
+                && (protect || p.route != path.route)
+            {
+                send(p);
+            }
+            let spare = fourth.filter(|p| match p.extra_us().zip(path.extra_us()) {
+                Some((extra, first)) => extra <= first + 1300,
+                None => true,
+            });
+            schedule(spare.unwrap_or(path), 1300);
+            if (self.game && protect) || loss >= 0.09 {
+                schedule(alt, 2700);
+            }
+        }
+    }
 }
 
-fn alternative(s: &Session, best: &Path, len: usize, sent: Option<&Path>) -> Option<Arc<Path>> {
+fn alternative(s: &Session, best: &Path, len: usize, sent: &[&Path]) -> Option<Arc<Path>> {
     let now = Instant::now();
     let rtt = best.estimate.read().rtt;
     let peer = best.conn.remote_address().ip();
@@ -369,7 +559,7 @@ fn alternative(s: &Session, best: &Path, len: usize, sent: Option<&Path>) -> Opt
         .iter()
         .filter(|other| {
             if std::ptr::eq(other.as_ref(), best)
-                || sent.is_some_and(|p| std::ptr::eq(other.as_ref(), p))
+                || sent.iter().any(|p| std::ptr::eq(other.as_ref(), *p))
                 || !other.udp_room(len, s.game)
                 || other.conn.close_reason().is_some()
             {
@@ -377,19 +567,17 @@ fn alternative(s: &Session, best: &Path, len: usize, sent: Option<&Path>) -> Opt
             }
             let estimate = *other.estimate.read();
             !estimate.silent()
-                && (peer == other.conn.remote_address().ip()
+                && (other.close_in_direction(best)
+                    || peer == other.conn.remote_address().ip()
                     || (other.conn.min_rtt() <= rtt + Duration::from_millis(20)
                         && estimate.rtt <= rtt * 2))
         })
-        .min_by(|a, b| {
-            let shared = |p: &Path| {
-                p.route == best.route || sent.is_some_and(|other| p.route == other.route)
-            };
-            shared(a)
-                .cmp(&shared(b))
-                .then_with(|| a.udp_arrival(now).total_cmp(&b.udp_arrival(now)))
+        .map(|p| {
+            let shared = p.route == best.route || sent.iter().any(|other| p.route == other.route);
+            (p, shared, p.udp_arrival(now))
         })
-        .cloned()
+        .min_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)))
+        .map(|(p, _, _)| p.clone())
 }
 
 enum CopyRoute {
@@ -435,7 +623,7 @@ impl Sender<'_> {
                 let choice = match c.route {
                     CopyRoute::Selected(p) => p.udp_room(c.data.len(), true).then_some(p),
                     CopyRoute::Choose(avoid) => avoid
-                        .and_then(|p| alternative(self.s, &p, c.data.len(), None))
+                        .and_then(|p| alternative(self.s, &p, c.data.len(), &[]))
                         .or_else(|| self.s.paths.datagram(c.data.len(), self.s.game, &[])),
                 };
                 if !choice.is_some_and(|p| submit(self.s, &p, c.data, true)) {
@@ -544,6 +732,7 @@ impl Sender<'_> {
             if self.enc.used == 0 {
                 (self.k, self.strength) = if game { (12, 0) } else { policy(loss) };
                 if self.strength > 0 {
+                    self.enc.group = self.s.dgrams.groups.fetch_add(1, Relaxed);
                     self.close = Some((Instant::now() + Duration::from_millis(3)).min(deadline));
                 }
             }
@@ -558,7 +747,7 @@ impl Sender<'_> {
             }
             self.last = p.conn.stable_id();
             if game {
-                let diverse = alternative(self.s, &p, frame.len(), None).is_some();
+                let diverse = alternative(self.s, &p, frame.len(), &[]).is_some();
                 let n = copies(
                     loss,
                     health.standing_queue(p.conn.min_rtt()),
@@ -584,7 +773,7 @@ impl Sender<'_> {
             if self.enc.used == self.k
                 || (msg.sparse
                     && code.is_some()
-                    && alternative(self.s, &p, frame.len(), None).is_some())
+                    && alternative(self.s, &p, frame.len(), &[]).is_some())
             {
                 self.flush();
             }
@@ -611,7 +800,9 @@ pub async fn transmit(s: &Session, mut rx: mpsc::Receiver<Outgoing>) {
                 Some(Outgoing::Message(msg)) => sender.send(msg).await,
                 Some(Outgoing::Spare(copy)) => {
                     if sender.copies[4].len() < 512 {
-                        sender.copies[4].push_back(copy);
+                        let queue = &mut sender.copies[4];
+                        let i = queue.partition_point(|c| c.due <= copy.due);
+                        queue.insert(i, copy);
                     } else {
                         s.count.expired.fetch_add(1, Relaxed);
                     }
@@ -623,47 +814,80 @@ pub async fn transmit(s: &Session, mut rx: mpsc::Receiver<Outgoing>) {
     }
 }
 
+// Uncoded interactive frames can enter the flow queue in the QUIC reader
+// itself. Serialize deduplication and creation of a new UDP mapping across
+// paths, including parity recovered by the independent FEC worker.
+impl Session {
+    pub fn receive_datagram(self: &Arc<Self>, data: Bytes) {
+        if data.first() == Some(&3) && (21..=21 + PART).contains(&data.len()) {
+            let mut messages = self.dgrams.messages.lock();
+            unpack(data.slice(1..), |part| {
+                dispatch(self, &mut messages, part, false)
+            });
+        } else if matches!(data.first(), Some(1 | 4))
+            && data.len() <= fec::HEADER + PART + 20
+            && self.dgrams.incoming.try_send(data).is_err()
+        {
+            self.count.expired.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+fn dispatch(s: &Arc<Session>, messages: &mut Messages, body: Bytes, recovered: bool) {
+    if recovered {
+        s.count.recovered.fetch_add(1, Relaxed);
+    }
+    if let Some((flow, packet)) = messages.push(body) {
+        if let Some(inbox) = s.dgrams.routes.lock().get_mut(&flow) {
+            if inbox.deliver(packet) {
+                s.count.delivered.fetch_add(1, Relaxed);
+            } else {
+                s.count.expired.fetch_add(1, Relaxed);
+            }
+            return;
+        }
+        if s.services.is_some()
+            && let Ok(rx) = s.dgrams.subscribe(flow)
+        {
+            let s = s.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = s.stop.cancelled() => {},
+                    result = serve(&s, flow, packet, rx) => {
+                        if result.is_err() {
+                            s.count.rejected.fetch_add(1, Relaxed);
+                        }
+                    }
+                }
+                s.dgrams.remove(flow);
+            });
+        } else {
+            s.count.rejected.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+fn decode(decoder: &mut Decoder, mut data: Bytes, mut emit: impl FnMut(Bytes, bool)) {
+    if data.first() == Some(&4) {
+        if data.len() < 3 {
+            return;
+        }
+        data.advance(1);
+        let n = data.get_u16() as usize;
+        if n <= fec::HEADER || n + fec::HEADER >= data.len() {
+            return;
+        }
+        decoder.receive(data.split_to(n), &mut emit);
+    }
+    decoder.receive(data, emit);
+}
+
 pub async fn receive(s: &Arc<Session>, mut rx: mpsc::Receiver<Bytes>) {
     let mut decoder = Decoder::default();
-    let mut messages = Messages::default();
     while let Some(data) = rx.recv().await {
-        let mut deliver = |body: Bytes, recovered: bool| {
-            if recovered {
-                s.count.recovered.fetch_add(1, Relaxed);
-            }
-            if let Some((flow, packet)) = messages.push(body) {
-                let entry = s.dgrams.routes.lock().get(&flow).cloned();
-                if let Some(tx) = entry {
-                    if tx.try_send(packet).is_ok() {
-                        s.count.delivered.fetch_add(1, Relaxed);
-                    } else {
-                        s.count.expired.fetch_add(1, Relaxed);
-                    }
-                } else if s.services.is_some()
-                    && let Ok(rx) = s.dgrams.subscribe(flow)
-                {
-                    let s = s.clone();
-                    tokio::spawn(async move {
-                        tokio::select! {
-                            _ = s.stop.cancelled() => {},
-                            result = serve(&s, flow, packet, rx) => {
-                                if result.is_err() {
-                                    s.count.rejected.fetch_add(1, Relaxed);
-                                }
-                            }
-                        }
-                        s.dgrams.remove(flow);
-                    });
-                } else {
-                    s.count.rejected.fetch_add(1, Relaxed);
-                }
-            }
-        };
-        if data.first() == Some(&3) && data.len() >= 21 && data.len() <= 21 + PART {
-            unpack(data.slice(1..), |part| deliver(part, false));
-        } else {
-            decoder.receive(data, deliver);
-        }
+        decode(&mut decoder, data, |body, recovered| {
+            dispatch(s, &mut s.dgrams.messages.lock(), body, recovered)
+        });
     }
 }
 
@@ -691,7 +915,12 @@ async fn serve(s: &Session, flow: u64, first: Bytes, mut rx: mpsc::Receiver<Byte
     ensure!(first.len() - prefix <= MAX_UDP, "oversized UDP");
     socket.send(&first[prefix..]).await?;
     s.count.delivered.fetch_add(1, Relaxed);
+    let socket = Arc::new(socket);
+    if let Some(inbox) = s.dgrams.routes.lock().get_mut(&flow) {
+        inbox.destination = Some(Destination::Connected(socket.clone(), key.clone()));
+    }
     let mut buf = [0; MAX_UDP + 1];
+    let mut idle = EXPIRY;
     loop {
         tokio::select! {
             d = rx.recv() => {
@@ -706,8 +935,17 @@ async fn serve(s: &Session, flow: u64, first: Bytes, mut rx: mpsc::Receiver<Byte
                     s.count.expired.fetch_add(1, Relaxed);
                 }
             }
-            _ = tokio::time::sleep(EXPIRY) => break,
+            _ = tokio::time::sleep(idle) => {
+                // One-way traffic through a writable socket does not
+                // wake this task. Check the last direct write on expiry.
+                let routes = s.dgrams.routes.lock();
+                let Some(inbox) = routes.get(&flow) else { break };
+                idle = EXPIRY.saturating_sub(inbox.last.elapsed());
+                if idle.is_zero() { break; }
+                continue;
+            },
         }
+        idle = EXPIRY;
     }
     Ok(())
 }
@@ -715,6 +953,107 @@ async fn serve(s: &Session, flow: u64, first: Bytes, mut rx: mpsc::Receiver<Byte
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn piggybacked_parity_recovers_either_loss_and_expires() {
+        let groups = AtomicU64::new(0);
+        let mut r = Recent::default();
+        let t = Instant::now();
+        let frames: Vec<_> = [0, 9, 18, 27, 43]
+            .into_iter()
+            .enumerate()
+            .map(|(i, ms)| {
+                let mut body = vec![i as u8; 36 + i];
+                body[..2].copy_from_slice(&(16 + i as u16).to_be_bytes());
+                r.protect(t + Duration::from_millis(ms), &body, &groups)
+            })
+            .collect();
+        assert_eq!(frames[2][0], 4);
+        assert_eq!(frames[4][0], 1);
+        assert_eq!(groups.load(Relaxed), 3);
+        for lost in 0..2 {
+            let mut seen = vec![];
+            let mut decoder = Decoder::default();
+            for i in [2, 1 - lost, 2] {
+                decode(&mut decoder, frames[i].clone(), |body, recovered| {
+                    let id = body[2] as usize;
+                    assert_eq!(recovered, id == lost);
+                    assert!(body[2..36 + id].iter().all(|&v| v as usize == id));
+                    seen.push(id);
+                });
+            }
+            seen.sort();
+            assert_eq!(seen, vec![0, 1, 2]);
+        }
+        for n in 0..=3 {
+            decode(
+                &mut Decoder::default(),
+                frames[2].slice(..n),
+                |_, _| panic!(),
+            );
+        }
+    }
+    #[tokio::test]
+    async fn direct_writes_are_bound_to_the_registered_endpoint() {
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        socket.connect(target.local_addr().unwrap()).await.unwrap();
+        socket.writable().await.unwrap();
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut inbox = Inbox {
+            tx,
+            destination: Some(Destination::Connected(socket, Bytes::from_static(b"addr"))),
+            last: Instant::now(),
+        };
+        assert!(!inbox.deliver(Bytes::from_static(b"other")));
+        assert!(!inbox.deliver(Bytes::from_static(b"ad")));
+        assert!(inbox.deliver(Bytes::from_static(b"addrping")));
+        let mut buf = [0; 16];
+        let n = timeout(Duration::from_secs(1), target.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"ping");
+        assert!(rx.try_recv().is_err());
+        inbox.tx.try_send(Bytes::from_static(b"addrfirst")).unwrap();
+        assert!(inbox.deliver(Bytes::from_static(b"addrnext")));
+        assert_eq!(rx.try_recv().unwrap(), &b"addrfirst"[..]);
+        assert_eq!(rx.try_recv().unwrap(), &b"addrnext"[..]);
+    }
+
+    #[tokio::test]
+    async fn direct_replicas_and_recovered_frames_deliver_once() {
+        let session = Session::new(rand::random(), true, None, path::Budget::new(None, vec![]));
+        let mut rx = session.dgrams.subscribe(7).unwrap();
+        let message = Message {
+            flow: 7,
+            data: Bytes::from_static(b"move"),
+            start: Instant::now(),
+            sparse: true,
+        };
+        for id in 1..=2 {
+            let frame = message.fragment(id, 0, 1, None);
+            let recovery = || {
+                dispatch(
+                    &session,
+                    &mut session.dgrams.messages.lock(),
+                    frame.slice(1..),
+                    true,
+                )
+            };
+            if id == 1 {
+                recovery();
+            }
+            session.receive_datagram(frame.clone());
+            session.receive_datagram(frame.clone());
+            if id == 2 {
+                recovery();
+            }
+            assert_eq!(rx.try_recv().unwrap(), message.data);
+            assert!(rx.try_recv().is_err());
+        }
+        assert_eq!(session.count.delivered.load(Relaxed), 2);
+        session.stop.cancel();
+    }
     #[test]
     fn protection_tracks_loss() {
         assert_eq!(policy(0.), (12, 0));

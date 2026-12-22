@@ -1,10 +1,12 @@
 """Real process/socket contracts, including refusal, failover, and half-close."""
 
+import errno
 import json
 import os
 import socket
 import socketserver
 import struct
+import sys
 import threading
 import time
 import unittest
@@ -34,6 +36,90 @@ class Transport(unittest.TestCase):
         msg = os.urandom(size)
         sock.sendall(msg)
         self.assertEqual(exact(sock, size), msg)
+
+    def test_relay_return_burst_keeps_boundaries_and_peer_address(self):
+        with udp(0.2) as target, udp() as first, udp() as second:
+            entry = port(True)
+            self.lab.start(
+                "relay", "--listen", addr(entry), "--target", addr(target.getsockname()[1]),
+                "--allow-source", IP,
+            )
+
+            def associate(client, marker):
+                client.sendto(marker, (IP, entry))
+                try:
+                    data, peer = target.recvfrom(1024)
+                except socket.timeout:
+                    return None
+                return peer if data == marker else None
+
+            a = until(lambda: associate(first, b"one"))
+            b = until(lambda: associate(second, b"two"))
+            self.assertNotEqual(a, b)
+            # More than one full batch, including short final messages.
+            burst = [os.urandom(n) for n in [1, 26, 175, 1200, 1472, 3] * 4 + [8192, 0]]
+            for data in burst:
+                target.sendto(data, a)
+                target.sendto(b"b" + data, b)
+            for data in burst:
+                self.assertEqual(first.recvfrom(65536), (data, (IP, entry)))
+                self.assertEqual(second.recvfrom(65536), (b"b" + data, (IP, entry)))
+
+            if sys.platform == "linux":
+                # One kernel-segmented message, more than a batch of
+                # datagrams. The last segment is shorter than the stride.
+                pieces = [os.urandom(1200) for _ in range(21)] + [b"end"]
+                control = [(socket.IPPROTO_UDP, getattr(socket, "UDP_SEGMENT", 103),
+                            struct.pack("=H", 1200))]
+                try:
+                    target.sendmsg(pieces, control, 0, a)
+                except OSError as e:
+                    if e.errno not in (errno.ENOPROTOOPT, errno.EOPNOTSUPP):
+                        raise
+                else:
+                    for piece in pieces:
+                        self.assertEqual(first.recvfrom(65536), (piece, (IP, entry)))
+
+    def test_game_qualifies_additional_sockets_before_admission(self):
+        lab = self.lab
+        lab.single(stats=True)
+        link = Shaper(lab, lab.entry, SimpleNamespace(
+            delay_ms=5, mbps=50, queue_ms=24, loss=0
+        ), 125)
+        downstream = link.channels[1]
+        enqueue = downstream.enqueue
+        candidates, blocked = {}, set()
+
+        def return_path(now, packet, to, sock):
+            # Deliver the TLS flights on each tuple. On the first two
+            # tuples, discard short-header packets after the handshake.
+            index = candidates.setdefault(to, len(candidates))
+            if index < 2 and not packet[0] & 0x80:
+                blocked.add(to)
+                return
+            enqueue(now, packet, to, sock)
+
+        downstream.enqueue = return_path
+        local = port(True)
+        lab.launch([
+            "client", "--listen", addr(local), "--game-mode", "--paths", "2",
+            *lab.trust, "--token-file", lab.token, "--entrance", addr(lab.entry),
+            "--entrance", addr(link.port),
+        ])
+        state = lab.ready(2)
+        self.assertEqual(len(candidates), 3)
+        self.assertEqual(len(blocked), 2)
+        paths = state["links"][0]["session"]["paths"]
+        self.assertEqual({p["remote"] for p in paths}, {addr(lab.entry), addr(link.port)})
+
+        def admitted():
+            sessions = json.loads(lab.server_stats.read_text())["sessions"]
+            return len(sessions) == 1 and len(sessions[0]["paths"]) == 2
+
+        until(admitted)
+        with udp() as sock:
+            sock.sendto(b"play", (IP, local))
+            self.assertEqual(sock.recv(4096), b"play")
 
     def test_game_uses_two_direct_queues_but_delivers_once(self):
         lab = self.lab
@@ -69,6 +155,60 @@ class Transport(unittest.TestCase):
         lab.ready()
         self.assertEqual(len(paths()["udp"]), 1)
         self.assertEqual(len(paths()["tcp"]), 1)
+
+    def test_game_ranks_each_direction_and_follows_a_reversal(self):
+        lab = self.lab
+        lab.single(stats=True)
+        legs = []
+        for seed, (up, down) in enumerate([(25, 25), (5, 90), (90, 5)]):
+            link = Shaper(lab, lab.entry, SimpleNamespace(
+                delay_ms=up, mbps=50, queue_ms=24, loss=0
+            ), seed)
+            link.channels[1].delay = down / 1000
+            legs.append(link)
+        local = port(True)
+        args = [
+            "client", "--listen", addr(local), "--game-mode", "--paths", "3",
+            *lab.trust, "--token-file", lab.token,
+        ]
+        for link in legs:
+            args.extend(["--entrance", addr(link.port)])
+        lab.launch(args)
+        lab.ready(3)
+
+        def leaders(up, down):
+            client = lab.state()["links"][0]["session"]["paths"]
+            sessions = json.loads(lab.server_stats.read_text())["sessions"]
+            if not sessions:
+                return None
+            server = sessions[0]["paths"]
+            if len(server) != 3 or any(
+                p["outbound_extra_us"] is None for p in client + server
+            ):
+                return None
+            key = lambda p: p["outbound_extra_us"]
+            first, last = min(client, key=key), min(server, key=key)
+            routes = {p["route"]: p["remote"] for p in client}
+            if (first["remote"], routes.get(last["route"])) == (addr(up.port), addr(down.port)):
+                return first["payload_tx"], last["payload_tx"]
+            return None
+
+        with udp() as sock:
+            for i, j in [(1, 2), (2, 1)]:
+                if i == 2:
+                    for leg in legs:
+                        a, b = leg.channels
+                        a.delay, b.delay = b.delay, a.delay
+                before = until(lambda: leaders(legs[i], legs[j]))
+                body = bytes([i]) * 128
+                sock.sendto(body, (IP, local))
+                self.assertEqual(sock.recv(4096), body)
+
+                def sent():
+                    after = leaders(legs[i], legs[j])
+                    return after and all(a > b for a, b in zip(after, before))
+
+                until(sent)
 
     def test_game_keeps_both_entrances_when_using_spare_slots(self):
         lab = self.lab
@@ -457,6 +597,90 @@ class Transport(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=8) as pool:
             list(pool.map(send, [8192 + 5000 * i for i in range(32)]))
         until(lambda: lab.state()["links"][0]["session"]["streams"] == 0)
+
+    def test_parallel_stripes_release_shared_path_credit(self):
+        lab = self.lab
+        lab.single()
+        relay = port(True)
+        lab.start(
+            "relay", "--listen", addr(relay), "--target", addr(lab.entry), "--allow-source", IP
+        )
+        lab.client([relay, lab.entry])
+        lab.ready(2)
+        barrier = threading.Barrier(4, timeout=6)
+
+        def round_trip(index):
+            body = os.urandom((2 << 20) + 19 * index)
+            with tcp(lab.fixed) as sock:
+                barrier.wait()
+
+                def write():
+                    sock.sendall(body)
+                    sock.shutdown(socket.SHUT_WR)
+
+                sent = writers.submit(write)
+                self.assertEqual(exact(sock, len(body)), body)
+                sent.result()
+                self.assertEqual(exact(sock, 3), b"END")
+                self.assertEqual(sock.recv(1), b"")
+
+        with ThreadPoolExecutor(4) as writers, ThreadPoolExecutor(4) as readers:
+            list(readers.map(round_trip, range(4)))
+
+        def drained():
+            state = next(v for v in lab.state()["links"] if v["traffic"] == "tcp")["session"]
+            return (
+                state
+                and len(state["paths"]) == 2
+                and all(p["payload_tx"] and not p["flight"] for p in state["paths"])
+                and not state["stream_bytes_in_flight"]
+                and not state["pending_receive_bytes"]
+                and not state["streams"]
+            )
+
+        until(drained)
+
+    def test_delivery_survives_a_one_way_outage_and_releases_both_ends(self):
+        lab = self.lab
+        lab.single(stats=True)
+        paths = [
+            Shaper(lab, lab.entry, SimpleNamespace(
+                delay_ms=delay, mbps=50, queue_ms=24, loss=0
+            ), seed)
+            for seed, delay in enumerate([3, 9])
+        ]
+        lab.client([p.port for p in paths])
+        lab.ready(2)
+
+        def local():
+            return next(x["session"] for x in lab.state()["links"] if x["traffic"] == "tcp")
+
+        with tcp(lab.fixed) as sock:
+            self.exchange(sock, 256 * 1024)
+            until(lambda: all(p["payload_tx"] for p in local()["paths"]))
+            upstream, downstream = paths[0].channels
+            before = upstream.stats["bytes"]
+            downstream.enabled = False
+            self.exchange(sock, (1 << 20) + 17)
+            self.assertGreater(upstream.stats["bytes"], before)
+            self.assertGreater(downstream.stats["blackhole"], 0)
+            # Keep the reverse leg down through the FIN and reply.
+            sock.shutdown(socket.SHUT_WR)
+            self.assertEqual(exact(sock, 3), b"END")
+            self.assertEqual(sock.recv(1), b"")
+
+        def drained():
+            remote = json.loads(lab.server_stats.read_text())["sessions"]
+            peers = [s for s in remote if s["progress_reports_tx"]]
+            return bool(peers) and all(
+                not s["streams"]
+                and not s["stream_bytes_in_flight"]
+                and not s["pending_receive_bytes"]
+                and all(not p["flight"] for p in s["paths"])
+                for s in [local(), *peers]
+            )
+
+        until(drained)
 
     def test_opaque_path_restart_starts_clean_sequence_space(self):
         lab = self.lab
