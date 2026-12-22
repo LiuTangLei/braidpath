@@ -83,7 +83,7 @@ pub async fn forward(
     let mut data = vec![0; 65536];
     loop {
         let (n, source) = tokio::select! {
-            received = socket.recv_from(&mut data) => received?,
+            received = crate::net::recv_shared(&socket, &mut data) => received?,
             done = peers.join_next(), if !peers.is_empty() => {
                 if !matches!(done, Some(Ok(Ok(())))) {
                     traffic.peer_errors.fetch_add(1, Relaxed);

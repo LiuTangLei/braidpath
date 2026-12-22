@@ -339,7 +339,7 @@ async fn associate(
     let mut buf = [0; MAX_UDP + 263];
     loop {
         let (n, remote) = tokio::select! {
-            packet = udp.recv_from(&mut buf) => packet?,
+            packet = crate::net::recv_shared(&udp, &mut buf) => packet?,
             done = tasks.join_next(), if !tasks.is_empty() => {
                 if !matches!(done, Some(Ok(Ok(())))) {
                     s.count.rejected.fetch_add(1, Relaxed);

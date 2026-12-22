@@ -53,6 +53,10 @@ class Transport(unittest.TestCase):
                     return None
                 return peer if data == marker else None
 
+            # Probe startup on a disposable socket. On Windows an ICMP
+            # error from before bind can surface on the next receive.
+            with udp() as probe:
+                until(lambda: associate(probe, b"ready"))
             a = until(lambda: associate(first, b"one"))
             b = until(lambda: associate(second, b"two"))
             self.assertNotEqual(a, b)
