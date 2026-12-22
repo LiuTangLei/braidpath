@@ -265,7 +265,7 @@ def measure(args, record):
                 lanes=[[lane.stats.copy() for lane in p.channels] for p in paths],
             )
             if args.timeline:
-                snap["exit"] = json.loads(lab.server_stats.read_text())
+                snap["exit"] = lab.exit_state()
             return snap
 
         record("ready", snapshot())

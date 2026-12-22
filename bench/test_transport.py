@@ -120,7 +120,7 @@ class Transport(unittest.TestCase):
         self.assertEqual({p["remote"] for p in paths}, {addr(lab.entry), addr(link.port)})
 
         def admitted():
-            sessions = json.loads(lab.server_stats.read_text())["sessions"]
+            sessions = lab.exit_state()["sessions"]
             return len(sessions) == 1 and len(sessions[0]["paths"]) == 2
 
         until(admitted)
@@ -185,7 +185,7 @@ class Transport(unittest.TestCase):
 
         def leaders(up, down):
             client = lab.state()["links"][0]["session"]["paths"]
-            sessions = json.loads(lab.server_stats.read_text())["sessions"]
+            sessions = lab.exit_state()["sessions"]
             if not sessions:
                 return None
             server = sessions[0]["paths"]
@@ -657,7 +657,7 @@ class Transport(unittest.TestCase):
         lab.single(stats=True)
 
         def remote():
-            return json.loads(lab.server_stats.read_text())["sessions"]
+            return lab.exit_state()["sessions"]
 
         def local():
             return next(x["session"] for x in lab.state()["links"] if x["traffic"] == "tcp")
@@ -731,7 +731,7 @@ class Transport(unittest.TestCase):
             self.assertEqual(sock.recv(1), b"")
 
         def drained():
-            remote = json.loads(lab.server_stats.read_text())["sessions"]
+            remote = lab.exit_state()["sessions"]
             peers = [s for s in remote if s["progress_reports_tx"]]
             return bool(peers) and all(
                 not s["streams"]
@@ -806,7 +806,7 @@ class Transport(unittest.TestCase):
         lab.ready(3)
 
         def remote():
-            return max(json.loads(lab.server_stats.read_text())["sessions"],
+            return max(lab.exit_state()["sessions"],
                        key=lambda s: s["progress_reports_tx"])
 
         def drained():

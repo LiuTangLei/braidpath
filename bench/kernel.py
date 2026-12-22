@@ -144,8 +144,8 @@ def trial(args, record, fixture=Lab):
                     try:
                         state = lab.state()
                         if args.side_game:
-                            state["default"] = json.loads(default_stats.read_text())
-                        state["exit"] = json.loads(lab.server_stats.read_text())
+                            state["default"] = lab.snapshot(default_stats)
+                        state["exit"] = lab.exit_state()
                         record("sample", state)
                     except (FileNotFoundError, json.JSONDecodeError) as exc:
                         record("sample_error", str(exc))
