@@ -679,6 +679,7 @@ impl Window {
             feedback.pace.store(0, Relaxed);
         }
         self.previous_flight = None;
+        self.delivered_rate = 0.;
         self.variation = Duration::ZERO;
         self.previous_min = Duration::MAX;
         self.standing = Duration::ZERO;
@@ -760,6 +761,40 @@ impl Window {
                 .feedback
                 .get()
                 .is_some_and(|f| f.pending.load(Relaxed) >= self.cwnd)
+    }
+
+    // On a full path, a shallow queue can discard the entire probe
+    // without raising the RTT. Extrapolate growth in confirmed delivery
+    // rather than repeatedly multiplying the last offered window.
+    fn delivery_window(
+        &self,
+        flight: f64,
+        rate: f64,
+        previous_rate: f64,
+        queue: f64,
+        goal: f64,
+    ) -> f64 {
+        let window = self.cwnd as f64;
+        let target = flight / (1. - 0.8 * self.loss_fraction.min(0.20));
+        let growth = if self.clear_rounds >= 2 {
+            ((rate / previous_rate - 1.01) * 1.5).clamp(0., 0.30)
+        } else {
+            0.
+        };
+        let margin = (1. - queue / goal).max(0.);
+        let next = (target * (1. + growth * margin)).clamp(window * 0.86, window * 1.30);
+        if self.clear_rounds == 0 || self.loss_fraction >= 0.20 || self.lost * 3 > self.acked {
+            return next.min(window);
+        }
+        // With no queue, low delivery could be a consequence of our own
+        // window. Keep exploring, tapering as soon as delay is visible.
+        // A single fast ACK is not enough to prove spare capacity. The
+        // whole round must be close to the propagation floor.
+        let delay = self.mean.saturating_sub(self.base).as_secs_f64();
+        let headroom = (1. - 2.5 * delay / goal).max(0.);
+        let step = window * 0.22 * headroom.powi(2);
+        let minimum = if self.lost == 0 { self.mtu as f64 } else { 0. };
+        next.max(window + step.max(minimum))
     }
 
     fn finish_round(&mut self, now: Instant) {
@@ -853,7 +888,8 @@ impl Window {
                 service.record(now, self.base, rate);
             }
         }
-        self.delivered_rate = (self.delivered_rate * 0.98).max(rate);
+        let previous_rate = self.delivered_rate;
+        self.delivered_rate = (previous_rate * 0.98).max(rate);
         // Even an uncongested packet train occupies part of the RTT.
         // Keep room for up to four packets of serialization after
         // delivery is established. Revoke it on persistent loss.
@@ -956,6 +992,18 @@ impl Window {
             }
         } else if onset && !severe {
             w * 0.875
+        } else if !severe
+            && !variable
+            && blend > 0.5
+            && self.cwnd >= 64 * self.mtu
+            && self.acked - self.small_acked >= 32 * self.mtu
+            && previous_rate > 0.
+            && (!self.startup || self.lost * 2 > self.acked)
+            && queue <= goal * 1.75
+            && !self.datagrams.load(Relaxed)
+        {
+            self.startup = false;
+            self.delivery_window(floor, rate, previous_rate, queue, goal)
         } else if spare && !severe {
             (w * 1.4).min(probe_limit)
         } else if discovery && !severe {
@@ -1270,7 +1318,6 @@ impl Controller for Window {
         }
         if persistent {
             self.clear_history();
-            self.delivered_rate = 0.;
             self.loss_fraction = 0.;
             self.loss_observed = 0;
             self.loss_missing = 0;
@@ -1996,6 +2043,54 @@ mod tests {
         assert_eq!(queued.cwnd, 700_000);
         assert!(queued.delivered_rate < 5_000_000.);
     }
+    #[test]
+    fn steady_bulk_growth_requires_a_rising_delivery_rate() {
+        let now = Instant::now();
+        let mut path = Window::new(now, 1200);
+        path.startup = false;
+        path.base = Duration::from_millis(70);
+        path.mean = path.base + Duration::from_millis(1);
+        path.round_min = path.base;
+        path.clear_rounds = 1;
+        path.cwnd = 1_200_000;
+        path.acked = 1_110_000;
+        path.delivered_rate = path.acked as f64 / path.base.as_secs_f64();
+        path.train.rate = path.delivered_rate * 0.8;
+        path.train.observations = 5;
+        let before = path.cwnd;
+        let round = now + path.base;
+        let mut rising = path.clone();
+        rising.delivered_rate *= 0.7;
+        let mut overflow = rising.clone();
+        overflow.lost = 450_000;
+        let mut datagrams = path.clone();
+        datagrams.datagrams = Arc::new(AtomicBool::new(true));
+        for p in [&mut path, &mut rising, &mut overflow, &mut datagrams] {
+            p.finish_round(round);
+        }
+        assert!((before..=before * 11 / 10).contains(&path.cwnd));
+        assert!(rising.cwnd > before * 11 / 10);
+        assert!(datagrams.cwnd > path.cwnd);
+        assert!(overflow.cwnd <= before);
+    }
+
+    #[test]
+    fn service_before_congestion_cannot_restore_a_cut_window() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1200);
+        w.cwnd = 1_200_000;
+        w.base = Duration::from_millis(70);
+        w.delivered_rate = 20_000_000.;
+        w.on_congestion_event(now, now, false, 0);
+        let cut = w.cwnd;
+        assert_eq!(w.delivered_rate, 0.);
+        w.acked = cut;
+        w.mean = w.base;
+        w.round_min = w.base;
+        w.finish_round(now + w.base);
+        assert!(w.cwnd <= cut * 11 / 10);
+    }
+
     #[test]
     fn faster_delivery_can_disprove_a_paced_train_once() {
         let now = Instant::now();
