@@ -109,6 +109,14 @@ public class InstallerFixture {
     if ($LASTEXITCODE -ne 42) { throw 'Runner lost native exit status' }
     $arguments | ConvertTo-Json | Set-Content $configPath -Encoding UTF8
     $before = (Get-FileHash (Join-Path $destination 'braidpath.exe')).Hash
+    $receiptPath = Join-Path $destination 'installed.json'
+    $original = Get-Content -LiteralPath $receiptPath -Raw
+    $previous = $original | ConvertFrom-Json
+    $previous.version = 'braidpath 0.7.7'
+    $previous | ConvertTo-Json | Set-Content -LiteralPath $receiptPath -Encoding UTF8
+    Run-Installer @('-Local', $fixture) $false
+    if ((Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json).version -ne $previous.version) { throw 'Previous major was replaced' }
+    Set-Content -LiteralPath $receiptPath -Value $original -Encoding UTF8
     Run-Installer @('-Local', $fixture, '-Sha256', ('0' * 64)) $false
     if ((Get-FileHash (Join-Path $destination 'braidpath.exe')).Hash -ne $before) { throw 'Hash failure replaced binary' }
     $heldLock = [IO.File]::Open((Join-Path $destination 'install.lock'), [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)

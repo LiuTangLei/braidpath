@@ -197,6 +197,12 @@ mkdir "$metadata/install.lock" 2>/dev/null || fail 'Another installer is running
 lock=$metadata/install.lock
 if [ -f "$metadata/installed" ]; then
     [ "$(sed -n '1p' "$metadata/installed")" = 'BraidPath installer v1' ] || fail 'Unrecognized installation receipt'
+    if [ "$operation" = install ]; then
+        case "$(sed -n '3p' "$metadata/installed")" in
+            'braidpath 1.'*) ;;
+            *) fail 'Cannot upgrade this installation in place. Use a separate --prefix and --service none for BraidPath 1.x.' ;;
+        esac
+    fi
     previous_service=$(sed -n '2p' "$metadata/installed")
     [ "$previous_service" = "$service" ] || fail "Existing install uses $previous_service; use --service $previous_service"
 elif [ "$operation" = remove ]; then fail "No managed installation at $prefix"

@@ -137,6 +137,9 @@ function Invoke-BraidPathInstaller {
         if (Test-Path -LiteralPath $receipt) {
             $previous = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
             if ($previous.installer -ne 'BraidPath-v1') { throw 'Unrecognized installation receipt' }
+            if (-not $Remove -and $previous.version -notlike 'braidpath 1.*') {
+                throw 'Cannot upgrade this installation in place. Use a separate -InstallDir for BraidPath 1.x.'
+            }
         } elseif (Test-Path -LiteralPath $binary) { throw "Refusing to overwrite unmanaged $binary" }
         if ($Remove -and -not $previous) { throw 'No managed installation here' }
         if ((Test-Path -LiteralPath $runner) -and -not (Select-String -LiteralPath $runner -SimpleMatch 'Managed by BraidPath installer' -Quiet)) { throw 'Refusing to overwrite unmanaged run.ps1' }

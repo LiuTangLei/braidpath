@@ -110,6 +110,18 @@ cp "$TEST_PAYLOAD/${url##*/}" "$output"''')
         self.assertEqual(result.splitlines(),values)
         self.assertFalse(marker.exists())
 
+    def test_previous_major_requires_a_separate_prefix(self):
+        self.run_install('--local', self.binary)
+        receipt = self.prefix/'lib/braidpath/installed'
+        binary = self.prefix/'bin/braidpath'
+        receipt.write_text('BraidPath installer v1\nnone\nbraidpath 0.7.7\n')
+        binary.write_bytes(b'previous installation')
+        result = self.run_install('--local', self.binary, success=False)
+        self.assertIn('separate --prefix', result.stderr)
+        self.assertEqual(binary.read_bytes(), b'previous installation')
+        self.assertIn('braidpath 0.7.7', receipt.read_text())
+        self.assertFalse((receipt.parent/'install.lock').exists())
+
     def test_checksum_failure_preserves_installed_binary(self):
         self.run_install('--local',self.binary)
         before=(self.prefix/'bin/braidpath').read_bytes()

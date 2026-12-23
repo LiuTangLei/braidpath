@@ -2,7 +2,26 @@
 
 ## 构建与安装
 
-从仓库根目录运行。需要 Rust 1.88 以上和本地 C 工具链。
+可直接从 [v1.0.0 发布页](https://github.com/LiuTangLei/braidpath/releases/tag/v1.0.0) 下载系统对应的程序，并用同页的 `SHA256SUMS` 核对文件。也可下载该版本的安装脚本，在脚本所在目录执行下列命令。脚本会核对下载的程序。示例使用独立目录，不启动服务。
+
+Linux、macOS 和 FreeBSD
+
+```sh
+sh install.sh --version v1.0.0 --prefix "$HOME/.local/braidpath-1" --service none
+export PATH="$HOME/.local/braidpath-1/bin:$PATH"
+braidpath --version
+```
+
+Windows PowerShell
+
+```powershell
+.\install.ps1 -Version v1.0.0 -InstallDir "$env:LOCALAPPDATA\BraidPath-1"
+& "$env:LOCALAPPDATA\BraidPath-1\braidpath.exe" --version
+```
+
+1.0 安装脚本会拒绝在已登记的 0.x 安装目录中直接升级。旧脚本可能自动选择最新正式版。需要保留 0.7.7 时，请在旧脚本中显式指定 `--version v0.7.7` 或 `-Version v0.7.7`。
+
+从源码构建时，在仓库根目录运行以下命令。需要 Rust 1.88 或更新版本和本地 C 工具链。
 
 ```sh
 cargo build --release --locked
@@ -17,7 +36,7 @@ braidpath --help
 sh install.sh --local ./target/release/braidpath --prefix "$HOME/.local/braidpath-1" --service none
 ```
 
-Windows 使用 `install.ps1 -Local .\target\release\braidpath.exe -InstallDir "$env:LOCALAPPDATA\BraidPath-1"`。用 `--help` 或 `Get-Help .\install.ps1` 查看版本、校验、启动服务和卸载选项。在线安装要求已发布 1.x 对应平台资产和校验清单。安装模板中的地址要自行改成实际地址。
+Windows 使用 `install.ps1 -Local .\target\release\braidpath.exe -InstallDir "$env:LOCALAPPDATA\BraidPath-1"`。用 `--help` 或 `Get-Help .\install.ps1` 查看版本、校验、启动服务和卸载选项。安装模板中的地址要自行改成实际地址。
 
 1.0 使用全新协议、身份和状态。独立安装，保留原服务目录。先用新的端口验证，再让应用切换入口。现有 TCP 连接不能迁移到另一进程。所有密钥、拓扑、状态输出、抓取结果和运行记录都应存放在不会提交的私有目录中，仓库内使用 `local/`。
 
