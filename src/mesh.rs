@@ -182,16 +182,28 @@ impl Mesh {
     }
 
     async fn exchange(&self, remote: SocketAddr) -> Result<()> {
-        let conn = self
-            .dialer
-            .dial(remote, MESH_NAME, &Uplink::default())
+        // rustls keys tickets by server name. Reuse a ticket only for a
+        // recently confirmed peer, never across unrelated bootstrap nodes.
+        let known = self
+            .peers
+            .lock()
+            .values()
+            .find(|(n, seen)| {
+                seen.is_some_and(|at| at.elapsed() < Duration::from_secs(20))
+                    && n.addresses().any(|a| a == remote)
+            })
+            .map(|(n, _)| credentials::node_name(&n.id));
+        let opening = match known {
+            Some(name) => self.dialer.open(remote, &name, &Uplink::default()).await?,
+            None => net::Opening::ready(
+                self.dialer
+                    .dial(remote, MESH_NAME, &Uplink::default())
+                    .await?,
+            ),
+        };
+        let (conn, reply) = opening
+            .exchange(&self.cluster.membership, Request::Peer(self.me.clone()))
             .await?;
-        let reply = wire::exchange(
-            &conn,
-            &self.cluster.membership,
-            Request::Peer(self.me.clone()),
-        )
-        .await?;
         if let Reply::Members { nodes, .. } = reply {
             for (i, n) in nodes.into_iter().enumerate() {
                 let _ = self.update(n, i == 0);

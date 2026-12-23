@@ -194,6 +194,7 @@ impl Paths {
     pub async fn track_directions(&self, session: &crate::session::Session) {
         let mut next = tokio::time::Instant::now();
         let mut last = session.dgrams.serial();
+        let mut busy_since_probe = false;
         loop {
             // A completed sample changes the ranking immediately. It does
             // not reset the next measurement or trigger another exchange.
@@ -204,8 +205,20 @@ impl Paths {
             let paths = self.0.read();
             let mut offsets = [None; 8];
             let now = Instant::now();
+            let serial = session.dgrams.serial();
+            if probe {
+                busy_since_probe = serial != last;
+            }
+            // Extra UDP sockets can take different routes in either
+            // direction. Only sample them during sustained use, after
+            // expansion, and never add probes to a constrained route.
             let active = paths.len() > 1
-                && (session.game || paths.iter().any(|p| p.route != paths[0].route));
+                && (session.game
+                    || paths.iter().any(|p| p.route != paths[0].route)
+                    || (busy_since_probe
+                        && paths.len() > 2
+                        && session.count.delivered.load(Relaxed) >= 32
+                        && !session.budget.routes.narrow(&paths[0], now)));
             for (p, slot) in paths.iter().zip(&mut offsets) {
                 if active
                     && !p.estimate.read().silent()
@@ -222,8 +235,7 @@ impl Paths {
                 p.direction.extra_us.store(excess(offset, best), Relaxed);
             }
             if probe {
-                let serial = session.dgrams.serial();
-                let mut interval = if active && serial != last {
+                let mut interval = if active && busy_since_probe {
                     Duration::from_millis(100)
                 } else {
                     PERIOD

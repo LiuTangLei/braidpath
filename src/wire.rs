@@ -86,9 +86,6 @@ pub async fn send<T: Serialize>(tx: &mut SendStream, v: &T) -> Result<()> {
     tx.finish()?;
     Ok(())
 }
-pub async fn exchange(conn: &Connection, secret: &str, request: Request) -> Result<Reply> {
-    admit(conn, secret, request, None).await
-}
 pub async fn admit(
     conn: &Connection,
     secret: &str,

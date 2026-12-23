@@ -281,6 +281,49 @@ class Transport(unittest.TestCase):
             with self.assertRaises(socket.timeout):
                 assoc.recv(8192)
 
+    def test_active_udp_compares_same_route_then_stops_when_idle(self):
+        lab = self.lab
+        lab.single()
+        lab.client()
+        lab.ready()
+
+        def measured():
+            link = next(item for item in lab.state()["links"] if item["traffic"] == "udp")
+            return sum(p["outbound_extra_us"] is not None for p in link["session"]["paths"])
+
+        with udp() as sock:
+            end = time.monotonic() + 6
+            while time.monotonic() < end:
+                sock.sendto(b"active", (IP, lab.forward))
+                self.assertEqual(sock.recv(512), b"active")
+                if measured() >= 2:
+                    break
+                time.sleep(0.008)
+            else:
+                self.fail("no same-route UDP direction samples")
+        until(lambda: measured() == 0)
+
+    def test_native_ticket_accept_and_restart(self):
+        lab = self.lab
+        lab.single()
+        relay = port(True)
+        args = ["relay", "--listen", addr(relay), "--target", addr(lab.entry), "--allow-source", IP]
+        proc = lab.start(*args)
+        lab.client([relay], extra=["--paths", "1"])
+        lab.ready()
+        for result in ("accepted", "rejected"):
+            time.sleep(0.2)
+            lab.kill(proc)
+            until(lambda: all(not link["session"] for link in lab.state()["links"]), 12)
+            if result == "rejected":
+                lab.kill(lab.server)
+                lab.start(*lab.server_cmd)
+            proc = lab.start(*args)
+            state = lab.ready()
+            self.assertTrue(all(link["zero_rtt"][result] for link in state["links"]), state)
+            with tcp(lab.fixed) as sock:
+                self.exchange(sock, 4096)
+
     def test_standalone_dual_path(self):
         lab = self.lab
         lab.single()
