@@ -158,6 +158,9 @@ fn listen(socket: std::net::UdpSocket, id: &credentials::Identity) -> Result<Lis
     let mut tls = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
+    // Stateful tickets are consumed once. No shared or persistent ticket keys.
+    tls.session_storage = rustls::server::ServerSessionMemoryCache::new(4096);
+    tls.max_early_data_size = u32::MAX;
     tls.alpn_protocols = vec![ALPN.to_vec(), H3.to_vec()];
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     server.transport_config(transport(Traffic::Stream));
@@ -187,6 +190,7 @@ fn listen(socket: std::net::UdpSocket, id: &credentials::Identity) -> Result<Lis
 #[derive(Clone)]
 pub struct Dialer {
     config: quinn::ClientConfig,
+    pub early_data: Arc<wire::EarlyData>,
 }
 impl Dialer {
     pub fn new(trust: &str, traffic: Traffic) -> Result<Self> {
@@ -198,10 +202,14 @@ impl Dialer {
         let mut tls = rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
+        tls.enable_early_data = traffic != Traffic::Web;
         tls.alpn_protocols = vec![if traffic == Traffic::Web { H3 } else { ALPN }.to_vec()];
         let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
         config.transport_config(transport(traffic));
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            early_data: Arc::default(),
+        })
     }
     pub async fn dial(
         &self,
@@ -209,6 +217,18 @@ impl Dialer {
         name: &str,
         uplink: &Uplink,
     ) -> Result<Connection> {
+        Ok(timeout(Duration::from_secs(4), self.start(remote, name, uplink)?).await??)
+    }
+    pub async fn open(&self, remote: SocketAddr, name: &str, uplink: &Uplink) -> Result<Opening> {
+        match self.start(remote, name, uplink)?.into_0rtt() {
+            Ok((conn, accepted)) => Ok(Opening {
+                conn,
+                early: Some((accepted, self.early_data.clone())),
+            }),
+            Err(c) => Ok(Opening::ready(timeout(Duration::from_secs(4), c).await??)),
+        }
+    }
+    fn start(&self, remote: SocketAddr, name: &str, uplink: &Uplink) -> Result<quinn::Connecting> {
         let local = uplink
             .ip
             .map(|ip| SocketAddr::new(ip, 0))
@@ -223,11 +243,31 @@ impl Dialer {
             socket(local, uplink.device.as_deref())?,
             Arc::new(egress::Driver),
         )?;
-        Ok(timeout(
-            Duration::from_secs(4),
-            endpoint.connect_with(self.config.clone(), remote, name)?,
-        )
-        .await??)
+        Ok(endpoint.connect_with(self.config.clone(), remote, name)?)
+    }
+}
+
+// Only tunnel admission may precede handshake confirmation. Never expose a
+// speculative connection to the stream or datagram senders.
+pub struct Opening {
+    conn: Connection,
+    early: Option<(quinn::ZeroRttAccepted, Arc<wire::EarlyData>)>,
+}
+impl Opening {
+    pub fn live(&self) -> bool {
+        self.conn.close_reason().is_none()
+    }
+    pub fn ready(conn: Connection) -> Self {
+        Self { conn, early: None }
+    }
+    pub async fn exchange(
+        self,
+        secret: &str,
+        request: wire::Request,
+    ) -> Result<(Connection, wire::Reply)> {
+        let Self { conn, early } = self;
+        let reply = wire::admit(&conn, secret, request, early).await?;
+        Ok((conn, reply))
     }
 }
 pub fn is_web(conn: &Connection) -> bool {
@@ -309,6 +349,92 @@ mod tests {
             &b"one"[..]
         );
         drop((server, client, listener));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn cold_then_early_then_rejected_admission() -> Result<()> {
+        for traffic in [
+            Traffic::Stream,
+            Traffic::Game,
+            Traffic::Datagram { game: false },
+            Traffic::Datagram { game: true },
+        ] {
+            let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+            let id = credentials::Identity {
+                cert: cert.cert.pem(),
+                key: cert.signing_key.serialize_pem(),
+                token: String::new(),
+            };
+            let dial = Dialer::new(&id.cert, traffic)?;
+            let original = server("127.0.0.1:0".parse()?, &id)?;
+            // Same identity but a fresh ticket store, as after restart.
+            let restarted = server("127.0.0.1:0".parse()?, &id)?;
+            for (listener, attempt, early) in [
+                (&original, false, false),
+                (&original, true, true),
+                (&restarted, true, false),
+            ] {
+                let addr = listener.endpoint.local_addr()?;
+                let client = async {
+                    let opening = dial.open(addr, "localhost", &Uplink::default()).await?;
+                    assert_eq!(opening.early.is_some(), attempt);
+                    let (conn, reply) = opening
+                        .exchange(
+                            "test",
+                            wire::Request::Attach {
+                                group: [1; 16],
+                                game: matches!(
+                                    traffic,
+                                    Traffic::Game | Traffic::Datagram { game: true }
+                                ),
+                                route: 1,
+                                standby: false,
+                            },
+                        )
+                        .await?;
+                    assert!(matches!(reply, wire::Reply::Attached { .. }));
+                    // A normal stream follows the admission exactly once.
+                    let mut tx = conn.open_uni().await?;
+                    tx.write_all(b"payload").await?;
+                    tx.finish()?;
+                    tx.stopped().await?;
+                    Ok::<_, anyhow::Error>(conn)
+                };
+                let peer = async {
+                    let incoming = listener
+                        .endpoint
+                        .accept()
+                        .await
+                        .context("no peer")?
+                        .accept()?;
+                    let (conn, done) = incoming
+                        .into_0rtt()
+                        .map_err(|_| anyhow::anyhow!("incoming"))?;
+                    let (mut tx, mut rx) = conn.accept_bi().await?;
+                    assert_eq!(rx.is_0rtt(), early);
+                    let hello: wire::Hello = wire::read(&mut rx, 4096).await?;
+                    assert!(matches!(hello.request, wire::Request::Attach { .. }));
+                    wire::send(&mut tx, &wire::Reply::Attached { epoch: [2; 16] }).await?;
+                    done.await;
+                    let mut data = conn.accept_uni().await?;
+                    assert_eq!(data.read_to_end(16).await?, b"payload");
+                    assert!(
+                        timeout(Duration::from_millis(20), conn.accept_bi())
+                            .await
+                            .is_err()
+                    );
+                    Ok::<_, anyhow::Error>(conn)
+                };
+                timeout(Duration::from_secs(4), async {
+                    tokio::try_join!(client, peer)
+                })
+                .await??;
+            }
+            assert_eq!(
+                dial.early_data.status(),
+                serde_json::json!({"attempted":2,"accepted":1,"rejected":1})
+            );
+        }
         Ok(())
     }
 }

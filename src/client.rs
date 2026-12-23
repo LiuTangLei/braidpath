@@ -2,7 +2,7 @@ use crate::*;
 use crate::{
     credentials::{ClientKey, MESH_NAME, node_name},
     mesh::Node,
-    net::{Dialer, Uplink},
+    net::{Dialer, Opening, Uplink},
     path::{Budget, Path},
     session::Session,
     wire::{Id, Reply, Request},
@@ -37,13 +37,14 @@ async fn discover(
         let dial = dial.clone();
         let secret = secret.to_owned();
         requests.spawn(async move {
-            let conn = dial.dial(addr, MESH_NAME, &Uplink::default()).await?;
+            let opening = dial.open(addr, MESH_NAME, &Uplink::default()).await?;
             let request = if health {
                 Request::Health
             } else {
                 Request::Directory
             };
-            let Reply::Members { nodes, health } = wire::exchange(&conn, &secret, request).await?
+            let (conn, Reply::Members { nodes, health }) =
+                opening.exchange(&secret, request).await?
             else {
                 bail!("bad directory reply");
             };
@@ -335,6 +336,7 @@ pub struct Link {
     setup: Arc<Setup>,
     dial: Dialer,
     current: watch::Sender<Option<Arc<Session>>>,
+    preferred: Mutex<HashMap<String, SocketAddr>>,
     errors: Mutex<HashMap<String, String>>,
 }
 impl Link {
@@ -356,6 +358,7 @@ impl Link {
             setup,
             dial,
             current,
+            preferred: Mutex::default(),
             errors: Mutex::default(),
         }))
     }
@@ -375,6 +378,7 @@ impl Link {
     }
     fn status(&self) -> serde_json::Value {
         json!({"exit":self.exit,"game":self.game,"traffic":if self.udp{"udp"}else{"tcp"},"errors":*self.errors.lock(),
+            "zero_rtt":self.dial.early_data.status(),
             "session":self.current.borrow().as_ref().filter(|s|!s.stop.is_cancelled()).map(|s|s.status())})
     }
 
@@ -382,15 +386,15 @@ impl Link {
         &self,
         r: &Route,
         selection: Selection,
-    ) -> Result<(Connection, Option<Connection>)> {
+    ) -> Result<(Opening, Option<Connection>)> {
         let name = r
             .relay
             .as_ref()
             .map(|id| node_name(id))
             .unwrap_or_else(|| r.name.clone());
-        // Keep a cold start on the shortest possible path to admission.
-        // For additional game slots compare application RTT *after* TLS.
-        // A lost handshake must not make all other candidates wait for it.
+        // On dual-stack routes, try early admission only on the last
+        // confirmed address. A failed attempt restores the full address race.
+        let preferred = self.preferred.lock().remove(&r.key());
         let extra = match selection {
             Selection::Single => 0,
             Selection::First => 1,
@@ -401,20 +405,31 @@ impl Link {
             .iter()
             .cycle()
             .take(r.hosts.len() + extra)
-            .map(|&addr| {
+            .enumerate()
+            .map(|(i, &addr)| {
                 let name = &name;
                 async move {
-                    let conn = self.dial.dial(addr, name, &r.uplink).await?;
+                    let opening = if selection == Selection::Measured
+                        || (r.hosts.len() == 1 && i == 0)
+                        || preferred == Some(addr)
+                    {
+                        self.dial.open(addr, name, &r.uplink).await?
+                    } else {
+                        Opening::ready(self.dial.dial(addr, name, &r.uplink).await?)
+                    };
                     let start = Instant::now();
-                    if selection == Selection::Measured {
-                        let reply =
-                            wire::exchange(&conn, &self.setup.key.access, Request::QualifyGame)
-                                .await?;
+                    let conn = if selection == Selection::Measured {
+                        let (conn, reply) = opening
+                            .exchange(&self.setup.key.access, Request::QualifyGame)
+                            .await?;
                         ensure!(
                             matches!(reply, Reply::Qualified),
                             "game qualification refused"
                         );
-                    }
+                        Opening::ready(conn)
+                    } else {
+                        opening
+                    };
                     Ok::<_, anyhow::Error>((conn, start.elapsed()))
                 }
             })
@@ -432,7 +447,7 @@ impl Link {
                 while let Some(result) = probes.next().await {
                     if let Ok((other, sample)) = result
                         && sample < best
-                        && other.close_reason().is_none()
+                        && other.live()
                     {
                         conn = other;
                         best = sample;
@@ -445,19 +460,19 @@ impl Link {
         if r.relay.is_none() {
             return Ok((conn, None));
         }
-        let Reply::Leased(port) = wire::exchange(
-            &conn,
-            &self.setup.key.access,
-            Request::Lease {
-                exit: self.exit.clone(),
-            },
-        )
-        .await?
+        let (conn, Reply::Leased(port)) = conn
+            .exchange(
+                &self.setup.key.access,
+                Request::Lease {
+                    exit: self.exit.clone(),
+                },
+            )
+            .await?
         else {
             bail!("no relay lease");
         };
         let host = SocketAddr::new(conn.remote_address().ip(), port);
-        Ok((self.dial.dial(host, &r.name, &r.uplink).await?, Some(conn)))
+        Ok((self.dial.open(host, &r.name, &r.uplink).await?, Some(conn)))
     }
 
     async fn route(&self, r: &Route, selection: Selection) -> Result<()> {
@@ -484,11 +499,16 @@ impl Link {
             game: self.game,
             standby: r.standby,
         };
-        let Reply::Attached { epoch } =
-            wire::exchange(&conn, &self.setup.key.access, request).await?
+        let (conn, Reply::Attached { epoch }) =
+            conn.exchange(&self.setup.key.access, request).await?
         else {
             bail!("no session");
         };
+        if r.hosts.len() > 1 {
+            self.preferred
+                .lock()
+                .insert(r.key(), lease.as_ref().unwrap_or(&conn).remote_address());
+        }
         let path = Path::new(
             conn.clone(),
             r.uplink.group,

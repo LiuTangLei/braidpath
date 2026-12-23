@@ -28,11 +28,23 @@ pub async fn mesh(args: cli::MeshServer) -> Result<()> {
     run(args.services, identity, Some(state)).await
 }
 
+// Parallel paths must agree on the epoch before any handshake completes.
+// A rejected or abandoned handshake leaves only a weak reservation.
+#[derive(Default)]
+struct Slot {
+    pending: Weak<Id>,
+    session: Weak<Session>,
+}
+impl Slot {
+    fn active(&self) -> Option<Arc<Session>> {
+        self.session.upgrade().filter(|s| !s.stop.is_cancelled())
+    }
+}
 struct Server {
     services: Arc<cli::Services>,
     mesh: Option<Arc<Mesh>>,
     token: String,
-    sessions: Mutex<HashMap<Id, Weak<Session>>>,
+    sessions: Mutex<HashMap<Id, Slot>>,
     budget: Arc<Budget>,
     relay: Arc<relay::Traffic>,
 }
@@ -50,41 +62,67 @@ impl Server {
             .sessions
             .lock()
             .values()
-            .filter_map(Weak::upgrade)
+            .filter_map(Slot::active)
             .collect();
         let paths: Vec<_> = sessions.iter().map(|s| s.status()).collect();
         json!({"version":env!("CARGO_PKG_VERSION"),"unix_ms":status::now_ms(),
             "node":self.mesh.as_ref().map(|m|&m.me),"sessions":paths,"relay":self.relay.report()})
     }
-    fn attach(
-        &self,
-        group: Id,
-        game: bool,
-        route: u64,
-        standby: bool,
-        conn: Connection,
-    ) -> Result<Arc<Session>> {
+    fn reserve(&self, group: Id, game: bool) -> Result<Arc<Id>> {
         let mut sessions = self.sessions.lock();
-        sessions.retain(|_, s| s.upgrade().is_some_and(|s| !s.stop.is_cancelled()));
-        let session = if let Some(session) = sessions.get(&group).and_then(Weak::upgrade) {
+        sessions.retain(|_, s| s.active().is_some() || s.pending.strong_count() != 0);
+        ensure!(
+            sessions.len() < 128 || sessions.contains_key(&group),
+            "session limit"
+        );
+        let slot = sessions.entry(group).or_default();
+        let epoch = if let Some(session) = slot.active() {
             ensure!(session.game == game, "mixed session modes");
-            session
+            return Ok(Arc::new(session.epoch));
+        } else if let Some(epoch) = slot.pending.upgrade() {
+            return Ok(epoch);
         } else {
-            ensure!(sessions.len() < 128, "session limit");
+            rand::random()
+        };
+        let epoch = Arc::new(epoch);
+        slot.pending = Arc::downgrade(&epoch);
+        Ok(epoch)
+    }
+    fn attach(&self, group: Id, game: bool, epoch: &Arc<Id>, path: Arc<Path>) -> Result<()> {
+        let mut sessions = self.sessions.lock();
+        let slot = sessions.get_mut(&group).context("expired admission")?;
+        let session = if let Some(s) = slot.active() {
+            ensure!(s.game == game && s.epoch == **epoch, "session changed");
+            s
+        } else {
+            ensure!(
+                slot.session.strong_count() == 0 && slot.pending.ptr_eq(&Arc::downgrade(epoch)),
+                "session retired"
+            );
             let s = Session::new(
-                rand::random(),
+                **epoch,
                 game,
                 Some(self.services.clone()),
                 self.budget.clone(),
             );
-            sessions.insert(group, Arc::downgrade(&s));
+            slot.session = Arc::downgrade(&s);
+            slot.pending = Weak::new();
             s
         };
-        session.attach(Path::new(conn, 0, "incoming".into(), route, standby))?;
-        Ok(session)
+        session.attach(path)
     }
-    async fn accept(&self, conn: Connection) -> Result<()> {
+    async fn accept(&self, conn: Connection, confirmed: quinn::ZeroRttAccepted) -> Result<()> {
+        let confirm = async {
+            // On Quinn's server side the boolean carries no acceptance
+            // information. Completion and a live connection are required.
+            timeout(Duration::from_secs(6), confirmed).await?;
+            if let Some(err) = conn.close_reason() {
+                return Err(err.into());
+            }
+            Ok::<_, anyhow::Error>(())
+        };
         if net::is_web(&conn) {
+            confirm.await?;
             return timeout(Duration::from_secs(15), net::web(conn)).await?;
         }
         let (mut tx, mut rx) = timeout(Duration::from_secs(5), conn.accept_bi()).await??;
@@ -127,15 +165,17 @@ impl Server {
             standby,
         } = request
         {
-            let session = self.attach(group, game, route, standby, conn.clone())?;
-            wire::send(
-                &mut tx,
-                &Reply::Attached {
-                    epoch: session.epoch,
-                },
-            )
-            .await?;
-            return Ok(());
+            let epoch = self.reserve(group, game)?;
+            // Send only the admission receipt early. Never expose a path
+            // to user traffic until the client has proved handshake ownership.
+            wire::send(&mut tx, &Reply::Attached { epoch: *epoch }).await?;
+            confirm.await?;
+            return self.attach(
+                group,
+                game,
+                &epoch,
+                Path::new(conn, 0, "incoming".into(), route, standby),
+            );
         }
         let Some(mesh) = &self.mesh else {
             return reply(tx, Reply::Denied).await;
@@ -143,7 +183,7 @@ impl Server {
         match request {
             Request::Directory | Request::Health => {
                 let health = matches!(request, Request::Health).then(|| {
-                    let sessions = self.sessions.lock().values().filter_map(Weak::upgrade).collect::<Vec<_>>();
+                    let sessions = self.sessions.lock().values().filter_map(Slot::active).collect::<Vec<_>>();
                     json!({"version":env!("CARGO_PKG_VERSION"),"unix_ms":status::now_ms(),
                         "sessions":sessions.len(),"paths":sessions.iter().map(|s|s.paths.0.read().len()).sum::<usize>(),
                         "streams":sessions.iter().map(|s|s.streams.lock().len()).sum::<usize>(),
@@ -159,6 +199,7 @@ impl Server {
                 .await
             }
             Request::Peer(node) => {
+                confirm.await?;
                 mesh.update(node, true)?;
                 reply(
                     tx,
@@ -179,6 +220,7 @@ impl Server {
                 };
                 let socket = relay::lease(self.services.listen, mesh.ports)?;
                 wire::send(&mut tx, &Reply::Leased(socket.local_addr()?.port())).await?;
+                confirm.await?;
                 let source = conn.remote_address().ip().to_canonical();
                 let dest = node
                     .addresses()
@@ -224,9 +266,18 @@ async fn run(config: cli::Services, id: Identity, mesh: Option<Arc<Mesh>>) -> Re
         let s = state.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Ok(Ok(conn)) = timeout(Duration::from_secs(6), incoming).await
-                && let Err(e) = s.accept(conn.clone()).await
-            {
+            let Ok(Ok((conn, confirmed))) = timeout(Duration::from_secs(6), async {
+                let mut connecting = incoming.accept()?;
+                connecting.handshake_data().await?;
+                connecting
+                    .into_0rtt()
+                    .map_err(|_| anyhow::anyhow!("incoming handshake unavailable"))
+            })
+            .await
+            else {
+                return;
+            };
+            if let Err(e) = s.accept(conn.clone(), confirmed).await {
                 conn.close(1u32.into(), b"request failed");
                 eprintln!("session refused: {e}");
             }
