@@ -212,7 +212,23 @@ class Transport(unittest.TestCase):
                     for leg in legs:
                         a, b = leg.channels
                         a.delay, b.delay = b.delay, a.delay
-                before = until(lambda: leaders(legs[i], legs[j]))
+                # The two processes publish independently. During a reversal
+                # a partial set of probe replies can briefly rank the new
+                # leaders first. Wait for one full idle probe period before
+                # sending the single datagram whose route we assert below.
+                since = None
+
+                def settled():
+                    nonlocal since
+                    current = leaders(legs[i], legs[j])
+                    if current is None:
+                        since = None
+                    elif since is None:
+                        since = time.monotonic()
+                    elif time.monotonic() - since >= 0.5:
+                        return current
+
+                before = until(settled)
                 body = bytes([i]) * 128
                 sock.sendto(body, (IP, local))
                 self.assertEqual(sock.recv(4096), body)
