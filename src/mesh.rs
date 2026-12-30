@@ -58,12 +58,17 @@ impl Node {
 
 pub struct Mesh {
     pub me: Node,
+    pub listen: SocketAddr,
     pub ports: (u16, u16),
     pub cluster: Cluster,
     peers: Mutex<HashMap<String, (Node, Option<Instant>)>>,
     seeds: Vec<SocketAddr>,
     file: PathBuf,
     dialer: Dialer,
+}
+
+fn fresh(seen: Option<Instant>) -> bool {
+    seen.is_some_and(|t| t.elapsed() < Duration::from_secs(20))
 }
 
 impl Mesh {
@@ -77,7 +82,7 @@ impl Mesh {
             ports.0 > 0 && ports.1 >= ports.0 && ports.1 - ports.0 < 1024,
             "invalid port range"
         );
-        let services = &args.services;
+        let services = &args.endpoint.services;
         let mut me = Node {
             id: args.id.clone(),
             address: args.advertise,
@@ -107,9 +112,10 @@ impl Mesh {
             .take(31)
             .map(|n| (n.id.clone(), (n, None)))
             .collect();
-        let dialer = Dialer::new(&cluster.client.trust, net::Traffic::Stream)?;
+        let dialer = Dialer::with_protocol(&cluster.client.trust, net::Traffic::Stream, true)?;
         Ok(Arc::new(Self {
             me,
+            listen: args.endpoint.listen,
             ports,
             cluster,
             peers: Mutex::new(peers),
@@ -125,7 +131,7 @@ impl Mesh {
             self.peers
                 .lock()
                 .values()
-                .filter(|(_, seen)| seen.is_some_and(|t| t.elapsed() < Duration::from_secs(20)))
+                .filter(|(_, seen)| fresh(*seen))
                 .map(|(n, _)| n.clone()),
         );
         result[1..].sort_by(|a, b| a.id.cmp(&b.id));
@@ -139,7 +145,6 @@ impl Mesh {
             return Ok(());
         }
         let mut table = self.peers.lock();
-        let fresh = |t: Option<Instant>| t.is_some_and(|x| x.elapsed() < Duration::from_secs(20));
         if let Some((old, seen)) = table.get_mut(&node.id) {
             if old.incarnation > node.incarnation {
                 return Ok(());
@@ -182,34 +187,34 @@ impl Mesh {
     }
 
     async fn exchange(&self, remote: SocketAddr) -> Result<()> {
-        // rustls keys tickets by server name. Reuse a ticket only for a
-        // recently confirmed peer, never across unrelated bootstrap nodes.
+        // Only offer early SETTINGS under a recently confirmed peer's own
+        // name. The bootstrap SNI is shared by every node in the cluster.
         let known = self
             .peers
             .lock()
             .values()
-            .find(|(n, seen)| {
-                seen.is_some_and(|at| at.elapsed() < Duration::from_secs(20))
-                    && n.addresses().any(|a| a == remote)
-            })
+            .find(|(n, seen)| fresh(*seen) && n.addresses().any(|a| a == remote))
             .map(|(n, _)| credentials::node_name(&n.id));
-        let opening = match known {
-            Some(name) => self.dialer.open(remote, &name, &Uplink::default()).await?,
-            None => net::Opening::ready(
-                self.dialer
-                    .dial(remote, MESH_NAME, &Uplink::default())
-                    .await?,
-            ),
+        let name = known.as_deref().unwrap_or(MESH_NAME);
+        let uplink = Uplink::default();
+        let opening = if known.is_some() {
+            self.dialer.open(remote, name, &uplink).await?
+        } else {
+            net::Opening::ready(self.dialer.dial(remote, name, &uplink).await?)
         };
         let (conn, reply) = opening
-            .exchange(&self.cluster.membership, Request::Peer(self.me.clone()))
+            .transport(
+                name,
+                &self.cluster.membership,
+                Request::Peer(self.me.clone()),
+            )
             .await?;
         if let Reply::Members { nodes, .. } = reply {
             for (i, n) in nodes.into_iter().enumerate() {
                 let _ = self.update(n, i == 0);
             }
         }
-        conn.close(0u32.into(), b"done");
+        conn.close(0, b"done");
         Ok(())
     }
     pub async fn maintain(self: Arc<Self>) {

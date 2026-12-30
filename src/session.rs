@@ -37,9 +37,11 @@ pub struct Session {
     pub paths: Paths,
     pub budget: Arc<Budget>,
     pub streams: Mutex<stream::Flows>,
+    pub next_copy_us: AtomicU64,
     pub registered: tokio::sync::Notify,
     pub measured: tokio::sync::Notify,
     pub capacity: Arc<tokio::sync::Notify>,
+    pub bulk_turn: Semaphore,
     pub progress: stream::Publisher,
     pub slots: Arc<Semaphore>,
     // A sender holds one permit while its peer reports a stalled write.
@@ -69,9 +71,11 @@ impl Session {
             paths: Paths::default(),
             budget,
             streams: Mutex::default(),
+            next_copy_us: 0.into(),
             registered: tokio::sync::Notify::new(),
             measured: tokio::sync::Notify::new(),
             capacity: Arc::default(),
+            bulk_turn: Semaphore::new(1),
             progress: stream::Publisher::default(),
             slots: Arc::new(Semaphore::new(stream::MAX_FLOWS)),
             unblocked: Semaphore::new(stream::MAX_FLOWS),
@@ -102,7 +106,7 @@ impl Session {
             !self.stop.is_cancelled() && paths.len() < MAX_PATHS,
             "session full or closed"
         );
-        self.budget.routes.join(&path, &self.capacity);
+        self.budget.routes.join(&path, &self.capacity, self.game);
         paths.push(path.clone());
         drop(paths);
         self.capacity.notify_waiters();
@@ -110,11 +114,11 @@ impl Session {
         tokio::spawn(async move {
             tokio::select! {
                 _ = s.stop.cancelled() => {},
-                _ = path.measure(&s.budget.routes,&s.paths) => {},
+                _ = path.measure(&s.budget.routes,&s.paths,s.started) => {},
                 _ = s.read_streams(&path) => {},
                 _ = s.read_datagrams(&path) => {},
             }
-            path.conn.close(0u32.into(), b"path ended");
+            path.conn.close();
             let mut paths = s.paths.0.write();
             paths.retain(|p| !Arc::ptr_eq(p, &path));
             s.capacity.notify_waiters();
@@ -124,41 +128,46 @@ impl Session {
         });
         Ok(())
     }
-    async fn read_streams(self: &Arc<Self>, p: &Path) {
+    async fn read_streams(self: &Arc<Self>, p: &Arc<Path>) {
         let mut marks = path::direction::Marks::default();
+        let web = p.queue_packets > 0 && p.conn.quinn().is_some();
         let permits = Arc::new(Semaphore::new(1024));
         loop {
-            let (tx, rx) = tokio::select! {
-                result = p.conn.accept_bi() => match result {
-                    Ok((tx,rx)) => (Some(tx),rx),
-                    Err(_) => break,
-                },
-                result = p.conn.accept_uni() => match result {
-                    Ok(rx) => {
-                        if !self.game && !self.budget.limited {
-                            marks.send(p,self.started);
-                        }
-                        (None,rx)
-                    },
-                    Err(_) => break,
-                },
+            let Ok((tx, rx)) = p.conn.accept().await else {
+                break;
             };
+            if tx.is_none() && !self.game && !self.budget.limited {
+                marks.send(p, self.started);
+            }
             let Ok(permit) = permits.clone().acquire_owned().await else {
                 break;
             };
             let s = self.clone();
-            tokio::spawn(async move {
+            let client_path = web.then(|| p.clone());
+            let try_ready = tx.is_none() && p.queue_packets > 0;
+            let receive = async move {
                 let _hold = permit;
                 tokio::select! {
                     _ = s.stop.cancelled() => {},
-                    r = stream::incoming(&s, tx, rx) => {
+                    r = stream::incoming(&s, tx, rx, client_path) => {
                         if let Err(error) = r {
                             s.count.rejected.fetch_add(1, Relaxed);
                             *s.count.last_stream_error.lock() = Some(error.to_string());
                         }
                     }
                 }
-            });
+            };
+            if try_ready {
+                // A complete record or receipt often arrives with the stream
+                // header. Dispatch it without another scheduler turn. An
+                // incomplete stream must not block other streams or shutdown.
+                let mut receive = Box::pin(receive);
+                if futures_util::poll!(&mut receive).is_pending() {
+                    tokio::spawn(receive);
+                }
+            } else {
+                tokio::spawn(receive);
+            }
         }
     }
     async fn read_datagrams(self: &Arc<Self>, p: &Path) {
@@ -173,6 +182,15 @@ impl Session {
                     self.started.elapsed().as_micros() as u64,
                     &self.measured,
                 );
+            } else if data.first() == Some(&stream::COPY) {
+                // Ordered UDP has no bulk queue grant. A short copy can still
+                // advance an existing WebTransport stream's delivery cursor.
+                if !self.game
+                    && !self.budget.limited
+                    && (p.queue_packets != 0 || p.conn.webtransport_client())
+                {
+                    stream::receive_copy(self, data);
+                }
             } else if data.first() == Some(&path::startup::DELIVERY) {
                 if !self.game && !p.standby && !self.budget.limited && !self.paths.striped() {
                     p.record_delivery(&data);

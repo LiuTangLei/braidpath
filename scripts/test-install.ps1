@@ -16,6 +16,12 @@ if (-not $rejected) { throw 'duplicate checksum accepted' }
 $rejected = $false
 try { Assert-BraidPathVersion 'v1;whoami' } catch { $rejected = $true }
 if (-not $rejected) { throw 'invalid version accepted' }
+foreach ($value in 'braidpath 1.1.0', 'braidpath 1.1.1-rc.1') {
+    if (-not (Test-BraidPathExecutableVersion $value)) { throw "Rejected $value" }
+}
+foreach ($value in 'braidpath 0.7.7', 'braidpath 1.0.1', 'braidpath 1.10.0', 'braidpath 1.1.') {
+    if (Test-BraidPathExecutableVersion $value) { throw "Accepted $value" }
+}
 # Exercise the real filesystem replacement on every host, including the .NET
 # null-string conversion that otherwise breaks the second Windows installation.
 $replaceRoot = Join-Path ([IO.Path]::GetTempPath()) ('braidpath-replace-' + [guid]::NewGuid().ToString('N'))
@@ -77,7 +83,7 @@ try {
 using System;
 public class InstallerFixture {
     public static int Main(string[] args) {
-        if (args.Length == 1 && args[0] == "--version") Console.WriteLine("braidpath 1.0.0");
+        if (args.Length == 1 && args[0] == "--version") Console.WriteLine("braidpath 1.1.0");
         else if (args.Length == 1 && args[0] == "--exit") return 42;
         else foreach (string arg in args) Console.WriteLine(arg);
         return 0;
@@ -112,10 +118,13 @@ public class InstallerFixture {
     $receiptPath = Join-Path $destination 'installed.json'
     $original = Get-Content -LiteralPath $receiptPath -Raw
     $previous = $original | ConvertFrom-Json
-    $previous.version = 'braidpath 0.7.7'
-    $previous | ConvertTo-Json | Set-Content -LiteralPath $receiptPath -Encoding UTF8
-    Run-Installer @('-Local', $fixture) $false
-    if ((Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json).version -ne $previous.version) { throw 'Previous major was replaced' }
+    foreach ($value in 'braidpath 0.7.7', 'braidpath 1.0.1') {
+        $previous.version = $value
+        $previous | ConvertTo-Json | Set-Content -LiteralPath $receiptPath -Encoding UTF8
+        Run-Installer @('-Local', $fixture) $false
+        if ((Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json).version -ne $value) { throw "Replaced $value" }
+        if ((Get-FileHash (Join-Path $destination 'braidpath.exe')).Hash -ne $before) { throw 'Replaced previous binary' }
+    }
     Set-Content -LiteralPath $receiptPath -Value $original -Encoding UTF8
     Run-Installer @('-Local', $fixture, '-Sha256', ('0' * 64)) $false
     if ((Get-FileHash (Join-Path $destination 'braidpath.exe')).Hash -ne $before) { throw 'Hash failure replaced binary' }

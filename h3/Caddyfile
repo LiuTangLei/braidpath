@@ -1,0 +1,27 @@
+{
+	admin 127.0.0.1:7201
+	auto_https disable_redirects
+	skip_install_trust
+	servers {
+		webtransport
+	}
+}
+
+http://localhost:7080 {
+	bind 127.0.0.1
+	redir https://localhost:7443{uri} permanent
+}
+
+https://localhost:7443 {
+	bind 127.0.0.1
+	tls internal
+	header ?Alt-Svc `h3=":7443"; ma=86400`
+
+	# Remove this block to leave a regular Caddy site.
+	braidpath {
+		token_file local/token
+		proxy
+	}
+
+	respond "Web site online"
+}

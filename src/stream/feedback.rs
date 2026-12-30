@@ -109,8 +109,8 @@ fn batch(reports: impl IntoIterator<Item = (u64, Report)>) -> Bytes {
     packet.freeze()
 }
 
-pub(super) async fn receive(s: &Session, mut rx: RecvStream) -> Result<()> {
-    let mut bytes = Bytes::from(timeout(IO_TIMEOUT, rx.read_to_end(MTU - 1)).await??);
+pub(super) async fn receive(s: &Session, mut rx: Reader) -> Result<()> {
+    let mut bytes = timeout(IO_TIMEOUT, rx.read_to_end(MTU - 1)).await??;
     ensure!(!bytes.is_empty(), "empty feedback batch");
     while bytes.has_remaining() {
         let n = bytes.get_u8() as usize;
@@ -169,16 +169,24 @@ impl Publisher {
 
     async fn collect(&self, s: &Session) -> Pending {
         self.ready.notified().await;
+        // Amortize WebTransport control streams on short connections.
+        // Full batches and a blocked consumer still wake us immediately.
         let interval = s
             .paths
             .0
             .read()
             .iter()
             .filter(|p| !p.standby)
-            .map(|p| p.estimate.read().rtt)
+            .map(|p| {
+                let rtt = p.estimate.read().rtt;
+                if p.queue_packets > 0 && rtt <= path::SHORT_RTT {
+                    path::SHORT_RTT / 4
+                } else {
+                    rtt / 4
+                }
+            })
             .min()
-            .unwrap_or(net::INITIAL_RTT)
-            / 4;
+            .unwrap_or(net::INITIAL_RTT / 4);
         let max = if s.game {
             Duration::from_millis(3)
         } else {
@@ -503,8 +511,9 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn wire_ack_frees_the_path_but_only_cross_path_delivery_frees_memory() -> Result<()> {
+    async fn connected_paths(
+        count: u64,
+    ) -> Result<(net::Listener, Arc<Session>, Vec<quinn::Connection>)> {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
         let dialer = net::Dialer::new(&cert.cert.pem(), net::Traffic::Stream)?;
         let listener = net::server(
@@ -519,14 +528,69 @@ mod tests {
         let uplink = net::Uplink::default();
         let s = Session::new([4; 16], false, None, path::Budget::new(None, vec![]));
         let mut peers = Vec::new();
-        for route in 1..=2 {
+        for route in 1..=count {
             let (client, peer) =
                 tokio::try_join!(dialer.dial(addr, "localhost", &uplink), async {
                     Ok(listener.endpoint.accept().await.context("closed")?.await?)
                 })?;
-            s.attach(Path::new(client, 0, "test".into(), route, false))?;
+            s.attach(Path::new(
+                web_transport_quinn::Session::raw(client),
+                0,
+                "test".into(),
+                route,
+                false,
+                0,
+            ))?;
             peers.push(peer);
         }
+        Ok((listener, s, peers))
+    }
+
+    #[tokio::test]
+    async fn read_reset_waits_for_delivery_and_still_returns_the_error() -> Result<()> {
+        use std::io::ErrorKind;
+        struct Reset;
+        impl AsyncRead for Reset {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(ErrorKind::ConnectionReset.into()))
+            }
+        }
+        let (_listener, s, peers) = connected_paths(1).await?;
+        let pipe = outgoing(&s)?;
+        let reader = AsyncReadExt::chain(&b"last bytes"[..], Reset);
+        let send = sender::send(&s, pipe.id, &pipe.flow, reader, false);
+        tokio::pin!(send);
+        let receive = async {
+            let mut stream = peers[0].accept_uni().await?;
+            Ok::<_, anyhow::Error>(stream.read_to_end(2048).await?)
+        };
+        let data = tokio::select! {
+            res = &mut send => bail!("reset overtook the last write: {res:?}"),
+            res = timeout(Duration::from_secs(3), receive) => res??,
+        };
+        assert_eq!(&data[repair::HEADER..], b"last bytes");
+        assert!(futures_util::poll!(&mut send).is_pending());
+        pipe.flow.feedback.send_replace(Report {
+            tick_us: 1,
+            through: 1,
+            ..Report::default()
+        });
+        let err = timeout(Duration::from_secs(3), send).await?.unwrap_err();
+        assert_eq!(
+            err.downcast::<std::io::Error>()?.kind(),
+            ErrorKind::ConnectionReset
+        );
+        s.stop.cancel();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wire_ack_frees_the_path_but_only_cross_path_delivery_frees_memory() -> Result<()> {
+        let (_listener, s, peers) = connected_paths(2).await?;
         let pipe = outgoing(&s)?;
         let capacity = pipe.flow.own.available_permits();
         let (mut app, reader) = tokio::io::duplex(4096);
@@ -583,7 +647,7 @@ mod tests {
         };
         timeout(Duration::from_secs(3),async{
             tokio::select!{
-                res=sender::send(&s,pipe.id,&pipe.flow,reader)=>bail!("sender ended early: {res:?}"),
+                res=sender::send(&s,pipe.id,&pipe.flow,reader,false)=>bail!("sender ended early: {res:?}"),
                 res=probe=>res
             }
         }).await??;

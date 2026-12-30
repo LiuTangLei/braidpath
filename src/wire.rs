@@ -1,5 +1,5 @@
-//! Control exchanges occupy one bidirectional QUIC stream each. Stream EOF
-//! delimits the bounded JSON control message. User data has a binary header.
+//! Native admission uses a bidirectional stream. WebTransport sends JSON in
+//! CONNECT headers and a bounded reply stream. User data has a binary header.
 use crate::*;
 use mesh::Node;
 use quinn::{Connection, RecvStream, SendStream};
@@ -14,6 +14,12 @@ pub struct EarlyData {
     rejected: AtomicU64,
 }
 impl EarlyData {
+    pub fn attempt(&self) {
+        self.attempted.fetch_add(1, Relaxed);
+    }
+    pub fn record(&self, ok: bool) {
+        (if ok { &self.accepted } else { &self.rejected }).fetch_add(1, Relaxed);
+    }
     pub fn status(&self) -> serde_json::Value {
         serde_json::json!({"attempted":self.attempted.load(Relaxed),
             "accepted":self.accepted.load(Relaxed),"rejected":self.rejected.load(Relaxed)})
@@ -59,6 +65,9 @@ pub enum Reply {
     },
     Attached {
         epoch: Id,
+        // Per-connection packet queue advertised by the server (zero if
+        // there is no separate receive queue to budget for).
+        queue_packets: u16,
     },
     Leased(u16),
     Denied,
@@ -103,16 +112,16 @@ pub async fn admit(
         if let Some((accepted, stats)) = early
             && rx.is_0rtt()
         {
-            stats.attempted.fetch_add(1, Relaxed);
+            stats.attempt();
             let sent = send(&mut tx, &hello).await;
             if accepted.await {
-                stats.accepted.fetch_add(1, Relaxed);
+                stats.record(true);
                 sent?;
             } else {
                 if let Some(error) = conn.close_reason() {
                     return Err(error.into());
                 }
-                stats.rejected.fetch_add(1, Relaxed);
+                stats.record(false);
                 drop((tx, rx));
                 (tx, rx) = conn.open_bi().await?;
                 send(&mut tx, &hello).await?;

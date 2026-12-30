@@ -1,27 +1,29 @@
-# BraidPath 1.0 运行指南
+# BraidPath 1.1 运行指南
+
+Caddy 网关和 Chrome 握手版客户端的安装见[预编译包指南](webtransport.md)。网站托管、自动 HTTPS 和 WebTransport 模块用法见 [Caddy 网关](../h3/README.md)。
 
 ## 构建与安装
 
-可直接从 [v1.0.0 发布页](https://github.com/LiuTangLei/braidpath/releases/tag/v1.0.0) 下载系统对应的程序，并用同页的 `SHA256SUMS` 核对文件。也可下载该版本的安装脚本，在脚本所在目录执行下列命令。脚本会核对下载的程序。示例使用独立目录，不启动服务。
+以下脚本只安装普通版 `braidpath`。从 [Releases](https://github.com/LiuTangLei/braidpath/releases) 选择目标版本，下载对应的安装脚本并用同页的 `SHA256SUMS` 核对。脚本会校验下载的程序。下例适用于 v1.1.0 发布后，使用独立目录，不启动服务。未发布的构建请使用下方的本地安装方法。
 
 Linux、macOS 和 FreeBSD
 
 ```sh
-sh install.sh --version v1.0.0 --prefix "$HOME/.local/braidpath-1" --service none
-export PATH="$HOME/.local/braidpath-1/bin:$PATH"
+sh install.sh --version v1.1.0 --prefix "$HOME/.local/braidpath-1.1" --service none
+export PATH="$HOME/.local/braidpath-1.1/bin:$PATH"
 braidpath --version
 ```
 
 Windows PowerShell
 
 ```powershell
-.\install.ps1 -Version v1.0.0 -InstallDir "$env:LOCALAPPDATA\BraidPath-1"
-& "$env:LOCALAPPDATA\BraidPath-1\braidpath.exe" --version
+.\install.ps1 -Version v1.1.0 -InstallDir "$env:LOCALAPPDATA\BraidPath-1.1"
+& "$env:LOCALAPPDATA\BraidPath-1.1\braidpath.exe" --version
 ```
 
-1.0 安装脚本会拒绝在已登记的 0.x 安装目录中直接升级。旧脚本可能自动选择最新正式版。需要保留 0.7.7 时，请在旧脚本中显式指定 `--version v0.7.7` 或 `-Version v0.7.7`。
+1.1 安装脚本只接受 1.1.x 程序，在其他版本的受管目录中会拒绝升级。使用旧安装脚本维护旧版时，请固定版本，例如 `--version v1.0.1` 或 `-Version v1.0.1`，避免自动选择最新正式版。
 
-从源码构建时，在仓库根目录运行以下命令。需要 Rust 1.88 或更新版本和本地 C 工具链。
+从源码构建时，在仓库根目录运行以下命令。需要 Rust 1.91 或更新版本和本地 C 工具链。
 
 ```sh
 cargo build --release --locked
@@ -33,12 +35,18 @@ braidpath --help
 也可以把本地构建安装到独立的用户目录。下例不会安装或重启系统服务。
 
 ```sh
-sh install.sh --local ./target/release/braidpath --prefix "$HOME/.local/braidpath-1" --service none
+sh install.sh --local ./target/release/braidpath --prefix "$HOME/.local/braidpath-1.1" --service none
 ```
 
-Windows 使用 `install.ps1 -Local .\target\release\braidpath.exe -InstallDir "$env:LOCALAPPDATA\BraidPath-1"`。用 `--help` 或 `Get-Help .\install.ps1` 查看版本、校验、启动服务和卸载选项。安装模板中的地址要自行改成实际地址。
+Windows 使用 `install.ps1 -Local .\target\release\braidpath.exe -InstallDir "$env:LOCALAPPDATA\BraidPath-1.1"`。用 `--help` 或 `Get-Help .\install.ps1` 查看版本、校验、启动服务和卸载选项。安装模板中的地址要自行改成实际地址。
 
-1.0 使用全新协议、身份和状态。独立安装，保留原服务目录。先用新的端口验证，再让应用切换入口。现有 TCP 连接不能迁移到另一进程。所有密钥、拓扑、状态输出、抓取结果和运行记录都应存放在不会提交的私有目录中，仓库内使用 `local/`。
+## 从 1.0.1 迁移与回退
+
+1. 保留旧服务和配置。为新程序单独设置目录、端口、凭据与状态。1.1 的 Mesh 使用 WebTransport，同一组的成员和客户端应使用同一构建。新建独立集群并核对节点和出口，避免在旧集群中逐台混装。
+2. 先在独立端口验证固定转发、代理或组网。在 Caddy 上同时检查普通网站、证书名称和 UDP 可达性，确认用错误凭据无法建立代理。替换已有 Caddy 前检查 `caddy list-modules`，确保当前站点所需的其他模块都已编入。保留原程序、配置与证书存储。
+3. 把新连接切到 1.1，让旧连接自然结束。需要回退时将应用入口指回原服务。已建立的 TCP 和 SOCKS 控制连接需要重连，不能跨进程迁移。
+
+所有密钥、拓扑、状态输出、抓取结果和运行记录都应存放在不会提交的私有目录中，仓库内使用 `local/`。
 
 ## 快速验证固定 UDP 转发
 

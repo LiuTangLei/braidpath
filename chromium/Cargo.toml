@@ -1,0 +1,35 @@
+[package]
+name = "braidpath-chromium"
+version = "1.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+boring = "=5.6.0"
+braidpath = { path = ".." }
+brotli-decompressor = "5"
+bytes = "1"
+parking_lot = "0.12"
+quinn = { version = "0.11", default-features = false }
+quinn-boring = { path = "../target/chromium/quinn-boring" }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+rustls-pemfile = "2"
+webpki-roots = "1"
+x509-parser = { version = "0.18", default-features = false }
+
+[patch.crates-io]
+quinn = { path = "../target/chromium/quinn" }
+quinn-proto = { path = "../target/chromium/quinn-proto" }
+
+[dev-dependencies]
+quinn-proto = { version = "0.11", default-features = false }
+rand = "0.8"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

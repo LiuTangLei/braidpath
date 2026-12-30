@@ -193,8 +193,13 @@ async fn http_connect(mut tcp: TcpStream, link: &client::Link) -> Result<()> {
         return Ok(());
     };
     let open = async {
+        let wait = if first.is_empty() {
+            link.first_tcp(&dest)?
+        } else {
+            None
+        };
         let s = link.get().await?;
-        stream::open(&s, Target::Tcp(dest), &first).await
+        stream::open_tcp(&s, dest, &first, wait).await
     }
     .await;
     let Ok(pipe) = open else {
@@ -223,31 +228,45 @@ pub async fn handle(
     }
     let local = tcp.local_addr()?;
     let (cmd, dest) = timeout(Duration::from_secs(8), request(&mut tcp)).await??;
+    let wait = if cmd == 1 {
+        link.first_tcp(&dest)?
+    } else {
+        None
+    };
     let Ok(s) = (if cmd == 3 { udp_link } else { link }).get().await else {
         return reply(&mut tcp, 3, local).await;
     };
     match cmd {
-        1 => match stream::open(&s, Target::Tcp(dest), &[]).await {
+        1 => match stream::open_tcp(&s, dest, &[], wait).await {
             Ok(pipe) => {
                 reply(&mut tcp, 0, local).await?;
                 pipe.forward(tcp).await
             }
             Err(_) => reply(&mut tcp, 5, local).await,
         },
+        // Register the association on the same runtime as its QUIC
+        // sockets. The TCP control stream still owns its lifetime.
         3 => {
-            let udp = Arc::new(UdpSocket::bind(SocketAddr::new(local.ip(), 0)).await?);
-            let peer = tcp.peer_addr()?;
-            let port = if let Address::Ip(addr) = dest {
-                addr.port()
-            } else {
-                0
+            let relay = async move {
+                let udp = Arc::new(UdpSocket::bind(SocketAddr::new(local.ip(), 0)).await?);
+                let peer = tcp.peer_addr()?;
+                let port = if let Address::Ip(addr) = dest {
+                    addr.port()
+                } else {
+                    0
+                };
+                reply(&mut tcp, 0, udp.local_addr()?).await?;
+                let mut dummy = [0; 1];
+                tokio::select! {
+                    _ = tcp.read(&mut dummy) => Ok(()),
+                    _ = s.stop.cancelled() => Ok(()),
+                    result = associate(udp, peer.ip(), port, &s) => result
+                }
             };
-            reply(&mut tcp, 0, udp.local_addr()?).await?;
-            let mut dummy = [0; 1];
-            tokio::select! {
-                _ = tcp.read(&mut dummy) => Ok(()),
-                _ = s.stop.cancelled() => Ok(()),
-                result = associate(udp, peer.ip(), port, &s) => result
+            if udp_link.driver.id() == tokio::runtime::Handle::current().id() {
+                relay.await
+            } else {
+                tokio_util::task::AbortOnDropHandle::new(udp_link.driver.spawn(relay)).await?
             }
         }
         _ => reply(&mut tcp, 7, local).await,
@@ -260,6 +279,9 @@ impl Drop for Subscription {
         self.0.dgrams.remove(self.1);
     }
 }
+// RSV, FRAG, ATYP, domain length, longest domain and port.
+const MAX_UDP_HEADER: usize = 2 + 1 + 1 + 1 + 255 + 2;
+
 struct UdpTarget {
     session: Arc<Session>,
     udp: Arc<UdpSocket>,
@@ -274,21 +296,26 @@ impl UdpTarget {
         let s = &self.session;
         let mut replies = s.dgrams.subscribe(id)?;
         let _subscription = Subscription(s.clone(), id);
+        let mut request = BytesMut::new();
+        request.put_u8(1);
+        request.extend_from_slice(&self.header[3..]);
+        let prefix = request.len();
+        let mut response = self.header.to_vec();
         loop {
             tokio::select! {
                 item = self.requests.recv() => {
                     let Some((data, time)) = item else { break };
-                    let mut frame = BytesMut::with_capacity(self.header.len() - 2 + data.len());
-                    frame.put_u8(1);
-                    frame.extend_from_slice(&self.header[3..]);
-                    frame.extend_from_slice(&data);
-                    if !s.send_datagram(id, frame.freeze(), time) {
+                    request.truncate(prefix);
+                    request.extend_from_slice(&data);
+                    if !s.send_datagram(id, &request, time) {
                         s.count.expired.fetch_add(1, Relaxed);
                     }
                 }
                 item = replies.recv() => {
                     let Some(data) = item else { break };
-                    respond(&self.udp, self.client, &self.header, &data).await?;
+                    response.truncate(self.header.len());
+                    response.extend_from_slice(&data);
+                    self.udp.send_to(&response, self.client).await?;
                 }
                 _ = tokio::time::sleep(Duration::from_secs(85)) => break,
             }
@@ -302,26 +329,29 @@ impl UdpTarget {
             .recv()
             .await
             .context("UDP association closed")?;
-        let pipe = stream::open(&self.session, Target::Udp(dest), &first).await?;
         let (app, tunnel) = tokio::io::duplex(128 << 10);
         let (mut reader, mut writer) = tokio::io::split(app);
         let up = async {
             while let Ok(Some((data, _))) =
                 timeout(Duration::from_secs(90), self.requests.recv()).await
             {
-                write_record(&mut writer, &data).await?;
+                writer.write_all(&data).await?;
             }
             Ok(())
         };
         let down = async {
-            let mut buf = [0; MAX_UDP];
+            let prefix = self.header.len();
+            let mut buf = [0; MAX_UDP_HEADER + MAX_UDP];
+            buf[..prefix].copy_from_slice(&self.header);
+            let mut burst = CatchUp::new();
             loop {
-                let n = read_record(&mut reader, &mut buf).await?;
-                respond(&self.udp, self.client, &self.header, &buf[..n]).await?;
+                let n = read_record(&mut reader, &mut buf[prefix..]).await?;
+                burst.before_send(n).await;
+                self.udp.send_to(&buf[..prefix + n], self.client).await?;
             }
         };
         tokio::select! {
-            result = pipe.forward(tunnel) => result,
+            result = stream::open_and_forward(&self.session, Target::Udp(dest), &first, tunnel) => result,
             result = up => result,
             result = down => result,
         }
@@ -334,9 +364,12 @@ async fn associate(
     mut port: u16,
     s: &Arc<Session>,
 ) -> Result<()> {
+    if !s.game {
+        reserve_udp_receive(&udp);
+    }
     let mut flows = HashMap::<Address, mpsc::Sender<(Bytes, Instant)>>::new();
     let mut tasks = JoinSet::new();
-    let mut buf = [0; MAX_UDP + 263];
+    let mut buf = [0; MAX_UDP_HEADER + MAX_UDP + 1];
     loop {
         let (n, remote) = tokio::select! {
             packet = crate::net::recv_shared(&udp, &mut buf) => packet?,
@@ -362,10 +395,20 @@ async fn associate(
             continue;
         }
         port = remote.port();
-        let data = Bytes::copy_from_slice(&buf[3 + len..n]);
+        let payload = &buf[3 + len..n];
         if let Some(tx) = flows.get(&dest)
             && !tx.is_closed()
         {
+            // OPEN carries the first packet raw. Frame later ordered packets
+            // in the allocation already needed for the handoff.
+            let data = if s.game {
+                Bytes::copy_from_slice(payload)
+            } else {
+                let mut record = BytesMut::with_capacity(2 + payload.len());
+                record.put_u16(payload.len() as u16);
+                record.extend_from_slice(payload);
+                record.freeze()
+            };
             if tx.try_send((data, start)).is_err() {
                 s.count.expired.fetch_add(1, Relaxed);
             }
@@ -377,7 +420,7 @@ async fn associate(
             continue;
         }
         let (tx, requests) = mpsc::channel(128);
-        tx.try_send((data, start))?;
+        tx.try_send((Bytes::copy_from_slice(payload), start))?;
         flows.insert(dest.clone(), tx);
         let target = UdpTarget {
             session: s.clone(),
@@ -393,23 +436,6 @@ async fn associate(
         }
     }
 }
-async fn respond(udp: &UdpSocket, peer: SocketAddr, header: &Bytes, packet: &[u8]) -> Result<()> {
-    let mut data = BytesMut::with_capacity(header.len() + packet.len());
-    data.extend_from_slice(header);
-    data.extend_from_slice(packet);
-    udp.send_to(&data, peer).await?;
-    Ok(())
-}
-async fn write_record(
-    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
-    data: &[u8],
-) -> Result<()> {
-    let mut buf = BytesMut::with_capacity(2 + data.len());
-    buf.put_u16(data.len() as u16);
-    buf.extend_from_slice(data);
-    writer.write_all(&buf).await?;
-    Ok(())
-}
 async fn read_record(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
     buf: &mut [u8],
@@ -419,21 +445,84 @@ async fn read_record(
     reader.read_exact(&mut buf[..n]).await?;
     Ok(n)
 }
+
+// One ordered pipe holds 128 KiB of payload. A burst of replies also
+// needs space for the kernel's per-packet buffers. Respect larger defaults.
+fn reserve_udp_receive(socket: &UdpSocket) {
+    let fd = socket2::SockRef::from(socket);
+    const SIZE: usize = 512 << 10;
+    if fd.recv_buffer_size().is_ok_and(|size| size < SIZE) {
+        let _ = fd.set_recv_buffer_size(SIZE);
+    }
+}
+
+// Filling a gap can release hundreds of datagrams at once. Give the
+// receiving application a turn between batches for a short time after
+// a pause. Continuous delivery and the game path have no rate limit here.
+struct CatchUp {
+    last: Instant,
+    until: Instant,
+    remaining: usize,
+}
+
+impl CatchUp {
+    const BATCH: usize = 48 << 10;
+
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            last: now,
+            until: now,
+            remaining: 0,
+        }
+    }
+
+    fn pause(&mut self, now: Instant, n: usize) -> bool {
+        let idle = now.saturating_duration_since(self.last);
+        self.last = now;
+        if idle >= Duration::from_millis(8) {
+            self.until = now + idle.min(Duration::from_millis(24));
+            self.remaining = Self::BATCH;
+        } else if now >= self.until {
+            return false;
+        }
+        // Charge at least 1 KiB to bound small and empty messages too.
+        let cost = n.max(1024);
+        let pause = cost > self.remaining;
+        if pause {
+            self.remaining = Self::BATCH;
+        }
+        self.remaining -= cost;
+        pause
+    }
+
+    async fn before_send(&mut self, n: usize) {
+        if self.pause(Instant::now(), n) {
+            tokio::time::sleep(Duration::from_micros(250)).await;
+            self.last = Instant::now();
+        }
+    }
+}
+
 pub async fn udp_bridge(app: DuplexStream, udp: UdpSocket) -> Result<()> {
+    reserve_udp_receive(&udp);
     let (mut reader, mut writer) = tokio::io::split(app);
     let up = async {
         let mut buf = [0; MAX_UDP];
+        let mut burst = CatchUp::new();
         loop {
             let n = timeout(Duration::from_secs(100), read_record(&mut reader, &mut buf)).await??;
+            burst.before_send(n).await;
             udp.send(&buf[..n]).await?;
         }
     };
     let down = async {
-        let mut buf = [0; MAX_UDP + 1];
+        let mut buf = [0; 2 + MAX_UDP + 1];
         loop {
-            let n = udp.recv(&mut buf).await?;
+            let n = udp.recv(&mut buf[2..]).await?;
             if n <= MAX_UDP {
-                write_record(&mut writer, &buf[..n]).await?;
+                buf[..2].copy_from_slice(&(n as u16).to_be_bytes());
+                writer.write_all(&buf[..2 + n]).await?;
             }
         }
     };
@@ -446,6 +535,31 @@ pub async fn udp_bridge(app: DuplexStream, udp: UdpSocket) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_catch_up_bursts_pause_between_batches() {
+        let mut burst = CatchUp::new();
+        let start = burst.last;
+        for _ in 0..128 {
+            assert!(!burst.pause(start, MAX_UDP));
+        }
+        let resume = start + Duration::from_secs(1);
+        for _ in 0..CatchUp::BATCH / MAX_UDP {
+            assert!(!burst.pause(resume, MAX_UDP));
+        }
+        assert!(burst.pause(resume, MAX_UDP));
+        for ms in 1..=24 {
+            assert!(!burst.pause(resume + Duration::from_millis(ms), 64));
+        }
+        for _ in 0..128 {
+            assert!(!burst.pause(resume + Duration::from_millis(24), MAX_UDP));
+        }
+        let next = resume + Duration::from_millis(32);
+        for _ in 0..48 {
+            assert!(!burst.pause(next, 0));
+        }
+        assert!(burst.pause(next, 1));
+    }
+
     #[test]
     fn public_proxy_cannot_reach_internal_addresses() {
         for ip in [

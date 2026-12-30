@@ -9,7 +9,7 @@ use std::{
     net::IpAddr,
     sync::{
         Arc, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -19,17 +19,51 @@ pub struct Adaptive;
 // At this rate the pacer's ten full packets take about 5 ms. Prefer
 // piggybacked protection over another UDP tuple while they are busy.
 const SHARED_QUEUE_RATE: f64 = 3_000_000.;
+const OPENING_RATE: f64 = 1_600_000.;
 
 // A busy handshake serializes several full packets and a small
 // acknowledgement. Start with four packets per observed delay spread
 // until the first stream ACKs can replace that estimate.
-pub fn initial_rate(packet: u64, spread: Duration) -> f64 {
-    (4. * packet as f64 / spread.as_secs_f64().max(0.001)).min(850_000.)
+pub fn initial_rate(packet: u64, spread: Duration, delayed_ack: bool) -> f64 {
+    // An isolated handshake ACK from the WebTransport endpoint can
+    // include a full ACK interval even on an otherwise idle route.
+    let (span, ceiling) = if delayed_ack {
+        (spread.saturating_sub(crate::net::ACK_DELAY), OPENING_RATE)
+    } else {
+        (spread, 850_000.)
+    };
+    (4. * packet as f64 / span.as_secs_f64().max(0.001)).min(ceiling)
+}
+
+// A packet train received by the gateway measures serialization without
+// waiting for ACK spacing to settle. Only use it to cap an opening flight.
+pub fn initial_delivery(conn: &quinn::Connection, now: Instant, rate: u64) {
+    if let Ok(w) = conn.congestion_state().into_any().downcast::<Window>() {
+        w.observe_dispersion(now, rate);
+    }
 }
 
 pub fn return_recovered(conn: &quinn::Connection) {
     if let Ok(w) = conn.congestion_state().into_any().downcast::<Window>() {
         let _ = w.reverse_drain.set(Instant::now());
+    }
+}
+
+// The peer tests its first download flight for queue growth. An
+// already saturated upload can delay those ACKs and end slow start
+// while the peer still has a tiny window. Drain once, at the measured
+// pre-download rate, without changing the transport's actual cwnd.
+pub fn first_download(conn: &quinn::Connection, now: Instant) {
+    if let Ok(w) = conn.congestion_state().into_any().downcast::<Window>()
+        && let Some(f) = w.feedback.get()
+        && f.queue_packets > 0
+        && f.pending.load(Relaxed) != 0
+        && w.delivered_rate > SHARED_QUEUE_RATE
+        && w.min_rtt > crate::net::ACK_DELAY
+        && w.min_rtt != Duration::MAX
+    {
+        let limit = (w.delivered_rate * w.min_rtt.as_secs_f64() * 0.85) as u64;
+        let _ = f.opening.set((now + w.min_rtt * 5, limit));
     }
 }
 
@@ -45,6 +79,13 @@ pub fn mark_datagrams(conn: &quinn::Connection) {
 #[derive(Default)]
 pub struct Routes(parking_lot::Mutex<HashMap<(usize, IpAddr), Weak<Service>>>);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GameLoad {
+    Quiet,
+    Shared,
+    Congested,
+}
+
 impl Routes {
     fn related(&self, path: &crate::path::Path) -> Option<Arc<Service>> {
         let key = (path.group, path.conn.remote_address().ip().to_canonical());
@@ -54,12 +95,24 @@ impl Routes {
     // This applies to both directions: each additional UDP tuple used for
     // a request can also cost an ACK on the download path.
     pub fn narrow(&self, path: &crate::path::Path, now: Instant) -> bool {
-        self.related(path).is_some_and(|route| {
-            route
-                .narrow
-                .lock()
-                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(500))
-        })
+        self.related(path).is_some_and(|route| route.narrow(now))
+    }
+    pub fn narrow_realtime(&self, path: &crate::path::Path, now: Instant) -> bool {
+        self.related(path).is_some_and(|s| s.narrow_realtime(now))
+    }
+    pub fn note_datagram_pressure(&self, path: &crate::path::Path, now: Instant) {
+        if let Some(s) = self.related(path) {
+            *s.datagram_pressure.lock() = Some(now);
+        }
+    }
+    pub fn game_upload(&self, path: &crate::path::Path, now: Instant, rate: u64) -> GameLoad {
+        let Some(s) = self.related(path) else {
+            return GameLoad::Quiet;
+        };
+        if (rate as f64) < SHARED_QUEUE_RATE {
+            *s.narrow.lock() = Some(now);
+        }
+        s.game_load(now)
     }
     pub fn receiving(&self, path: &crate::path::Path, now: Instant, rate: f64) {
         if rate < SHARED_QUEUE_RATE
@@ -68,12 +121,25 @@ impl Routes {
             *service.narrow.lock() = Some(now);
         }
     }
-    pub fn join(&self, path: &crate::path::Path, signal: &Arc<tokio::sync::Notify>) {
-        let conn = &path.conn;
+    pub fn join(&self, path: &crate::path::Path, signal: &Arc<tokio::sync::Notify>, game: bool) {
+        let Some(conn) = path.conn.quinn() else {
+            return;
+        };
         let Ok(w) = conn.congestion_state().into_any().downcast::<Window>() else {
             return;
         };
         let _ = w.feedback.set(Feedback {
+            queue_packets: path.queue_packets,
+            // Only the ordered WebTransport lane is marked before attach.
+            // Game traffic marks on first use and has no ordered receipts.
+            ordered_payload: (!game
+                && path.conn.webtransport_client()
+                && w.datagrams.load(Relaxed))
+            .then(|| path.data.clone()),
+            opening: OnceLock::new(),
+            dispersion: OnceLock::new(),
+            downloading: path.downloading.clone(),
+            download_rate: path.download_rate.clone(),
             bytes: path.window.clone(),
             signal: signal.clone(),
             pending: path.flight.clone(),
@@ -81,6 +147,8 @@ impl Routes {
             pace: path.pace.clone(),
             peer_rate: path.peer_rate.clone(),
             receiver: path.service.clone(),
+            floor_us: path.floor_us.clone(),
+            return_offset_us: path.return_offset_us.clone(),
         });
         w.publish();
         let key = (path.group, conn.remote_address().ip().to_canonical());
@@ -92,6 +160,10 @@ impl Routes {
             *slot = Arc::downgrade(&service);
             service
         });
+        if game && conn.side() == quinn::Side::Client {
+            let bytes = service.large_datagrams.get_or_init(Arc::default);
+            let _ = path.large_datagrams.set(bytes.clone());
+        }
         // The controller snapshot and live controller share this one cell.
         let _ = w.service.set(service);
     }
@@ -99,8 +171,12 @@ impl Routes {
 
 #[derive(Default)]
 struct Service {
+    opening: parking_lot::Mutex<Option<Instant>>,
     sample: parking_lot::Mutex<Option<Sample>>,
     narrow: parking_lot::Mutex<Option<Instant>>,
+    realtime: parking_lot::Mutex<Option<Instant>>,
+    datagram_pressure: parking_lot::Mutex<Option<Instant>>,
+    large_datagrams: OnceLock<Arc<AtomicU64>>,
 }
 
 struct Sample {
@@ -116,6 +192,39 @@ impl Sample {
     }
 }
 impl Service {
+    fn recent(at: Option<Instant>, now: Instant) -> bool {
+        at.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(500))
+    }
+    fn narrow(&self, now: Instant) -> bool {
+        Self::recent(*self.narrow.lock(), now)
+    }
+    fn narrow_realtime(&self, now: Instant) -> bool {
+        self.narrow(now) && Self::recent(*self.realtime.lock(), now)
+    }
+    fn game_load(&self, now: Instant) -> GameLoad {
+        if !self.narrow_realtime(now) {
+            GameLoad::Quiet
+        } else if self
+            .datagram_pressure
+            .lock()
+            .is_some_and(|at| now.saturating_duration_since(at) < 3 * crate::path::MEASURE_INTERVAL)
+        {
+            GameLoad::Congested
+        } else {
+            GameLoad::Shared
+        }
+    }
+    // Two sockets on the same uplink can start a file simultaneously.
+    // Keep their normal windows, but spend the extra cold credit once
+    // until an ACK could have returned from the first flight.
+    fn claim_opening(&self, now: Instant, base: Duration) -> bool {
+        let mut opening = self.opening.lock();
+        if opening.is_some_and(|at| now.saturating_duration_since(at) < base) {
+            return false;
+        }
+        *opening = Some(now);
+        true
+    }
     fn record(&self, now: Instant, base: Duration, rate: f64) {
         let mut sample = self.sample.lock();
         let confirmed = sample
@@ -184,6 +293,8 @@ struct Train {
     observations: u32,
 }
 impl Train {
+    const SPAN: Duration = Duration::from_micros(650);
+
     fn new(now: Instant) -> Self {
         Self {
             sent: now,
@@ -203,7 +314,7 @@ impl Train {
         }
         // Kernel segmentation is optional. A single pacing opportunity
         // can span several writes on sockets without UDP segmentation.
-        if sent.duration_since(self.sent) > Duration::from_micros(650) {
+        if sent.duration_since(self.sent) > Self::SPAN {
             let dt = self.last.duration_since(self.first);
             // High-rate trains are too short for the steady-state filter.
             // Only use their lower estimate to accelerate discovery.
@@ -234,8 +345,10 @@ impl Train {
         self.last = now;
     }
     fn service(&self, base: Duration) -> f64 {
-        let elapsed =
-            self.last.duration_since(self.sent).saturating_sub(base) + Duration::from_millis(1);
+        self.service_with_margin(base, Duration::from_millis(1))
+    }
+    fn service_with_margin(&self, base: Duration, margin: Duration) -> f64 {
+        let elapsed = self.last.duration_since(self.sent).saturating_sub(base) + margin;
         self.delivered as f64 / elapsed.as_secs_f64()
     }
     fn initial_target(&self, base: Duration, mtu: u64) -> u64 {
@@ -250,8 +363,11 @@ impl Train {
         };
         ((pair * base.as_secs_f64() * 0.65) as u64).max(first.min(64 * mtu))
     }
+    fn fills_pipe(&self, window: u64, base: Duration) -> bool {
+        window as f64 >= self.rate * base.as_secs_f64() * 0.72
+    }
     fn near_capacity(&self, window: u64, base: Duration) -> bool {
-        self.observations >= 3 && window as f64 >= self.rate * base.as_secs_f64() * 0.72
+        self.observations >= 3 && self.fills_pipe(window, base)
     }
     fn burst_delay(&self, mtu: u64) -> Duration {
         // At a low link rate the pacer's minimum burst can add several
@@ -267,7 +383,14 @@ impl Train {
 
 // The bulk dispatcher needs to know about window jumps before the first
 // whole stripe has been acknowledged. It reads this without locking Quinn.
+#[cfg_attr(test, derive(Default))]
 struct Feedback {
+    queue_packets: u16,
+    ordered_payload: Option<Arc<AtomicU64>>,
+    opening: OnceLock<(Instant, u64)>,
+    dispersion: OnceLock<(Instant, u64)>,
+    downloading: Arc<AtomicBool>,
+    download_rate: Arc<AtomicU64>,
     bytes: Arc<AtomicU64>,
     signal: Arc<tokio::sync::Notify>,
     pending: Arc<AtomicU64>,
@@ -275,6 +398,8 @@ struct Feedback {
     pace: Arc<AtomicU64>,
     peer_rate: Arc<crate::path::startup::PeerRate>,
     receiver: Arc<AtomicU64>,
+    floor_us: Arc<AtomicU64>,
+    return_offset_us: Arc<AtomicI64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -284,12 +409,52 @@ enum Discovery {
     Revoked,
 }
 
+/// Two epochs of smoothed samples. A lower RTT takes effect immediately.
+/// A previous, shorter route ages out after a full observation interval.
+#[derive(Clone)]
+pub(crate) struct RttLow {
+    period: Instant,
+    previous_low: Duration,
+    current_low: Duration,
+}
+impl RttLow {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            period: now,
+            previous_low: Duration::MAX,
+            current_low: Duration::MAX,
+        }
+    }
+    pub(crate) fn long_period(base: Duration) -> Duration {
+        base.saturating_mul(8)
+            .clamp(Duration::from_secs(1), Duration::from_secs(8))
+    }
+    fn minimum(&self) -> Duration {
+        self.previous_low.min(self.current_low)
+    }
+    pub(crate) fn observe(&mut self, now: Instant, sample: Duration, period: Duration) -> Duration {
+        let age = now.saturating_duration_since(self.period);
+        if age >= period {
+            self.previous_low = if age < period * 2 {
+                self.current_low
+            } else {
+                Duration::MAX
+            };
+            self.current_low = Duration::MAX;
+            self.period = now;
+        }
+        self.current_low = self.current_low.min(sample);
+        self.minimum()
+    }
+}
+
 #[derive(Clone)]
 struct Window {
     reverse_drain: Arc<OnceLock<Instant>>,
     discovery: Discovery,
     feedback: Arc<OnceLock<Feedback>>,
     datagrams: Arc<AtomicBool>,
+    last_payload: u64,
     service: Arc<OnceLock<Arc<Service>>>,
     socket_rate: u64,
     burst_start: Instant,
@@ -300,6 +465,8 @@ struct Window {
     cwnd: u64,
     start: Instant,
     last_ack: Instant,
+    last_upload: Instant,
+    resume_window: Option<u64>,
     base: Duration,
     min_rtt: Duration,
     mean: Duration,
@@ -327,9 +494,9 @@ struct Window {
     probe_acked: u64,
     recovery_probes: u64,
     clear_rounds: u8,
-    period: Instant,
-    previous_low: Duration,
-    current_low: Duration,
+    calibration_released: bool,
+    return_floor: Option<(Instant, i64)>,
+    low: RttLow,
 }
 impl Window {
     fn new(now: Instant, mtu: u16) -> Self {
@@ -338,6 +505,7 @@ impl Window {
             discovery: Discovery::Initial,
             feedback: Arc::default(),
             datagrams: Arc::default(),
+            last_payload: 0,
             service: Arc::default(),
             socket_rate: 0,
             burst_start: now,
@@ -348,6 +516,8 @@ impl Window {
             cwnd: 10 * mtu as u64,
             start: now,
             last_ack: now,
+            last_upload: now,
+            resume_window: None,
             base: Duration::MAX,
             min_rtt: Duration::MAX,
             mean: Duration::ZERO,
@@ -375,9 +545,9 @@ impl Window {
             probe_acked: 0,
             recovery_probes: 0,
             clear_rounds: 0,
-            period: now,
-            previous_low: Duration::MAX,
-            current_low: Duration::MAX,
+            calibration_released: false,
+            return_floor: None,
+            low: RttLow::new(now),
         }
     }
     fn publish(&self) {
@@ -402,28 +572,252 @@ impl Window {
         self.peak = 0;
         self.round_min = Duration::MAX;
     }
+    // A full record on a short WebTransport path can outlast the
+    // propagation flight. Use the recent low for ACK scheduling, but
+    // still deduct reverse queueing from the delivery credit. Once the
+    // path carries two records per RTT the usual burst budget applies.
+    fn small_upload_flight(&self) -> bool {
+        self.min_rtt <= crate::path::VERY_SHORT_RTT
+            && self.low.minimum() >= crate::path::SUB_MS_RTT
+            && self.delivered_rate * self.min_rtt.as_secs_f64() < (2 * crate::wire::BLOCK) as f64
+            && !self.datagrams.load(Relaxed)
+    }
     fn observe_delay(&mut self, now: Instant, sample: Duration) {
         // Minima of *smoothed* samples from two rolling epochs. A single
         // compressed ACK or a previous route cannot set the floor forever.
-        let age = now.saturating_duration_since(self.period);
-        if age >= Duration::from_secs(8) {
-            self.previous_low = if age < Duration::from_secs(16) {
-                self.current_low
-            } else {
-                Duration::MAX
-            };
-            self.current_low = Duration::MAX;
-            self.period = now;
+        let feedback = self.feedback.get().filter(|f| f.queue_packets > 0);
+        let gateway = feedback.is_some();
+        let period = if gateway && self.min_rtt < crate::path::SUB_MS_RTT {
+            3 * crate::path::MEASURE_INTERVAL
+        } else if gateway && self.min_rtt <= crate::path::SHORT_RTT {
+            Duration::from_millis(500)
+        } else if gateway && self.min_rtt > crate::path::MEASURE_INTERVAL {
+            // The first busy return flight can take a slower route than
+            // the handshake. Keep at least eight full rounds in each
+            // minimum so a single delayed ACK cannot move the floor.
+            RttLow::long_period(self.min_rtt)
+        } else {
+            Duration::from_secs(8)
+        };
+        // One unusually short ACK batch can lower the baseline for
+        // two epochs on a busy medium path. Keep the new delay sample,
+        // but require another flight to confirm a lower baseline.
+        let prior = self.low.minimum();
+        let floor_sample = if gateway
+            && prior > crate::path::SHORT_RTT
+            && prior <= crate::path::MEASURE_INTERVAL
+            && !self.datagrams.load(Relaxed)
+            && let Some((_, mean)) = self.previous_flight
+        {
+            sample.max(mean.min(prior))
+        } else {
+            sample
+        };
+        self.base = self.low.observe(now, floor_sample, period);
+        // Both senders can spend an entire flight draining each other's
+        // bursts. Leave only a small allowance above the delivery floor.
+        if let Some(f) = feedback
+            && self.min_rtt <= crate::path::SHORT_RTT
+            && self.delivered_rate > SHARED_QUEUE_RATE
+        {
+            if !self.small_upload_flight() {
+                self.base = self
+                    .base
+                    .min(self.delivery_floor() + Duration::from_micros(180));
+            } else if !f.downloading.load(Relaxed) {
+                // A small upload can keep a queue through both epochs.
+                // Bound the correction unless ACKs can wait behind a download.
+                self.base = self.base.min(self.min_rtt + 2 * crate::path::FLOOR_MARGIN);
+            }
         }
-        self.current_low = self.current_low.min(sample);
-        self.base = self.previous_low.min(self.current_low);
         self.latest = sample;
     }
+    // Quinn's minimum is a lifetime low, even after a route change.
+    // Discard the queue allowance from recent smoothed minima before
+    // using them to correct a stale low. Keep the raw RTT for recovery.
+    fn delivery_floor(&self) -> Duration {
+        let recent = self.low.minimum();
+        if recent == Duration::MAX || self.min_rtt > crate::path::SHORT_RTT {
+            return self.min_rtt;
+        }
+        let mut floor = recent.saturating_sub(crate::path::FLOOR_MARGIN);
+        // ACKs for a full upload can also wait behind a download.
+        // Don't learn that second queue as part of the route delay.
+        if floor > self.min_rtt
+            && self.min_rtt >= crate::path::SUB_MS_RTT
+            && self.feedback.get().is_some_and(|f| {
+                f.queue_packets > 0
+                    && f.downloading.load(Relaxed)
+                    && f.pending.load(Relaxed) >= crate::wire::BLOCK as u64
+            })
+        {
+            floor = floor.saturating_sub(crate::path::FLOOR_MARGIN);
+        }
+        floor.clamp(self.min_rtt, crate::path::SHORT_RTT)
+    }
+    fn long_gateway_path(&self) -> bool {
+        self.min_rtt > crate::net::ACK_DELAY
+            && self.min_rtt != Duration::MAX
+            && self.feedback.get().is_some_and(|f| f.queue_packets > 0)
+    }
+    fn fresh_train(&self, now: Instant) -> bool {
+        self.train.observations != 0
+            && now.saturating_duration_since(self.train.sampled) < crate::path::startup::RATE_TTL
+    }
+    fn medium_upload(&self) -> bool {
+        self.min_rtt > crate::path::SHORT_RTT
+            && self.min_rtt <= crate::path::MEASURE_INTERVAL
+            && !self.datagrams.load(Relaxed)
+            && self.feedback.get().is_some_and(|f| f.queue_packets != 0)
+    }
+    // Medium WebTransport uploads share the return path with the gateway's
+    // download ACKs. Do not carry a packet train over an idle period.
+    fn medium_train(&self, now: Instant) -> bool {
+        self.medium_upload() && self.fresh_train(now)
+    }
+    // A bulk upload can start several round trips after the first
+    // measured train. Keep the hint through startup only where a single
+    // record already occupies most of the path.
+    fn narrow_opening(&self, now: Instant) -> bool {
+        self.min_rtt > crate::path::MEASURE_INTERVAL
+            && self.train.observations != 0
+            && now.saturating_duration_since(self.train.sampled) < Duration::from_secs(2)
+            && self
+                .train
+                .fills_pipe(crate::wire::BLOCK as u64, self.min_rtt)
+            && self
+                .feedback
+                .get()
+                .is_some_and(|f| f.dispersion.get().is_none_or(|&(until, _)| now >= until))
+            && self.narrow_gateway()
+    }
+    fn observe_dispersion(&self, now: Instant, rate: u64) {
+        if let Some(f) = self.feedback.get()
+            && f.queue_packets != 0
+            && self.min_rtt > crate::path::SHORT_RTT
+            && self.min_rtt != Duration::MAX
+            // Long uplinks can fill the queue with a single unpaced
+            // flight even when they can serialize a packet in under 1 ms.
+            && ((rate < 1000 * self.mtu
+                && rate as f64 * self.min_rtt.as_secs_f64() <= 1.5 * crate::wire::BLOCK as f64)
+                || (self.min_rtt > crate::path::MEASURE_INTERVAL && rate < 2_000_000))
+            && !self.datagrams.load(Relaxed)
+        {
+            let _ = f.dispersion.set((now + Duration::from_secs(4), rate));
+        }
+    }
+    fn calibrated_flight(&self) -> Option<(u64, u64)> {
+        let &(until, rate) = self.feedback.get()?.dispersion.get()?;
+        if self.calibration_released
+            || self.last_ack.max(self.last_upload) >= until
+            || self.delivered_rate > rate as f64 * 1.25
+        {
+            return None;
+        }
+        let pipe = (rate as f64 * self.min_rtt.as_secs_f64()) as u64;
+        Some((rate, (pipe + 3 * self.mtu).max(4 * self.mtu)))
+    }
+    fn narrow_gateway(&self) -> bool {
+        self.long_gateway_path()
+            && !self.datagrams.load(Relaxed)
+            && self.train.rate < SHARED_QUEUE_RATE
+            && self.delivered_rate < SHARED_QUEUE_RATE
+    }
+    // A short gateway round can carry multiple download records before
+    // its next ACK. Use this as evidence of competing return traffic.
+    // Only ACKed upload bytes earn more credit.
+    fn can_probe_short_duplex(&self, now: Instant) -> bool {
+        self.min_rtt > crate::path::VERY_SHORT_RTT
+            && self.min_rtt <= crate::path::SHORT_RTT
+            && self.lost + self.loss_missing == 0
+            && self.loss_fraction < 0.01
+            && self.discovery != Discovery::Revoked
+            && !self.datagrams.load(Relaxed)
+            // A fast download can share a very narrow uplink. Once a
+            // full train fills it, leave discovery to the usual clock.
+            && !(self.fresh_train(now)
+                && self.train.rate < SHARED_QUEUE_RATE
+                && self.train.near_capacity(self.cwnd / 2, self.min_rtt))
+            && self.feedback.get().is_some_and(|f| {
+                f.queue_packets != 0
+                    && f.pending.load(Relaxed) >= self.cwnd
+                    && f.downloading.load(Relaxed)
+                    && f.download_rate.load(Relaxed) as f64 * crate::net::ACK_DELAY.as_secs_f64()
+                        >= (2 * crate::wire::BLOCK) as f64
+            })
+    }
+    // On a long upload, spaced ACKs can reflect our opening pace.
+    // A full train delivered near the propagation floor supplies an
+    // independent bound. Reserve one whole pacing interval for timing
+    // error and never borrow credit from a concurrent transfer.
+    fn clear_upload_target(
+        &self,
+        now: Instant,
+        queue: Duration,
+        threshold: Duration,
+    ) -> Option<u64> {
+        if self.cwnd > 128 * self.mtu
+            || self.clear_rounds == 0
+            || self.standing.max(queue) >= threshold / 4
+            || self.probe_acked < 8 * self.mtu
+            || self.train.last != now
+            || self.train.delivered < 8 * self.mtu
+        {
+            return None;
+        }
+        let f = self.feedback.get()?;
+        if f.downloading.load(Relaxed)
+            || f.pending.load(Relaxed) < self.cwnd
+            || self
+                .service
+                .get()
+                .is_some_and(|s| Service::recent(*s.realtime.lock(), now))
+        {
+            return None;
+        }
+        let rate = self.train.service_with_margin(self.min_rtt, Train::SPAN);
+        (rate > SHARED_QUEUE_RATE).then_some((rate * self.min_rtt.as_secs_f64()) as u64)
+    }
+
     fn startup_ack(&mut self, now: Instant, in_flight: u64) {
         let bytes = std::mem::take(&mut self.batch);
         let raw = std::mem::replace(&mut self.ack_min, Duration::MAX);
         self.round_min = self.round_min.min(raw);
-        if !self.startup || bytes == 0 || (in_flight + bytes).max(self.peak) * 4 < self.cwnd * 3 {
+        if !self.startup || bytes == 0 {
+            return;
+        }
+        let flight = (in_flight + bytes).max(self.peak);
+        // After a delayed handshake the pacer itself can prevent the
+        // first application flight from filling. A prompt data ACK may
+        // still replenish the opening window, up to a single record.
+        if flight * 4 < self.cwnd * 3
+            && bytes >= self.mtu
+            && self.cwnd < crate::wire::BLOCK as u64
+            && raw <= self.min_rtt.saturating_add(crate::net::ACK_DELAY)
+            && self.can_probe_short_duplex(now)
+        {
+            self.cwnd = (self.cwnd + bytes).min(crate::wire::BLOCK as u64);
+            return;
+        }
+        // The first segmented write can raise the window in on_sent
+        // before the application has supplied a second record. Both
+        // the measured flight and pending data must cover a third of
+        // that window. A single small control reply is insufficient.
+        if flight * 4 < self.cwnd * 3
+            && !(flight * 3 >= self.cwnd
+                && self.cwnd <= 128 * self.mtu
+                && self.probe_bytes > 0
+                && self.train.last == now
+                && self.train.delivered >= 6 * self.mtu
+                && raw <= self.base + Duration::from_millis(2)
+                && (self.min_rtt > crate::path::MEASURE_INTERVAL
+                    || (self.medium_train(now) && raw <= self.min_rtt + Duration::from_millis(1)))
+                && self.lost + self.loss_missing == 0
+                && self.loss_fraction < 0.01
+                && self.feedback.get().is_some_and(|f| {
+                    f.queue_packets > 0 && f.pending.load(Relaxed) * 3 >= self.cwnd
+                }))
+        {
             return;
         }
         let smoothed = self.latest.saturating_sub(self.base);
@@ -450,7 +844,18 @@ impl Window {
         let threshold = (self.base / 14)
             .clamp(Duration::from_millis(3), Duration::from_millis(7))
             .max(self.train.burst_delay(self.mtu));
-        if queue > threshold {
+        // Bulk data returning on the same connection can delay the
+        // upload ACKs. Allow a transient extra interval only while the
+        // preceding flight was clear. Use the wire rate measured here,
+        // never a peer's claimed capacity.
+        let duplex = self.min_rtt > crate::path::MEASURE_INTERVAL
+            && self.cwnd >= 48 * self.mtu
+            && self.lost + self.loss_missing == 0
+            && self.loss_fraction < 0.01
+            && self.feedback.get().is_some_and(|f| {
+                f.queue_packets > 0 && f.download_rate.load(Relaxed) as f64 > SHARED_QUEUE_RATE
+            });
+        if queue > threshold && !(duplex && queue < 2 * threshold && self.standing < threshold) {
             self.rising_bytes += bytes;
         } else {
             self.rising_bytes = 0;
@@ -491,19 +896,73 @@ impl Window {
             // At most one jump per flight. QUIC pacing still spaces
             // out the additional credit.
             let missing = self.lost + self.loss_missing > 0;
-            let near = self.train.near_capacity(self.cwnd, self.base);
+            // A single slow train can limit a probe, never authorize one.
+            // Waiting for three can double an already full narrow uplink.
+            let fresh = self.fresh_train(now);
+            let slow = self.delivered_rate < SHARED_QUEUE_RATE;
+            let long_upload = self.min_rtt > crate::path::MEASURE_INTERVAL
+                && self.long_gateway_path()
+                && !self.datagrams.load(Relaxed);
+            let constrained = long_upload
+                && slow
+                && self.cwnd >= 48 * self.mtu
+                && (self.train.rate < SHARED_QUEUE_RATE * 1.5 || self.train.observations < 3);
+            // A few compressed ACKs can advertise several times the
+            // delivered rate. Once the opening flight is full, wait for
+            // delivery to catch up before using that rate for a jump.
+            let full = self.cwnd as f64 >= OPENING_RATE * self.min_rtt.as_secs_f64();
+            let compressed = full
+                && long_upload
+                && slow
+                && !duplex
+                && self.train.rate > 1.5 * self.delivered_rate;
+            let measured = self.medium_train(now)
+                || (constrained && fresh && (!duplex || self.train.observations < 3))
+                || self.narrow_opening(now)
+                || (duplex
+                    && self.train.rate >= SHARED_QUEUE_RATE
+                    && self.train.observations >= 3
+                    && fresh
+                    && !self.datagrams.load(Relaxed));
+            let near = self.train.near_capacity(self.cwnd, self.base)
+                || (measured
+                    && self.train.rate < SHARED_QUEUE_RATE
+                    && self.train.fills_pipe(self.cwnd, self.min_rtt));
             // Rate hints can be compressed by the receiver. Use them
             // only to bootstrap a small window. Once several full
             // trains are in flight, rely on the ordinary ACK clock.
             // On a short RTT a single compressed ACK spans much of the
             // flight. Use a new full train at the floor and a smaller cap.
             let short = self.base <= Duration::from_millis(30);
-            let prompt = short
+            // On a measured medium path, require a backlog and a
+            // baseline close to the minimum. Avoid using compressed
+            // ACKs from a concurrent download to accelerate an upload.
+            let prompt = (short
+                || (self.medium_train(now)
+                    && self.train.observations >= 2
+                    && self.train.rate > SHARED_QUEUE_RATE
+                    && self.base <= self.min_rtt + Duration::from_millis(2)
+                    && self.feedback.get().is_some_and(|f| {
+                        !f.downloading.load(Relaxed) && f.pending.load(Relaxed) >= self.cwnd
+                    })))
                 && self.probe_acked >= 6 * self.mtu
                 && self.train.delivered >= 6 * self.mtu
                 && self.train.last == now
                 && raw <= self.base + Duration::from_micros(900);
-            if self.cwnd <= 128 * self.mtu
+            let upload = if long_upload && slow && !duplex {
+                self.clear_upload_target(now, queue, threshold)
+            } else {
+                None
+            };
+            // A partial opening was already checked against actual
+            // demand, train size, loss and the latest RTT above.
+            let limited = compressed
+                || (near && measured)
+                || (constrained && !fresh && flight * 4 >= self.cwnd * 3);
+            if self.cwnd <= 128 * self.mtu && (!limited || upload.is_some())
+                // A control ACK can race the first segmented write. Don't
+                // spend the one-round rate probe before there is a burst.
+                && (self.burst_packets == 4 || !self.long_gateway_path())
                 && !missing
                 && self.loss_fraction < 0.01
                 && queue < threshold / 2
@@ -553,7 +1012,11 @@ impl Window {
                     } else {
                         0.75
                     };
-                    (self.train.service(self.base) * self.base.as_secs_f64() * gain) as u64
+                    // Handshake and upload ACKs can lift the smoothed
+                    // baseline. Subtract only the propagation floor
+                    // from this train's elapsed time.
+                    let floor = self.min_rtt.min(self.base);
+                    (self.train.service(floor) * self.base.as_secs_f64() * gain) as u64
                 } else {
                     0
                 };
@@ -570,7 +1033,32 @@ impl Window {
                 } else {
                     limit
                 };
-                let target = if near {
+                let limit = if measured && upload.is_none() {
+                    // A narrow uplink must carry download ACKs too.
+                    // Leave room for them until the new flight returns.
+                    let pipe = (self.train.rate * self.min_rtt.as_secs_f64()) as u64;
+                    if constrained && duplex && self.train.observations < 3 {
+                        limit.min(pipe * 3 / 4 + 4 * self.mtu)
+                    } else {
+                        limit.min(pipe + 4 * self.mtu)
+                    }
+                } else if prompt
+                    && self.min_rtt > crate::path::SHORT_RTT
+                    && !self.datagrams.load(Relaxed)
+                    && self
+                        .feedback
+                        .get()
+                        .is_some_and(|f| f.queue_packets != 0 && f.downloading.load(Relaxed))
+                {
+                    // A busy download can bunch the first upload ACKs.
+                    // Until we have a rate, cap that jump at one doubling.
+                    limit.min(2 * self.cwnd)
+                } else {
+                    limit
+                };
+                let target = if let Some(target) = upload {
+                    target
+                } else if near {
                     fresh
                 } else {
                     self.train.initial_target(self.base, self.mtu).max(fresh)
@@ -585,7 +1073,25 @@ impl Window {
                 }
             }
             let loss = missing || self.loss_fraction >= 0.01;
-            let gain = if loss
+            // ACKs can wait behind the download. Once a narrow uplink
+            // is nearly full, the same measured headroom applies even
+            // when a fast download is in progress.
+            let cautious = full
+                && slow
+                && (duplex || compressed || (constrained && measured && self.narrow_gateway()));
+            let gain = if cautious && (queue >= threshold / 3 || self.standing >= threshold / 3) {
+                // The first burst of ACKs can still describe the idle
+                // uplink. Stop doubling as soon as this flight queues.
+                bytes / 32
+            } else if compressed && !loss {
+                bytes / 6
+            } else if duplex
+                && !(near && (measured || self.narrow_gateway()))
+                && self.standing < threshold / 2
+                && queue < threshold * 2
+            {
+                bytes * 3 / 4
+            } else if loss
                 && self.cwnd >= 80 * self.mtu
                 && (queue > threshold / 4 || self.standing > threshold / 4)
             {
@@ -605,6 +1111,45 @@ impl Window {
                     && queue < threshold / 6
                     && self.loss_fraction < 0.20;
                 let gain = if !loss
+                    && self.base > crate::path::MEASURE_INTERVAL
+                    && self.cwnd >= 64 * self.mtu
+                    && (!measured || self.train.observations >= 3)
+                    && self.narrow_gateway()
+                {
+                    // A full train can reach a narrow uplink before the
+                    // last clean ACKs of the previous one arrive.
+                    headroom.clamp(0.04, 0.15)
+                } else if !loss && measured {
+                    // A train paced by our own small window can understate
+                    // the service rate for many rounds. On a clear upload,
+                    // allow measured full-window delivery to reopen it.
+                    let fast = self.delivered_rate > SHARED_QUEUE_RATE;
+                    let fill = self.delivered_rate * self.min_rtt.as_secs_f64() / self.cwnd as f64;
+                    if self.medium_train(now)
+                        && self.train.observations >= 2
+                        && self.standing < threshold / 4
+                        && queue < threshold / 4
+                        && (fill >= 0.8 || (fast && fill >= 0.65))
+                        && self
+                            .feedback
+                            .get()
+                            .is_some_and(|f| f.pending.load(Relaxed) >= self.cwnd)
+                    {
+                        if fast && self.cwnd as f64 <= self.train.rate * self.min_rtt.as_secs_f64()
+                        {
+                            0.5
+                        } else {
+                            0.35
+                        }
+                    } else if self.delivered_rate.min(self.train.rate) > SHARED_QUEUE_RATE
+                        && self.standing < threshold / 2
+                        && queue < threshold / 2
+                    {
+                        headroom.clamp(0.08, 0.35)
+                    } else {
+                        headroom.clamp(0.02, 0.25)
+                    }
+                } else if !loss
                     && (self.probe_bytes > 0 || prompt)
                     && self.standing < threshold / 4
                     && queue < threshold / 3
@@ -661,6 +1206,30 @@ impl Window {
             } else {
                 bytes * 3 / 4
             };
+            // A brief gap in the download can make a full uplink look idle.
+            // Keep using a fresh ACK train until delivery catches up.
+            let filled = long_upload && !slow && near && fresh;
+            let gain = if (constrained || filled) && self.cwnd >= 64 * self.mtu {
+                // Limit only growth. An ACK batch can arrive just as a
+                // full flight reaches a slower uplink. A receipt can
+                // tighten this limit, never raise transport credit.
+                let mut rate = if filled {
+                    self.train.rate
+                } else if fresh {
+                    self.train.rate.min(SHARED_QUEUE_RATE)
+                } else {
+                    self.delivered_rate.max(OPENING_RATE)
+                };
+                let received = self.feedback.get().map_or(0, |f| f.receiver.load(Relaxed));
+                if received > 0 && self.train.observations >= 3 {
+                    rate = rate.min((received as f64).max(self.delivered_rate) * 17. / 16.);
+                }
+                let pipe = rate * self.min_rtt.as_secs_f64();
+                let room = (pipe / self.cwnd as f64 - 1.).clamp(1. / 16., 7. / 8.);
+                gain.min((bytes as f64 * room) as u64)
+            } else {
+                gain
+            };
             self.cwnd = (self.cwnd + gain).min(32 << 20);
         }
     }
@@ -683,7 +1252,9 @@ impl Window {
         self.socket_rate = 0;
         if let Some(feedback) = self.feedback.get() {
             feedback.pace.store(0, Relaxed);
+            feedback.return_offset_us.store(i64::MAX, Relaxed);
         }
+        self.return_floor = None;
         self.previous_flight = None;
         self.delivered_rate = 0.;
         self.variation = Duration::ZERO;
@@ -716,9 +1287,19 @@ impl Window {
             && self.base > Duration::from_millis(50)
             && self.round_min != Duration::MAX
         {
-            let quiet = self
-                .round_min
-                .saturating_sub(self.base + crate::net::ACK_DELAY);
+            // A lone ACK from the H3 gateway can wait for its 25 ms
+            // timer. Do not turn that delay into route variation if the
+            // corrected RTT still agrees with the opening baseline.
+            let allowance = if self.startup
+                && self.long_gateway_path()
+                && !self.datagrams.load(Relaxed)
+                && self.latest <= self.base + crate::net::ACK_DELAY
+            {
+                Duration::from_millis(25)
+            } else {
+                crate::net::ACK_DELAY
+            };
+            let quiet = self.round_min.saturating_sub(self.base + allowance);
             self.variation = self.variation.max(quiet.min(self.base));
         }
     }
@@ -729,6 +1310,11 @@ impl Window {
     fn recheck_startup(&mut self, now: Instant, drained: bool) {
         if self.startup
             || self.discovery != Discovery::Initial
+            // A drained return leg does not indicate more upload bandwidth.
+            || ((self.medium_train(now) || (self.min_rtt > crate::path::MEASURE_INTERVAL
+                && self.narrow_gateway() && self.fresh_train(now)))
+                && self.train.fills_pipe(self.cwnd, self.min_rtt)
+                && self.delivered_rate >= self.train.rate * 0.70)
             || !drained
             || self.clear_rounds == 0
             || self.lost + self.loss_missing != 0
@@ -798,12 +1384,100 @@ impl Window {
         // whole round must be close to the propagation floor.
         let delay = self.mean.saturating_sub(self.base).as_secs_f64();
         let headroom = (1. - 2.5 * delay / goal).max(0.);
-        let step = window * 0.22 * headroom.powi(2);
+        // The download may delay upload ACKs enough to stop probing.
+        // Allow a smaller step only if the peer received almost a
+        // full window and there is at least another waiting to send.
+        let mut step = window * 0.22 * headroom.powi(2);
+        if self.min_rtt > crate::path::SHORT_RTT
+            && self.lost == 0
+            && self.loss_fraction < 0.01
+            && self.acked >= self.cwnd / 2
+            && rate > SHARED_QUEUE_RATE
+            && delay < goal * 1.5
+            && let Some(f) = self.feedback.get()
+            && f.queue_packets > 0
+            && f.downloading.load(Relaxed)
+            && f.pending.load(Relaxed) >= self.cwnd
+            && f.receiver.load(Relaxed) as f64 * self.mean.as_secs_f64() >= window * 0.9
+        {
+            step = step.max(window * margin / 12.);
+        }
         let minimum = if self.lost == 0 { self.mtu as f64 } else { 0. };
         next.max(window + step.max(minimum))
     }
 
+    // The quickest receipt in each round compares two session clocks.
+    // Subtract the recent floor to cancel their unknown offset. Ignore
+    // missing samples and the first millisecond of dispatch jitter.
+    fn return_allowance(&mut self, now: Instant, queue: f64, narrow: bool) -> f64 {
+        let Some(f) = self.feedback.get() else {
+            return 0.;
+        };
+        let ordered = f.ordered_payload.is_some();
+        let short = f.queue_packets > 0 && self.min_rtt <= crate::path::SHORT_RTT;
+        if self.min_rtt <= crate::path::VERY_SHORT_RTT
+            || (!short
+                && !ordered
+                && (f.queue_packets == 0 || self.min_rtt <= crate::path::MEASURE_INTERVAL))
+        {
+            return 0.;
+        }
+        let offset = f.return_offset_us.swap(i64::MAX, Relaxed);
+        if offset == i64::MAX {
+            return 0.;
+        }
+        let floor = self.return_floor.get_or_insert((now, offset));
+        if offset < floor.1 || now.saturating_duration_since(floor.0) > Duration::from_secs(4) {
+            *floor = (now, offset);
+        }
+        // Only the increase above the fastest return is a delay sample.
+        // Keep at least part of the queue and react to all loss signals.
+        if self.lost + self.loss_missing != 0 || self.loss_fraction >= 0.01 {
+            return 0.;
+        }
+        let reverse = offset.saturating_sub(floor.1) as f64 * 1e-6;
+        if ordered || short {
+            // A full download can hold an entire flight of upload ACKs.
+            // Ordered UDP already has its own connection and delivery clock.
+            if (ordered
+                || (f.downloading.load(Relaxed)
+                    && f.download_rate.load(Relaxed) as f64 > SHARED_QUEUE_RATE))
+                && self.acked >= self.mtu
+                && self.cwnd <= 128 * self.mtu
+                && f.pending.load(Relaxed) >= self.cwnd / 2
+                && queue < 0.020
+            {
+                return (reverse - 0.001).clamp(0., 0.015).min(queue * 0.875);
+            }
+            return 0.;
+        }
+        if narrow
+            && f.downloading.load(Relaxed)
+            && !self.startup
+            && self.acked >= self.cwnd / 2
+            && f.pending.load(Relaxed) >= self.cwnd
+            && f.receiver.load(Relaxed) > 0
+            && queue < self.base.min(self.mean).as_secs_f64() / 4.
+        {
+            (reverse - 0.001).clamp(0., 0.010).min(queue * 0.75)
+        } else {
+            0.
+        }
+    }
+
     fn finish_round(&mut self, now: Instant) {
+        // The receive grant uses the same evidence as this round, without
+        // taking Quinn's connection lock for an extra controller snapshot.
+        if let Some(f) = self.feedback.get().filter(|f| f.queue_packets > 0) {
+            if self.min_rtt <= crate::path::SHORT_RTT {
+                f.floor_us
+                    .store(self.delivery_floor().as_micros() as u64, Relaxed);
+            } else if self.min_rtt > crate::path::MEASURE_INTERVAL {
+                // Export the rolling RTT low for long download grants.
+                // Upload pacing and recovery retain the transport minimum.
+                f.floor_us.store(self.base.as_micros() as u64, Relaxed);
+            }
+        }
         let base = self.base.min(self.mean).as_secs_f64();
         // A high mean with repeated returns to the propagation floor is
         // jitter, not a standing queue. The newest packet per ACK batch is
@@ -831,25 +1505,33 @@ impl Window {
                 < (self.base * 6).max(Duration::from_secs(1));
         let stable = !variable && trained;
         let filter = if stable { 0.55 } else { 1. };
-        // When a flight is only a few pacer bursts, a coalesced ACK
-        // moves the mean by a sizable fraction of a short RTT. If a
-        // fresh sample drained, discount at most three packets' worth
-        // of that transient. Never discount a standing queue or loss.
+        // A batch can lift the mean even for a larger flight on a slow
+        // WebTransport uplink. Require agreement between the ACK train
+        // and delivered service. Only discount the transient above the
+        // recent floor, and only in the mean's share of the estimate.
+        let narrow = self.narrow_gateway();
         let batch = if stable
             && self.lost == 0
             && self.loss_fraction < 0.01
             && self.delivered_rate > 0.
-            && self.cwnd <= 40 * self.mtu
+            && (self.cwnd <= 40 * self.mtu || narrow)
         {
-            (3. * self.mtu as f64 / self.delivered_rate)
-                .min(base * 0.15)
-                .min((mean_delay - low_delay) * 0.6)
+            let weight = if narrow {
+                1. - blend * filter
+            } else {
+                1. - blend
+            };
+            weight
+                * (3. * self.mtu as f64 / self.delivered_rate)
+                    .min(base * 0.15)
+                    .min((mean_delay - low_delay) * 0.6)
         } else {
             0.
         };
-        let queue = mean_delay + blend * filter * (1. - pressure) * (low_delay - mean_delay)
-            - (1. - blend) * batch;
+        let mut queue =
+            mean_delay + blend * filter * (1. - pressure) * (low_delay - mean_delay) - batch;
         self.standing = Duration::from_secs_f64(queue);
+        queue -= self.return_allowance(now, queue, narrow);
         let rtt = base + queue;
         // The QUIC pacer can release a train of ten packets at once. At
         // modest rates its serialization delay is visible even on an empty
@@ -859,6 +1541,37 @@ impl Window {
             .as_secs_f64()
             .max(base)
             .max(0.001);
+        // Loss revokes the startup exemption from the gateway's queue
+        // limit. Base the response on the flight we can still send.
+        // Otherwise the now unreachable startup window makes a saturated
+        // uplink appear application-limited, even as packets keep dropping.
+        if self.lost > 0 && self.startup && self.long_gateway_path() {
+            self.cwnd = self.window();
+        }
+        // Measure fullness against the flight actually allowed by the
+        // opening estimate. Do not save growth behind a temporary cap.
+        if self.medium_upload()
+            && let Some((rate, cap)) = self.calibrated_flight()
+            && self.acked >= cap * 3 / 4
+        {
+            self.cwnd = self.cwnd.min(cap);
+            // A narrow path can have less than 25% spare credit. Once
+            // two busy rounds are clear and a whole flight returns close
+            // to the transport floor, retire the calibration for good.
+            if self.clear_rounds >= 2
+                && self.delivered_rate >= rate as f64 * 0.9
+                && self.lost == 0
+                && self.loss_fraction < 0.01
+            {
+                if self.mean <= self.min_rtt + Duration::from_millis(2) {
+                    self.calibration_released = true;
+                } else {
+                    // A low queue relative to a busy baseline does not
+                    // prove more capacity. Continue with paced probing.
+                    self.startup = false;
+                }
+            }
+        }
         let active = self.peak * 4 >= self.cwnd * 3 || self.acked + self.lost >= self.cwnd * 3 / 4;
         // A scheduler pause can keep the smoothed RTT high for another
         // flight after the queue drained. Do not cut twice on the same
@@ -880,11 +1593,25 @@ impl Window {
         let w = self.cwnd as f64;
         let mtu = self.mtu as f64;
         let rate = self.acked as f64 / elapsed;
+        let bulk = self.acked - self.small_acked;
 
         if let Some(service) = self.service.get() {
+            // A sibling can be carrying a call while the stream path
+            // is idle. Only refresh this hint on actual DATAGRAM use
+            // with at least a packet's worth of acknowledged traffic.
+            if self.datagrams.load(Relaxed) && self.acked >= self.mtu {
+                // The ordered lane is marked at attach. Its handshake
+                // and MTU probes have no application data.
+                let ordered = self.feedback.get().and_then(|f| f.ordered_payload.as_ref());
+                if ordered.is_none_or(|total| {
+                    let sent = total.load(Relaxed);
+                    sent != std::mem::replace(&mut self.last_payload, sent)
+                }) {
+                    *service.realtime.lock() = Some(now);
+                }
+            }
             // Low demand on an interactive stream says nothing about
             // the rate available to another connection on this route.
-            let bulk = self.acked - self.small_acked;
             if active && bulk >= 4 * self.mtu && !self.datagrams.load(Relaxed) {
                 *service.narrow.lock() = (rate < SHARED_QUEUE_RATE).then_some(now);
             }
@@ -895,7 +1622,17 @@ impl Window {
             }
         }
         let previous_rate = self.delivered_rate;
-        self.delivered_rate = (previous_rate * 0.98).max(rate);
+        // A download can keep ACKs flowing for many rounds without
+        // testing the upstream pipe. Do not shrink the receiver-aware
+        // burst allowance on receipts alone. A busy round, loss or a
+        // genuine idle restart still updates the estimate.
+        if active
+            || self.lost != 0
+            || bulk >= 4 * self.mtu
+            || self.feedback.get().is_none_or(|f| f.queue_packets == 0)
+        {
+            self.delivered_rate = (previous_rate * 0.98).max(rate);
+        }
         // Even an uncongested packet train occupies part of the RTT.
         // Keep room for up to four packets of serialization after
         // delivery is established. Revoke it on persistent loss.
@@ -905,9 +1642,53 @@ impl Window {
         } else {
             0.
         };
+        // On a fast WebTransport uplink leave less work in the gateway
+        // queue. With traffic in both directions allow for ACKs waiting
+        // behind returning data. Never increase the goal on loss alone.
+        let short = self.min_rtt <= crate::path::SHORT_RTT;
+        let gateway = self.feedback.get().filter(|f| f.queue_packets > 0);
+        let downloading = gateway.is_some_and(|f| f.downloading.load(Relaxed));
+        let short_gateway = short && gateway.is_some();
+        let medium = !short && self.min_rtt <= crate::path::MEASURE_INTERVAL && gateway.is_some();
+        // On a slow shared uplink, a burst of file packets can displace
+        // the datagrams already arriving between ACKs. Budget roughly one
+        // packet of serialization while both lanes are in use.
+        let shared_upload = short_gateway
+            && narrow
+            && self.cwnd <= 32 * self.mtu
+            && self.delivered_rate > 0.
+            && self.service.get().is_some_and(|s| s.narrow_realtime(now));
+        let ceiling = if shared_upload {
+            (mtu / self.delivered_rate).clamp(0.0008, 0.0015)
+        } else if medium && self.delivered_rate > SHARED_QUEUE_RATE {
+            // One returning bulk flight can also delay the upload ACKs.
+            // Reserve extra time only during a measured, loss-free download.
+            if downloading
+                && self.lost + self.loss_missing == 0
+                && self.loss_fraction < 0.01
+                && gateway.is_some_and(|f| f.download_rate.load(Relaxed) as f64 > SHARED_QUEUE_RATE)
+            {
+                (base / 6.).min(0.004)
+            } else {
+                (base / 12.).clamp(0.0015, 0.003)
+            }
+        } else if short_gateway && self.delivered_rate > SHARED_QUEUE_RATE {
+            if self.small_upload_flight() {
+                // Permit part of a feedback interval for ACK dispatch.
+                // A longer loaded RTT must not keep increasing this budget.
+                0.0012 + (base / 2.).min(0.0012)
+            } else if downloading {
+                // Allow one MAX_DATA renewal and dispatch jitter.
+                (base / 7. + 0.00073).max(0.00102)
+            } else {
+                (base * 0.08).max(0.00075)
+            }
+        } else {
+            (base * 0.20).clamp(0.0012, 0.010)
+        };
         let goal = (0.003 + base * (0.012 + blend * 0.032 * filter))
             .max(serialization)
-            .min((base * 0.20).clamp(0.0012, 0.010))
+            .min(ceiling)
             * (1. - 0.6 * pressure);
         // A new burst of drops together with a rising mean delay can
         // precede a standing queue by a round. Drain once on that edge.
@@ -930,7 +1711,16 @@ impl Window {
             && self.loss_fraction < 0.01
             && queue < self.variation.as_secs_f64();
         let probe_limit = if variable {
-            self.train.rate * (base + self.variation.as_secs_f64()) * 0.9
+            // A slow admission response can inflate the initial RTT
+            // variation. On a narrow duplex path, the train has already
+            // paid for almost a whole flight at the current base.
+            let extra = self.variation.as_secs_f64();
+            let extra = if narrow && downloading {
+                extra.min(goal)
+            } else {
+                extra
+            };
+            self.train.rate * (base + extra) * 0.9
         } else {
             self.train.rate * base * 0.55
         };
@@ -957,11 +1747,15 @@ impl Window {
             && !discovery
             && self.lost == 0
             && self.cwnd <= 10 * self.mtu
+            // A competing stream can keep the queue above target even
+            // at ten packets. Retain the measured service in that case,
+            // but allow discovery again if the RTT has doubled.
+            && (!shared_upload || queue >= base)
             && queue > goal
             && now.saturating_duration_since(self.last_cut) > Duration::from_secs(1)
         {
-            self.current_low = self.mean;
-            self.previous_low = Duration::MAX;
+            self.low.current_low = self.mean;
+            self.low.previous_low = Duration::MAX;
             self.startup = true;
             self.clear_history();
             self.last_cut = now;
@@ -978,7 +1772,51 @@ impl Window {
             && self.loss_fraction < 0.02
             && self.cwnd < 32 * self.mtu
             && self.peak.max(self.acked) * 2 >= self.cwnd;
-        let mut next = if interactive && !severe {
+        // A solo upload can keep measuring its own low pacer after the
+        // link speeds up. Probe only when a busy flight actually beats
+        // the recent peak. A drained queue alone is common on slow links.
+        let rising_upload = narrow
+            && !self.startup
+            && !downloading
+            && !severe
+            && self.base > crate::path::MEASURE_INTERVAL
+            && self.clear_rounds >= 2
+            && previous_rate > 0.
+            && rate > previous_rate * 1.05
+            && self.lost == 0
+            && self.loss_fraction < 0.01
+            && mean_delay < goal * 0.4
+            && queue < goal * 0.25
+            && bulk >= 16 * self.mtu
+            && rate * base >= w * 0.75
+            && self
+                .feedback
+                .get()
+                .is_some_and(|f| f.pending.load(Relaxed) >= self.cwnd);
+        // A receiver cap or an abrupt capacity drop can keep the peak
+        // below the normal busy threshold. A full ACK sample, a deep
+        // queue and heavy loss together disprove the old delivery floor.
+        // A flight can have enough outcomes even if most were losses.
+        // Keep the same minimum delivery sample as severe recovery.
+        let collapse = self.long_gateway_path()
+            && self.acked >= 8 * self.mtu
+            && self.acked + self.lost >= 48 * self.mtu
+            && self.lost * 3 > self.acked
+            && rate * base < w * 0.5
+            && queue > goal * 1.75;
+        let mut next = if collapse
+            || (active
+                && severe
+                && self.lost > self.acked
+                && self.acked >= 8 * self.mtu
+                && queue > goal)
+        {
+            self.startup = false;
+            self.delivered_rate = self.delivered_rate.min(rate * 1.25);
+            (rate * (base + goal) * 1.15).clamp(w * 0.35, w * 0.8)
+        } else if rising_upload {
+            w * 1.4
+        } else if interactive && !severe {
             (w * 1.2).min(32. * mtu)
         } else if !active {
             // A backlog of complete stripes may outlive a burst of
@@ -1019,13 +1857,7 @@ impl Window {
         } else if severe || queue > goal * 1.75 || (queue > goal && self.loss_fraction > 0.18) {
             self.startup = false;
             let drain = ((base + goal * 0.6) / rtt.max(1e-6)).clamp(0.6, 0.96);
-            if severe && self.lost > self.acked && self.acked >= 8 * self.mtu && queue > goal {
-                // Most of a full flight was lost *and* the bottleneck
-                // is still queued. The old service peak is no longer a
-                // floor. Let the surviving delivery rate bound the drain.
-                self.delivered_rate = self.delivered_rate.min(rate * 1.25);
-                (rate * (base + goal) * 1.15).clamp(w * 0.35, w * 0.8)
-            } else if severe {
+            if severe {
                 w * drain.min(0.8)
             } else {
                 let cap = if stable { 0.94 } else { 0.99 };
@@ -1089,7 +1921,11 @@ impl Window {
                 w + self.acked.min(self.cwnd) as f64 / 3.
             } else if paced {
                 self.clear_rounds = 0;
-                w * if queue < goal * 0.25 { 1.3 } else { 1.18 }
+                if narrow && self.base > crate::path::MEASURE_INTERVAL && w >= floor * 0.85 {
+                    w + (service * goal).max(mtu).min(w * 0.10)
+                } else {
+                    w * if queue < goal * 0.25 { 1.3 } else { 1.18 }
+                }
             } else if underestimated {
                 self.clear_rounds = 0;
                 w * 1.10
@@ -1112,10 +1948,221 @@ impl Window {
                 w + (w * step).max(mtu) * margin
             }
         };
+        // Returning data can skew the mean. Probe only as long as recent
+        // ACKs still reach the lower delay goal and a full flight is busy.
+        if active
+            && !severe
+            && bulk >= self.mtu
+            && self.cwnd <= (3 * crate::wire::BLOCK) as u64
+            && queue < base
+            && low_delay < goal
+            && self.fresh_train(now)
+            && self.can_probe_short_duplex(now)
+        {
+            let mut probe = w + (bulk as f64 * 0.5).min(w * 0.5);
+            // A pause in the download can release a whole batch of ACKs.
+            // Once a full record fits, bound this extra probe by measured
+            // delivery at the propagation floor plus the queue budget.
+            // Keep a one-packet step to discover spare capacity.
+            if self.cwnd >= crate::wire::BLOCK as u64 && self.delivered_rate > SHARED_QUEUE_RATE {
+                let pipe = self.delivered_rate * (self.min_rtt.as_secs_f64() + goal);
+                probe = probe.min(pipe.max(w + mtu));
+            }
+            next = next.max(probe);
+        }
+        // During a full bidirectional flight ACKs can wait for a renewal.
+        // Allow a small window to recover to one full record before
+        // preventing this slack from growing the queue.
+        if next > w
+            && self.min_rtt >= crate::path::SUB_MS_RTT
+            && self.base <= crate::path::VERY_SHORT_RTT
+            && self.cwnd >= crate::wire::BLOCK as u64
+            && downloading
+            && self.delivered_rate > SHARED_QUEUE_RATE
+            && active
+            && queue > crate::path::FLOOR_MARGIN.as_secs_f64()
+        {
+            next = w;
+        }
+        // Returning data or a short gateway packet train can delay ACKs
+        // while the peer is receiving at the full rate. Do not repeatedly
+        // drain below demonstrated delivery for one feedback interval.
+        // This can only retain credit, never grow it or mask loss.
+        if next < w
+            && self.lost == 0
+            && self.loss_fraction < 0.01
+            && !severe
+            && active
+            && bulk >= 16 * self.mtu
+            && self.delivered_rate > SHARED_QUEUE_RATE
+            && (downloading || short_gateway)
+        {
+            let mut retained_rate = self.delivered_rate;
+            let remote = self
+                .feedback
+                .get()
+                .map_or(0., |f| f.receiver.load(Relaxed) as f64);
+            let allowance = if (short || (medium && remote > 0.))
+                && downloading
+                && self.min_rtt > crate::net::ACK_DELAY
+            {
+                // A burst of ACKs can overstate delivery. When a queue
+                // persists on a stable path, limit only the extra credit
+                // retained for late ACKs. Never grow from a peer report.
+                if queue > goal
+                    && base <= self.min_rtt.as_secs_f64() + goal
+                    && remote > SHARED_QUEUE_RATE
+                {
+                    retained_rate = retained_rate.min(remote * 1.125);
+                }
+                // A returning bulk flight can delay the upload ACKs beyond
+                // one renewal when the RTT exceeds the ACK interval.
+                goal * 1.5
+            } else if short {
+                goal * 1.25
+            } else {
+                (base * 0.25).clamp(crate::net::ACK_DELAY.as_secs_f64(), 0.020)
+            };
+            if queue <= allowance {
+                next = next.max(w.min(retained_rate * rtt));
+            } else if queue < (base * 0.5).min(0.020) {
+                // The first cut already drained to a full delivered flight.
+                // Don't cut below it while reverse ACKs are still queued.
+                next = next.max(w.min(retained_rate * (base + goal * 0.5)));
+            }
+        }
+        // An isolated fast ACK can hide a standing upload queue.
+        // An ACK batch released when downloads finish can also look
+        // like a speed increase. Keep a measured flight on narrow
+        // uplinks and let a clear round probe above it in small steps.
+        if (downloading || (narrow && !self.startup && self.fresh_train(now)))
+            && self.min_rtt > crate::path::MEASURE_INTERVAL
+            && active
+            && bulk >= 32 * self.mtu
+            && self.lost == 0
+            && self.loss_fraction < 0.01
+            && let Some(f) = self.feedback.get()
+        {
+            let received = f.receiver.load(Relaxed) as f64;
+            let delivered = self.delivered_rate.max(received);
+            let cap = delivered * (base + goal);
+            if self.startup {
+                if narrow
+                    && self.train.observations >= 3
+                    && received.min(self.delivered_rate) * base >= w * 0.75
+                    && w >= cap
+                    && mean_delay >= goal / 2.
+                {
+                    // Both ends measured a full flight. Stop adding credit
+                    // on every ACK while the return queue is catching up.
+                    self.startup = false;
+                    next = next.min(cap);
+                }
+            } else if !downloading {
+                if received > 0. && self.train.observations >= 2 {
+                    next = next.min((w * 1.06).max(cap));
+                }
+            } else if mean_delay > goal && cap < w {
+                next = next.min(cap.max(w * 0.9));
+            } else if narrow && self.socket_rate != 0 && w >= self.train.rate * base {
+                next = next.min(cap.max(w));
+            } else if delivered < SHARED_QUEUE_RATE
+                && received > 0.
+                && self.train.observations >= 2
+                && self.train.rate < 1.5 * SHARED_QUEUE_RATE
+            {
+                // A compressed ACK can lift the train above the wire clock.
+                // A whole flight reaching the peer still bounds the next jump.
+                next = next.min(w.max(delivered * (base + goal * 0.5) + 2. * mtu));
+            }
+            // A busy download delays upload ACKs even on an empty uplink.
+            // Preserve at most one independently confirmed flight. Only
+            // probe a small step after both delivery clocks catch up.
+            if downloading
+                && narrow
+                && !self.startup
+                && trained
+                && !severe
+                && self.loss_missing == 0
+                && received > 0.
+                && self.acked >= self.cwnd / 2
+                && f.pending.load(Relaxed) >= self.cwnd
+                && queue <= goal * 3.
+                && mean_delay <= goal * 4.
+            {
+                let service = self
+                    .train
+                    .rate
+                    .min(self.delivered_rate)
+                    .min(received * 1.10);
+                next = next.max(w.min(service * (base + goal)));
+                if queue < goal
+                    && self.acked >= self.cwnd * 3 / 4
+                    && received.min(self.delivered_rate) * base >= w * 0.80
+                {
+                    next = next.max((w * 1.0625).min(self.train.rate * base));
+                }
+            }
+        }
+        // After startup, leave room to probe beyond delivered service in
+        // small steps. A returning burst may retain a proven flight only.
+        if downloading
+            && !self.startup
+            && active
+            && self.lost == 0
+            && self.delivered_rate > 0.
+            && self.medium_train(now)
+        {
+            let pipe = self.delivered_rate * (self.min_rtt.as_secs_f64() + goal);
+            // Both clocks have to support a faster probe. Stay within a
+            // single delivered flight if upload ACKs arrive in a burst.
+            if self.delivered_rate.min(self.train.rate) > SHARED_QUEUE_RATE
+                && self.loss_fraction < 0.01
+                && self.acked >= self.cwnd * 3 / 4
+                && queue < goal * 0.60
+                && mean_delay < goal
+                && bulk >= 32 * self.mtu
+                && !severe
+            {
+                next = next.max((w * 1.16).min(pipe));
+            } else if narrow || self.train.near_capacity(self.cwnd, self.min_rtt) {
+                next = next.min(pipe.max(w + (w * 0.04).max(mtu)));
+            }
+            if self.loss_fraction < 0.01
+                && mean_delay < goal * 2.5
+                && self.train.rate > self.delivered_rate
+                && self.acked >= self.cwnd / 2
+            {
+                next = next.max(pipe.min(w));
+            }
+        }
+        // A delayed ACK can end discovery before the upload fills a
+        // confirmed packet train. Without a competing download, wait
+        // for a clear round before using the same bounded probe.
+        if (downloading || (!self.startup && queue < goal * 0.5 && mean_delay < goal))
+            && active
+            && self.medium_train(now)
+            && self.lost + self.loss_missing == 0
+            && self.loss_fraction < 0.01
+            && !severe
+            && self.train.observations >= 2
+            && self.train.rate > SHARED_QUEUE_RATE
+            && self.acked >= self.cwnd / 2
+            && bulk >= 8 * self.mtu
+            && queue <= goal
+            && mean_delay <= goal * 1.5
+            && self
+                .feedback
+                .get()
+                .is_some_and(|f| f.pending.load(Relaxed) >= self.cwnd)
+        {
+            let pipe = self.train.rate * self.min_rtt.as_secs_f64();
+            next = next.max((w * 1.5).min(pipe * 0.75));
+        }
         // The transport pacer groups at least ten packets. On a small
         // pipe, release shorter runs to it when real delivery samples
         // show that a single burst can occupy much of a flight.
-        let pace = if self.feedback.get().is_some() {
+        let pace = if let Some(feedback) = self.feedback.get() {
             let spread = self.base.saturating_sub(self.min_rtt);
             // Loss can fragment the first train before we can measure
             // packet spacing. A delivered ACK batch and several losses
@@ -1123,7 +2170,44 @@ impl Window {
             let fragmented = self.acked >= 6 * self.mtu
                 && self.lost >= 3 * self.mtu
                 && spread >= crate::net::ACK_DELAY / 2;
-            if !self.datagrams.load(Relaxed)
+            let peer = feedback.receiver.load(Relaxed) as f64;
+            if (downloading || mean_delay >= goal)
+                && self.min_rtt > crate::path::MEASURE_INTERVAL
+                && !self.startup
+                && !self.datagrams.load(Relaxed)
+                && feedback.queue_packets != 0
+                && self.lost == 0
+                && self.loss_fraction < 0.01
+                && active
+                && bulk >= 32 * self.mtu
+                && self.train.observations >= 2
+                && self.delivered_rate.min(peer) >= mtu * 1000.
+                && self.delivered_rate.max(peer) < SHARED_QUEUE_RATE
+            {
+                // Individual packets serialize faster than one timer tick,
+                // but a ten-packet burst can hold up a flight of download
+                // ACKs. Spread short records using both delivery clocks.
+                // When both ends keep up with a full flight, the record
+                // clock can end up measuring its own rate. Probe by at
+                // most one sixteenth while the queue remains shallow.
+                let gain = if downloading
+                    && queue < goal / 3.
+                    && mean_delay < goal
+                    && self.fresh_train(now)
+                    && self.train.rate * base >= w * 1.125
+                    && self.acked >= self.cwnd * 3 / 4
+                    && self.delivered_rate.min(peer) * base >= w * 0.8
+                    && feedback.pending.load(Relaxed) >= self.cwnd
+                {
+                    next = next.max(w * 1.0625);
+                    1.10
+                } else if mean_delay >= goal / 2. {
+                    1.
+                } else {
+                    1.03
+                };
+                (self.delivered_rate.max(peer) * gain) as u64
+            } else if !self.datagrams.load(Relaxed)
                 && (self.train.observations >= 2 || fragmented)
                 && self.train.rate < 1_500_000.
                 && spread > Duration::from_millis(3)
@@ -1170,18 +2254,121 @@ impl Window {
         let emit = self.cwnd as f64 * 1.25 / rtt.max(0.001);
         self.socket_rate = if !self.datagrams.load(Relaxed)
             && !self.startup
-            && self.acked - self.small_acked >= 4 * self.mtu
+            && bulk >= 4 * self.mtu
             && self.train.observations >= 2
             && self.train.rate < SHARED_QUEUE_RATE
             && emit < SHARED_QUEUE_RATE
             && base > 0.02
         {
-            // The receiver can limit burstiness, never grant bytes.
-            // Leave room for losses and discovery when delay is low.
-            let measured = self.feedback.get().map_or(0, |f| f.peer_rate.recent(now));
+            // WebTransport uplinks lack receiver-side UDP byte counters.
+            // Once pacing spreads the packets, the ACK train can expire
+            // even on a busy path. A full round of ACKs still measures
+            // service, provided it agrees with recent delivery. Limit
+            // the burst during probing without granting any window.
+            let measured = self.feedback.get().map_or(0, |f| {
+                if f.queue_packets == 0 {
+                    f.peer_rate.recent(now).unwrap_or_default()
+                } else if now.saturating_duration_since(self.train.sampled)
+                    < crate::path::startup::RATE_TTL
+                {
+                    self.train.rate as u64
+                } else {
+                    0
+                }
+            });
             // Above one MTU per millisecond, the runtime timer cannot
             // resolve individual packets. Let the native pacer batch them.
-            if measured == 0 || measured >= self.mtu * 1000 {
+            // On a narrow duplex path, bursts of data and ACKs share
+            // a packet-limited queue. Leave room for return ACKs and
+            // drain on loss without restricting the next solo upload.
+            let duplex = self
+                .feedback
+                .get()
+                .is_some_and(|f| f.downloading.load(Relaxed));
+            // A busy upload can measure the socket timer itself. Once
+            // a fresh train crosses one packet per millisecond and two
+            // clear rounds almost keep up, leave pacing to QUIC again.
+            let recovered = self.clear_rounds >= 2
+                && ((measured >= self.mtu * 1000 && rate >= mtu * 750.)
+                    || (self.calibration_released
+                        && !duplex
+                        && self.mean <= self.min_rtt + Duration::from_millis(2)
+                        && self.acked >= self.cwnd / 2
+                        && self
+                            .feedback
+                            .get()
+                            .and_then(|f| f.dispersion.get())
+                            .is_some_and(|&(until, _)| now < until)));
+            // A simultaneous download can stretch a single ACK train
+            // far below both delivery clocks. Do not pace a busy socket
+            // below a packet per timer tick on that evidence alone.
+            let delivered = duplex
+                && self.min_rtt > crate::path::MEASURE_INTERVAL
+                && rate.min(self.delivered_rate) >= mtu * 1000.
+                && self
+                    .feedback
+                    .get()
+                    .is_some_and(|f| f.receiver.load(Relaxed) >= self.mtu * 1000);
+            // A sustained socket clock can prevent another packet train
+            // from forming after a route recovers. Give QUIC one round
+            // to measure the path, without granting any extra window.
+            let paced = duplex
+                && narrow
+                && measured == 0
+                && self.socket_rate != 0
+                && self.clear_rounds >= 2
+                && queue < goal * 0.5
+                && self.acked >= self.cwnd * 3 / 4
+                && self.feedback.get().is_some_and(|f| {
+                    f.pending.load(Relaxed) >= self.cwnd
+                        && rate.min(f.receiver.load(Relaxed) as f64)
+                            >= self.socket_rate as f64 * 0.8
+                });
+            if active
+                && self.lost == 0
+                && self.loss_fraction < 0.01
+                && (recovered || delivered || paced)
+            {
+                0
+            } else if narrow
+                && active
+                && !rising_upload
+                && (duplex || bulk >= 12 * self.mtu)
+                && self.delivered_rate < mtu * 1000.
+                && rate > self.delivered_rate * 0.65
+            {
+                let gain = match (duplex, self.lost > 0 || queue > goal) {
+                    // Download data can briefly stretch the upload ACKs.
+                    // If a fresh train still has headroom, keep the delivered
+                    // rate for this round. Loss always takes precedence.
+                    (true, true)
+                        if self.lost == 0
+                            && self.loss_fraction < 0.01
+                            && self.min_rtt > crate::path::MEASURE_INTERVAL
+                            && measured as f64 >= self.delivered_rate * 1.25 =>
+                    {
+                        1.
+                    }
+                    (true, true) => 0.92,
+                    // A fresh train can lift a sender-paced estimate
+                    // before we have a complete receipt from the peer.
+                    (true, false)
+                        if queue < goal / 2.
+                            && self.min_rtt > crate::path::MEASURE_INTERVAL
+                            && self.loss_fraction < 0.01
+                            && (measured as f64 >= self.delivered_rate
+                                || self.feedback.get().is_some_and(|f| {
+                                    f.receiver.load(Relaxed) as f64 >= self.delivered_rate * 0.9
+                                })) =>
+                    {
+                        (measured as f64 / self.delivered_rate).clamp(1.08, 1.16)
+                    }
+                    (true, false) => 1.02,
+                    (false, true) => 1.01,
+                    (false, false) => 1.08,
+                };
+                emit.min(self.delivered_rate * gain) as u64
+            } else if measured == 0 || measured >= self.mtu * 1000 {
                 0
             } else if queue > goal {
                 emit.min(measured as f64 / (1. - self.loss_fraction.min(0.20))) as u64
@@ -1207,13 +2394,58 @@ impl Window {
 
 impl Controller for Window {
     fn on_sent(&mut self, now: Instant, bytes: u64, _number: u64) {
-        crate::net::egress::arm(self.socket_rate, bytes >= self.mtu / 2);
+        crate::net::egress::arm(
+            self.socket_rate,
+            bytes >= self.mtu / 2,
+            self.socket_rate != 0 && self.long_gateway_path(),
+            // Once a full record can arrive within an ACK interval,
+            // a synchronous kernel send can stall the next record.
+            cfg!(target_os = "linux")
+                && self.min_rtt <= crate::path::VERY_SHORT_RTT
+                && self.mean < crate::net::ACK_DELAY
+                && self.delivered_rate * crate::net::ACK_DELAY.as_secs_f64()
+                    >= crate::wire::BLOCK as f64,
+        );
+        // A quiet stream may retain a full window from a much faster
+        // uplink. Revalidate it when resuming beside real-time traffic
+        // on the same authenticated route, including the first upload.
+        if bytes >= self.mtu / 2
+            && self.min_rtt > crate::path::MEASURE_INTERVAL
+            && self.min_rtt != Duration::MAX
+            && self
+                .feedback
+                .get()
+                .is_some_and(|f| f.queue_packets != 0 && f.pending.load(Relaxed) >= 8192)
+            && !self.datagrams.load(Relaxed)
+        {
+            let idle = 3 * self.min_rtt;
+            if now.saturating_duration_since(self.last_upload) >= idle {
+                let busy = self.service.get().is_some_and(|s| {
+                    s.realtime
+                        .lock()
+                        .is_some_and(|at| now.saturating_duration_since(at) <= idle)
+                });
+                // The first upload may have no usable packet train.
+                // A concurrent slow download still needs prompt ACKs.
+                let sharing = self.feedback.get().is_some_and(|f| {
+                    f.downloading.load(Relaxed)
+                        && (1..SHARED_QUEUE_RATE as u64).contains(&f.download_rate.load(Relaxed))
+                });
+                self.resume_window = (busy
+                    || (self.startup && (sharing || self.narrow_opening(now))))
+                .then_some(crate::wire::BLOCK as u64);
+            }
+            self.last_upload = now;
+        }
         // Keep the normal initial window for the handshake and idle
         // traffic. Only an actual burst can spend this credit.
         if self.burst_packets >= 4
             || !self.startup
             || self.cwnd > 16 * self.mtu
-            || bytes < self.mtu / 2
+            // A larger discovered MTU does not change the size or
+            // cadence of application datagrams. Use half of QUIC's
+            // minimum packet size for them, even on jumbo paths.
+            || bytes < 600
             || self.base == Duration::MAX
         {
             return;
@@ -1225,7 +2457,7 @@ impl Controller for Window {
         // application is idle. Do not consume the first real burst on them.
         let datagram = self.datagrams.load(Relaxed);
         let pending = self.feedback.get().map(|q| q.pending.load(Relaxed));
-        if !datagram && pending.is_some_and(|n| n < 8192) {
+        if !datagram && (bytes < self.mtu / 2 || pending.is_some_and(|n| n < 8192)) {
             return;
         }
         if now.saturating_duration_since(self.burst_start) > Duration::from_millis(16) {
@@ -1235,7 +2467,18 @@ impl Controller for Window {
         // Quinn may report one whole UDP segmentation batch in one
         // callback. Count the full-sized datagrams in the batch rather
         // than waiting for four system calls on a fast sender.
-        self.burst_packets = (self.burst_packets + (bytes / self.mtu).clamp(1, 4) as u8).min(4);
+        // On a long WebTransport path an initial batch can be split
+        // across pacing intervals. A full packet and eight MTUs already
+        // assigned to this stream path establish the same demand.
+        if !datagram
+            && bytes >= self.mtu
+            && self.long_gateway_path()
+            && pending.is_some_and(|n| n >= 8 * self.mtu)
+        {
+            self.burst_packets = 4;
+        } else {
+            self.burst_packets = (self.burst_packets + (bytes / self.mtu).clamp(1, 4) as u8).min(4);
+        }
         if self.burst_packets == 4
             && self.lost == 0
             && (self.loss_missing == 0
@@ -1259,17 +2502,23 @@ impl Controller for Window {
             // Bound this first flight by demand, time and packet count.
             let quiet =
                 self.variation < self.base / 8 && self.latest <= self.base + crate::net::ACK_DELAY;
-            // A late handshake ACK should limit a stream's initial
-            // allowance without keeping it at the handshake window.
-            let delayed = !datagram
-                && self.variation < self.base / 4
-                && self.latest <= self.base + 2 * crate::net::ACK_DELAY;
+            // The opening ACK can still dominate the variation estimate.
+            // Keep the smaller probe available to an on-time datagram
+            // burst. Only reliable streams may use a second ACK interval.
+            let allowance = if datagram {
+                crate::net::ACK_DELAY
+            } else {
+                2 * crate::net::ACK_DELAY
+            };
+            let delayed = self.variation < self.base / 4 && self.latest <= self.base + allowance;
             if (quiet || delayed) && credit.is_none() {
                 let rate = if datagram {
                     let span = now
                         .saturating_duration_since(self.burst_start)
                         .max(Duration::from_micros(100));
-                    (4. * self.mtu as f64 / span.as_secs_f64()).min(1_600_000.)
+                    // Bound demand by the observed send size. A batch
+                    // can represent more than one UDP packet.
+                    (4. * bytes.min(self.mtu) as f64 / span.as_secs_f64()).min(1_600_000.)
                 } else if pending.is_some() {
                     // Only a backlogged authenticated stream can use this
                     // cold probe. The first packets still leave at the
@@ -1277,10 +2526,25 @@ impl Controller for Window {
                     // Limit the initial flight if the handshake shows
                     // substantial serialization or ACK delay.
                     let spread = self.base.saturating_sub(self.min_rtt);
-                    // An ACK just past the delayed-ACK timer does not
-                    // imply that usable service suddenly halved. Bound the
-                    // first flight continuously as serialization grows.
-                    initial_rate(self.mtu, spread)
+                    // A late control ACK alone says little about the path.
+                    // When both the recent floor and the latest sample
+                    // stay above the minimum, keep the smaller first flight.
+                    let prompt = !self.medium_upload()
+                        || self.latest.min(self.base) <= self.min_rtt + self.min_rtt / 10;
+                    let cold = initial_rate(
+                        self.mtu,
+                        spread,
+                        quiet && prompt && self.long_gateway_path(),
+                    );
+                    if (self.medium_train(now) || self.narrow_opening(now))
+                        && self.train.rate < SHARED_QUEUE_RATE
+                    {
+                        cold.min(
+                            self.train.rate * self.min_rtt.as_secs_f64() / self.base.as_secs_f64(),
+                        )
+                    } else {
+                        cold
+                    }
                 } else {
                     0.
                 };
@@ -1290,10 +2554,29 @@ impl Controller for Window {
                 // initial window until the first data ACKs arrive.
                 let packets = if quiet && self.loss_missing == 0 {
                     96
+                } else if datagram
+                    && self.min_rtt > crate::path::MEASURE_INTERVAL
+                    && self.min_rtt != Duration::MAX
+                    && self.latest <= self.base + Duration::from_millis(2)
+                    && self
+                        .feedback
+                        .get()
+                        .is_some_and(|f| f.ordered_payload.is_some())
+                {
+                    // A full round on the ordered lane can be waiting on
+                    // a single missing stripe. If the admission jitter has
+                    // cleared, allow at most twice the delayed opening.
+                    32
                 } else {
                     16
                 };
                 self.probe_bytes = allowance.min(packets * self.mtu).saturating_sub(self.cwnd);
+                if self.probe_bytes > 0
+                    && self.medium_upload()
+                    && !service.claim_opening(now, self.base)
+                {
+                    self.probe_bytes = 0;
+                }
                 self.cwnd += self.probe_bytes;
             }
             self.publish();
@@ -1349,6 +2632,27 @@ impl Controller for Window {
             feed.acknowledged.fetch_add(self.batch, Relaxed);
         }
         let previous = self.cwnd;
+        if let Some(limit) = self.resume_window
+            && self.batch > 0
+        {
+            // Grow only on fresh, timely ACKs. If the smoothed history
+            // confirms the delay, drain in proportion to the excess.
+            // This limit never grants additional congestion credit.
+            let timely = self.base + crate::net::ACK_DELAY;
+            let block = crate::wire::BLOCK as u64;
+            if self.ack_min <= timely {
+                let mut next = limit.saturating_add(self.batch);
+                if self.startup && self.narrow_opening(now) {
+                    let pipe = (self.train.rate * self.min_rtt.as_secs_f64()) as u64;
+                    next = next.min(pipe.max(limit.saturating_add(self.batch / 32)));
+                }
+                self.resume_window = (self.startup || next <= self.cwnd + block).then_some(next);
+            } else if self.latest > timely {
+                let extra = (self.latest - timely).as_secs_f64();
+                let drain = self.batch as f64 * (extra / self.base.as_secs_f64()).min(0.5);
+                self.resume_window = Some(limit.saturating_sub(drain as u64).max(block));
+            }
+        }
         self.startup_ack(now, in_flight);
         self.peak = self.peak.max(in_flight);
         if self.acked > 0
@@ -1396,7 +2700,52 @@ impl Controller for Window {
         self.cwnd = self.cwnd.max(4 * self.mtu);
     }
     fn window(&self) -> u64 {
-        self.cwnd
+        let Some(f) = self.feedback.get().filter(|f| f.queue_packets > 0) else {
+            return self.cwnd;
+        };
+        let mut window = self.cwnd.min(self.resume_window.unwrap_or(u64::MAX));
+        // Leave room for a paced stripe. A faster delivered flight
+        // invalidates the estimate before its time limit.
+        if let Some((_, cap)) = self.calibrated_flight() {
+            window = window.min(cap);
+        }
+        // A wire flight includes the propagation pipe and the burst the
+        // receiver must process. Reserve at least a quarter of its queue
+        // for ACKs and retransmissions. Two senders can refill it in one
+        // turn on very short routes, or within one ACK interval during a
+        // download. Leave a larger burst for submillisecond duplex paths.
+        let downloading = f.downloading.load(Relaxed);
+        let divisor = if self.min_rtt < crate::path::SUB_MS_RTT && downloading {
+            6
+        } else if self.min_rtt <= crate::path::VERY_SHORT_RTT
+            || (downloading && self.min_rtt <= crate::net::ACK_DELAY)
+        {
+            8
+        } else {
+            4
+        };
+        let burst = (u64::from(f.queue_packets) * 3 / divisor).max(4) * self.mtu;
+        if window <= burst || self.min_rtt == Duration::MAX {
+            return window;
+        }
+        let pipe = (self.delivered_rate * self.delivery_floor().as_secs_f64() * 1.25) as u64;
+        let limit = burst.saturating_add(pipe);
+        if let Some(&(until, opening)) = f.opening.get()
+            && self.last_ack < until
+        {
+            return window.min(limit).min(opening.max(burst));
+        }
+        // A full round's delivery estimate lags the ACK clock during
+        // startup. On a clean, paced upload the old estimate can cap
+        // the next flight long before it reaches the receiver's queue.
+        if self.startup
+            && self.min_rtt > crate::net::ACK_DELAY
+            && self.lost == 0
+            && self.loss_fraction < 0.01
+        {
+            return window;
+        }
+        window.min(limit)
     }
     fn initial_window(&self) -> u64 {
         10 * self.mtu
@@ -1412,6 +2761,551 @@ impl Controller for Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_busy_upload_needs_a_second_flight_to_lower_its_baseline() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1400);
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        let base = Duration::from_millis(31);
+        let short = Duration::from_millis(24);
+        w.min_rtt = base;
+        w.observe_delay(now, base);
+        w.mean = base + Duration::from_millis(1);
+        w.observe_flight(true);
+        // Multiple packets from the same poll cannot confirm one another.
+        w.min_rtt = short;
+        for _ in 0..8 {
+            w.observe_delay(now + base, short);
+        }
+        assert_eq!(w.latest, short);
+        assert_eq!(w.base, base);
+        // A genuinely shorter route is usable after a full new round.
+        w.mean = short;
+        w.observe_flight(true);
+        w.observe_delay(now + base * 2, short);
+        assert_eq!(w.base, short);
+    }
+
+    #[test]
+    fn a_solo_upload_can_catch_up_to_a_recent_train_but_not_fill_a_queue() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1400);
+        let base = Duration::from_millis(30);
+        w.min_rtt = base;
+        w.base = base;
+        w.latest = base;
+        w.cwnd = 64_000;
+        w.acked = w.cwnd;
+        w.peak = w.cwnd;
+        w.startup = false;
+        w.train.observations = 4;
+        w.train.rate = 8_000_000.;
+        w.train.sampled = now;
+        w.delivered_rate = 2_000_000.;
+        let pending = Arc::new(AtomicU64::new(w.cwnd * 2));
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    pending: pending.clone(),
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        let run = |mut x: Window, delay: u64, loss: u64| {
+            x.mean = base + Duration::from_millis(delay);
+            x.round_min = x.mean;
+            x.lost = loss;
+            x.finish_round(now + base);
+            x.cwnd
+        };
+        let bound = w.cwnd * 3 / 2;
+        assert_eq!(run(w.clone(), 0, 0), bound);
+        assert!(run(w.clone(), 4, 0) < bound);
+        assert!(run(w.clone(), 0, w.mtu) < bound);
+        let mut aged = w.clone();
+        aged.train.sampled = now - crate::path::startup::RATE_TTL;
+        assert!(run(aged, 0, 0) < bound);
+        pending.store(0, Relaxed);
+        assert!(run(w, 0, 0) < bound);
+    }
+
+    #[test]
+    fn cold_gateway_uploads_share_only_the_extra_first_flight() {
+        let now = Instant::now();
+        let mut first = Window::new(now, 1250);
+        first.base = Duration::from_millis(31);
+        first.min_rtt = first.base;
+        first.latest = first.base;
+        assert!(first.service.set(Arc::default()).is_ok());
+        assert!(
+            first
+                .feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    pending: Arc::new(AtomicU64::new(65536)),
+                    ..Default::default()
+                })
+                .is_ok()
+        );
+        let mut sibling = first.clone();
+        let mut later = first.clone();
+        let mut separate = first.clone();
+        let mut queued = first.clone();
+        queued.service = Default::default();
+        assert!(queued.service.set(Arc::default()).is_ok());
+        queued.min_rtt = Duration::from_millis(26);
+        queued.on_sent(now, 1250, 1);
+        assert_eq!(queued.cwnd, 26_350); // 850,000 bytes/s for 31 ms
+        separate.service = Default::default();
+        assert!(separate.service.set(Arc::default()).is_ok());
+        first.on_sent(now, 1250, 1);
+        assert!(first.probe_bytes > 0);
+        sibling.on_sent(now + first.base / 2, 1250, 1);
+        assert_eq!(sibling.probe_bytes, 0);
+        assert_eq!(sibling.cwnd, sibling.initial_window());
+        separate.on_sent(now, 1250, 1);
+        assert_eq!(separate.probe_bytes, first.probe_bytes);
+        later.on_sent(now + first.base, 1250, 1);
+        assert_eq!(later.probe_bytes, first.probe_bytes);
+    }
+
+    #[test]
+    fn a_short_delay_spike_cannot_raise_the_route_floor() {
+        let now = Instant::now();
+        let mut low = RttLow::new(now);
+        let previous = Duration::from_millis(100);
+        let current = Duration::from_millis(160);
+        let epoch = RttLow::long_period(previous);
+        assert_eq!(low.observe(now, previous, epoch), previous);
+        assert_eq!(low.observe(now + epoch, current, epoch), previous);
+        assert_eq!(low.observe(now + epoch * 2, current, epoch), current);
+        assert_eq!(low.observe(now + epoch * 2, previous, epoch), previous);
+        // An idle connection must not retain a sample from before the pause.
+        assert_eq!(low.observe(now + epoch * 5, current, epoch), current);
+    }
+
+    #[test]
+    fn busy_duplex_can_probe_only_with_confirmed_upload_service() {
+        let mut w = Window::new(Instant::now(), 1400);
+        w.base = Duration::from_millis(110);
+        w.min_rtt = w.base;
+        w.mean = Duration::from_millis(116);
+        w.cwnd = 1_280_000;
+        w.acked = w.cwnd;
+        w.clear_rounds = 1;
+        let receiver = Arc::new(AtomicU64::new(10_800_000));
+        let pending = Arc::new(AtomicU64::new(w.cwnd));
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    downloading: Arc::new(AtomicBool::new(true)),
+                    receiver: receiver.clone(),
+                    pending: pending.clone(),
+                    ..Default::default()
+                })
+                .is_ok()
+        );
+        // A full flight of application receipts confirms the uplink
+        // while ACKs are waiting behind a simultaneous download.
+        let next =
+            |w: &Window| w.delivery_window(1_200_000., 10_800_000., 10_800_000., 0.003, 0.006);
+        let ordinary = (w.cwnd + w.mtu) as f64;
+        assert!(next(&w) > ordinary && next(&w) <= w.cwnd as f64 * 13. / 12.);
+        pending.store(0, Relaxed);
+        assert_eq!(next(&w), ordinary);
+        pending.store(w.cwnd, Relaxed);
+        receiver.store(6_000_000, Relaxed);
+        assert_eq!(next(&w), ordinary);
+        receiver.store(10_800_000, Relaxed);
+        w.lost = w.mtu;
+        assert_eq!(next(&w), w.cwnd as f64);
+        w.lost = 0;
+        w.mean += Duration::from_millis(4);
+        assert_eq!(next(&w), ordinary);
+
+        w.base = Duration::from_millis(30);
+        w.min_rtt = w.base;
+        w.mean = Duration::from_millis(33);
+        w.cwnd = 350_000;
+        w.acked = w.cwnd;
+        let medium =
+            |w: &Window| w.delivery_window(327_000., 10_800_000., 10_800_000., 0.001, 0.003);
+        assert!(medium(&w) > (w.cwnd + w.mtu) as f64);
+        receiver.store(0, Relaxed);
+        assert_eq!(medium(&w), (w.cwnd + w.mtu) as f64);
+    }
+
+    #[test]
+    fn duplex_overhang_requires_both_ends_to_report_a_short_flight() {
+        let now = Instant::now();
+        let run = |receiver, busy| {
+            let mut w = Window::new(now, 1400);
+            w.startup = false;
+            w.min_rtt = Duration::from_millis(110);
+            w.base = w.min_rtt;
+            w.mean = Duration::from_millis(129);
+            w.round_min = w.base;
+            w.cwnd = 1_280_000;
+            w.acked = 1_100_000;
+            w.delivered_rate = 9_000_000.;
+            assert!(
+                w.feedback
+                    .set(Feedback {
+                        queue_packets: 256,
+                        downloading: Arc::new(AtomicBool::new(busy)),
+                        receiver: Arc::new(AtomicU64::new(receiver)),
+                        ..Feedback::default()
+                    })
+                    .is_ok()
+            );
+            w.finish_round(now + w.mean);
+            w.cwnd
+        };
+        // ACK compression leaves a clean minimum even as the mean rises.
+        assert_eq!(run(8_500_000, true), 1_152_000);
+        assert!(run(11_500_000, true) > 1_152_000);
+        assert!(run(8_500_000, false) > 1_152_000);
+    }
+
+    #[test]
+    fn a_loaded_duplex_flight_stops_startup_only_with_delivery_at_both_ends() {
+        let now = Instant::now();
+        let run = |peer| {
+            let mut w = Window::new(now, 1400);
+            w.base = Duration::from_millis(66);
+            w.min_rtt = w.base;
+            w.mean = w.base + Duration::from_millis(4);
+            w.round_min = w.base;
+            w.cwnd = 158_000;
+            w.acked = 144_000;
+            w.delivered_rate = 2_160_000.;
+            w.train.rate = 2_190_000.;
+            w.train.observations = 6;
+            let pace = Arc::new(AtomicU64::new(0));
+            assert!(
+                w.feedback
+                    .set(Feedback {
+                        queue_packets: 256,
+                        downloading: Arc::new(AtomicBool::new(true)),
+                        receiver: Arc::new(AtomicU64::new(peer)),
+                        pace: pace.clone(),
+                        ..Feedback::default()
+                    })
+                    .is_ok()
+            );
+            w.finish_round(now + w.mean);
+            (w.startup, w.cwnd, pace.load(Relaxed))
+        };
+        let (startup, window, rate) = run(2_100_000);
+        assert!(!startup);
+        assert!((140_000..158_000).contains(&window));
+        assert!((2_100_000..2_400_000).contains(&rate));
+        let (startup, _, rate) = run(0);
+        assert!(startup);
+        assert_eq!(rate, 0);
+    }
+
+    #[test]
+    fn paced_duplex_limits_upload_growth_only_near_measured_capacity() {
+        let now = Instant::now();
+        let run = |train, clock| {
+            let mut w = Window::new(now, 1400);
+            w.startup = false;
+            w.base = Duration::from_millis(110);
+            w.min_rtt = w.base;
+            w.mean = w.base;
+            w.round_min = w.base;
+            w.cwnd = 180_000;
+            w.acked = w.cwnd;
+            w.delivered_rate = 1_600_000.;
+            w.train.rate = train;
+            w.train.observations = 3;
+            w.socket_rate = clock;
+            assert!(
+                w.feedback
+                    .set(Feedback {
+                        queue_packets: 256,
+                        downloading: Arc::new(AtomicBool::new(true)),
+                        ..Feedback::default()
+                    })
+                    .is_ok()
+            );
+            w.finish_round(now + w.mean);
+            w.cwnd
+        };
+        let at_capacity = run(1_500_000., 1_600_000);
+        assert!(at_capacity >= 180_000);
+        assert!(at_capacity < run(2_400_000., 1_600_000));
+        assert!(at_capacity < run(1_500_000., 0));
+    }
+
+    #[test]
+    fn short_duplex_probes_use_real_upload_acks() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1400);
+        w.min_rtt = Duration::from_millis(10);
+        w.base = w.min_rtt;
+        w.cwnd = 32 * w.mtu;
+        let pending = Arc::new(AtomicU64::new(w.cwnd));
+        let download_rate = Arc::new(AtomicU64::new(40_000_000));
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    downloading: Arc::new(AtomicBool::new(true)),
+                    download_rate: download_rate.clone(),
+                    pending: pending.clone(),
+                    ..Default::default()
+                })
+                .is_ok()
+        );
+
+        // A slow admission can keep the pacer below the initial window.
+        // Replenish only what was acknowledged promptly.
+        let opening = |raw, bytes, lost| {
+            let mut trial = w.clone();
+            trial.ack_min = Duration::from_millis(raw);
+            trial.batch = bytes;
+            trial.lost = lost;
+            trial.startup_ack(now, 0);
+            trial.cwnd
+        };
+        assert_eq!(opening(11, 2 * w.mtu, 0), w.cwnd + 2 * w.mtu);
+        assert_eq!(opening(11, 100, 0), w.cwnd);
+        assert_eq!(opening(20, 2 * w.mtu, 0), w.cwnd);
+        assert_eq!(opening(11, 2 * w.mtu, 1), w.cwnd);
+        assert_eq!(opening(11, 22 * w.mtu, 0), crate::wire::BLOCK as u64);
+
+        // A full round with a higher mean can still drain completely.
+        w.startup = false;
+        w.acked = w.cwnd;
+        w.mean = w.min_rtt + Duration::from_millis(5);
+        w.train.observations = 3;
+        w.train.rate = 4_000_000.;
+        let after = |age, delay, lost| {
+            let mut trial = w.clone();
+            trial.round_min = w.min_rtt + Duration::from_millis(delay);
+            trial.lost = lost;
+            trial.finish_round(now + Duration::from_millis(age));
+            trial.cwnd
+        };
+        assert_eq!(after(15, 0, 0), w.cwnd * 3 / 2);
+        assert!(after(15, 5, 0) <= w.cwnd);
+        assert!(after(15, 0, w.mtu) <= w.cwnd);
+        assert!(after(500, 0, 0) <= w.cwnd);
+        pending.store(0, Relaxed);
+        assert!(after(15, 0, 0) <= w.cwnd);
+        pending.store(w.cwnd, Relaxed);
+        let mut narrow = w.clone();
+        narrow.train.rate = 1_500_000.;
+        assert!(!narrow.can_probe_short_duplex(now));
+        // A recently clear ACK cannot justify repeated half-window jumps
+        // once the existing flight covers the measured delivery rate.
+        let mut full = w.clone();
+        full.cwnd = 2 * crate::wire::BLOCK as u64;
+        full.acked = full.cwnd;
+        full.round_min = full.min_rtt;
+        full.delivered_rate = 9_000_000.;
+        pending.store(full.cwnd, Relaxed);
+        let previous = full.cwnd;
+        full.finish_round(now + Duration::from_millis(15));
+        assert_eq!(full.cwnd, previous + full.mtu);
+        pending.store(w.cwnd, Relaxed);
+        download_rate.store(1_000_000, Relaxed);
+        assert!(after(15, 0, 0) <= w.cwnd);
+    }
+
+    #[test]
+    fn duplex_queue_can_preserve_credit_but_not_grow_it_or_hide_loss() {
+        let now = Instant::now();
+        let receiver = Arc::new(AtomicU64::new(0));
+        let run = |base, acked, downloading, delay, lost, window| {
+            let mut w = Window::new(now, 1400);
+            w.startup = false;
+            w.base = Duration::from_millis(base);
+            w.min_rtt = w.base;
+            w.mean = w.base + Duration::from_millis(delay);
+            w.cwnd = window;
+            w.acked = acked;
+            w.lost = lost;
+            w.delivered_rate = 60_000_000.;
+            assert!(
+                w.feedback
+                    .set(Feedback {
+                        queue_packets: 256,
+                        downloading: Arc::new(AtomicBool::new(downloading)),
+                        receiver: receiver.clone(),
+                        ..Feedback::default()
+                    })
+                    .is_ok()
+            );
+            w.finish_round(now + w.mean);
+            w.cwnd
+        };
+        // A busy download must not turn the allowance for a delayed
+        // renewal into additional upstream growth on a short route.
+        assert!(run(2, 150_000, true, 0, 0, 150_000) > 150_000);
+        assert_eq!(run(2, 150_000, true, 1, 0, 150_000), 150_000);
+        assert!(run(5, 150_000, true, 1, 0, 150_000) > 150_000);
+
+        // One renewal can leave the ACKs almost 3 ms late on a 10 ms
+        // route. Only preserve a demonstrated flight, with no loss.
+        let short = |busy, delay, lost, window| run(10, 650_000, busy, delay, lost, window);
+        assert_eq!(short(true, 3, 0, 750_000), 750_000);
+        assert!(short(false, 3, 0, 750_000) < 750_000);
+        assert!(short(true, 3, 1_400, 750_000) < 750_000);
+        assert!(short(true, 4, 0, 750_000) < 750_000);
+        assert!(short(true, 3, 0, 800_000) < 800_000);
+        receiver.store(40_000_000, Relaxed);
+        assert!(short(true, 3, 0, 750_000) < 750_000);
+        receiver.store(100_000_000, Relaxed);
+        assert!(short(true, 3, 0, 800_000) < 800_000);
+        receiver.store(0, Relaxed);
+
+        let after = |busy, delay, lost, window| run(30, 1_700_000, busy, delay, lost, window);
+        assert_eq!(after(true, 7, 0, 2_000_000), 2_000_000);
+        assert!(after(false, 7, 0, 2_000_000) < 2_000_000);
+        assert!(after(true, 7, 1_400, 2_000_000) < 2_000_000);
+        receiver.store(60_000_000, Relaxed);
+        assert!(after(true, 7, 0, 2_000_000) < 2_000_000);
+        receiver.store(0, Relaxed);
+
+        // A larger queue must still drain. Stop repeated cuts at
+        // one delivered flight, unless delay or loss keeps growing.
+        let drained = after(true, 12, 0, 2_000_000);
+        assert!((1_800_000..2_000_000).contains(&drained));
+        assert_eq!(after(true, 12, 0, 1_800_000), 1_800_000);
+        assert!(after(false, 12, 0, 1_800_000) < 1_800_000);
+        assert!(after(true, 12, 1_400, 1_800_000) < 1_800_000);
+        assert!(after(true, 15, 0, 1_800_000) < 1_800_000);
+    }
+
+    #[test]
+    fn a_full_capped_flight_needs_to_drain_after_startup_loss() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1250);
+        w.base = Duration::from_millis(80);
+        w.min_rtt = w.base;
+        w.cwnd = 900_000;
+        w.delivered_rate = 3_000_000.;
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        assert_eq!(w.window(), w.cwnd);
+        w.acked = 240_000;
+        w.lost = 90_000;
+        w.mean = Duration::from_millis(120);
+        w.latest = w.mean;
+        w.round_min = w.mean;
+        w.peak = w.window();
+        let limited = w.peak;
+        assert!(limited * 4 < w.cwnd * 3);
+        w.finish_round(now + w.base);
+        assert!(!w.startup);
+        assert!(w.cwnd < limited);
+    }
+
+    #[test]
+    fn receiver_queue_bounds_bursts_but_not_bytes_in_transit() {
+        let mut w = Window::new(Instant::now(), 1200);
+        w.cwnd = 8 << 20;
+        w.min_rtt = Duration::ZERO;
+        assert_eq!(w.window(), w.cwnd);
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        assert_eq!(w.window(), 96 * w.mtu);
+        let downloading = w.feedback.get().unwrap().downloading.clone();
+        downloading.store(true, Relaxed);
+        assert_eq!(w.window(), 128 * w.mtu);
+        w.min_rtt = Duration::from_millis(2);
+        assert_eq!(w.window(), 96 * w.mtu);
+        w.min_rtt = crate::net::ACK_DELAY + Duration::from_micros(1);
+        assert_eq!(w.window(), w.cwnd);
+        w.startup = false;
+        assert_eq!(w.window(), 192 * w.mtu);
+        w.min_rtt = crate::net::ACK_DELAY;
+        assert_eq!(w.window(), 96 * w.mtu);
+        downloading.store(false, Relaxed);
+        assert_eq!(w.window(), 192 * w.mtu);
+        w.startup = true;
+        w.min_rtt = Duration::from_millis(40);
+        w.delivered_rate = 50_000_000.;
+        // Let a new clean upload use ACK-clocked growth. The first
+        // download and any loss still take priority over startup.
+        assert_eq!(w.window(), w.cwnd);
+        w.lost = w.mtu;
+        assert_eq!(w.window(), 192 * w.mtu + 2_500_000);
+        w.lost = 0;
+        let until = w.last_ack + w.min_rtt * 5;
+        w.feedback
+            .get()
+            .unwrap()
+            .opening
+            .set((until, 1_700_000))
+            .unwrap();
+        assert_eq!(w.window(), 1_700_000);
+        w.last_ack = until;
+        assert_eq!(w.window(), w.cwnd);
+        w.startup = false;
+        assert_eq!(w.window(), 192 * w.mtu + 2_500_000);
+        w.cwnd = 4 * w.mtu;
+        assert_eq!(w.window(), w.cwnd);
+    }
+
+    #[test]
+    fn download_receipts_do_not_drain_the_next_webtransport_upload() {
+        let start = Instant::now();
+        let mut w = Window::new(start, 1452);
+        w.startup = false;
+        w.cwnd = 2 << 20;
+        w.base = Duration::from_millis(30);
+        w.min_rtt = w.base;
+        w.delivered_rate = 60_000_000.;
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        for i in 1..=40 {
+            w.acked = 4096;
+            w.small_acked = w.acked;
+            w.mean = w.base * 2;
+            w.finish_round(start + w.base * i);
+        }
+        assert_eq!(w.window(), 2 << 20);
+        w.acked = 4096;
+        w.small_acked = w.acked;
+        w.lost = w.mtu;
+        w.mean = w.base;
+        w.finish_round(start + w.base * 41);
+        assert!(w.delivered_rate < 60_000_000.);
+        w.clear_history();
+        assert_eq!(w.window(), 192 * w.mtu);
+    }
+
     #[tokio::test]
     async fn transport_growth_wakes_a_waiting_sender_before_a_receipt() {
         let now = Instant::now();
@@ -1424,11 +3318,7 @@ mod tests {
                 .set(Feedback {
                     bytes: bytes.clone(),
                     signal: signal.clone(),
-                    pending: Arc::default(),
-                    acknowledged: Arc::default(),
-                    pace: Arc::default(),
-                    peer_rate: Arc::default(),
-                    receiver: Arc::default(),
+                    ..Feedback::default()
                 })
                 .is_ok()
         );
@@ -1468,13 +3358,8 @@ mod tests {
         assert!(
             w.feedback
                 .set(Feedback {
-                    bytes: Arc::default(),
-                    signal: Arc::default(),
                     pending: pending.clone(),
-                    acknowledged: Arc::default(),
-                    pace: Arc::default(),
-                    peer_rate: Arc::default(),
-                    receiver: Arc::default(),
+                    ..Feedback::default()
                 })
                 .is_ok()
         );
@@ -1527,13 +3412,8 @@ mod tests {
         assert!(
             w.feedback
                 .set(Feedback {
-                    bytes: Arc::default(),
-                    signal: Arc::default(),
                     pending: pending.clone(),
-                    acknowledged: Arc::default(),
-                    pace: Arc::default(),
-                    peer_rate: Arc::default(),
-                    receiver: Arc::default(),
+                    ..Feedback::default()
                 })
                 .is_ok()
         );
@@ -1561,6 +3441,182 @@ mod tests {
     }
 
     #[test]
+    fn a_gateway_train_can_only_limit_the_first_busy_flight() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1200);
+        w.min_rtt = Duration::from_millis(100);
+        w.base = w.min_rtt;
+        w.cwnd = 144_000;
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        w.observe_dispersion(now, 2_000_000);
+        assert_eq!(w.window(), w.cwnd);
+        w.observe_dispersion(now, 500_000);
+        assert_eq!(w.window(), 50_000 + 3 * w.mtu);
+        w.cwnd = 24_000;
+        assert_eq!(w.window(), w.cwnd);
+        w.cwnd = 144_000;
+        w.delivered_rate = 750_000.;
+        assert_eq!(w.window(), w.cwnd);
+        w.delivered_rate = 0.;
+        w.train.observations = 2;
+        w.train.rate = 500_000.;
+        w.train.sampled = now + Duration::from_secs(3);
+        assert!(!w.narrow_opening(w.train.sampled));
+        w.last_upload = now + Duration::from_secs(4);
+        assert!(w.narrow_opening(w.last_upload));
+        assert_eq!(w.window(), w.cwnd);
+        w.last_ack = w.last_upload;
+        w.observe_dispersion(w.last_ack, 500_000);
+        assert_eq!(w.window(), w.cwnd);
+    }
+
+    #[test]
+    fn medium_upload_retires_the_initial_estimate_only_after_clear_busy_rounds() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1200);
+        w.min_rtt = Duration::from_millis(36);
+        w.base = w.min_rtt;
+        w.previous_min = w.base;
+        w.cwnd = 55_000;
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        w.feedback.get().unwrap().pending.store(1_000_000, Relaxed);
+        w.observe_dispersion(now, 1_000_000);
+        w.delivered_rate = 950_000.;
+        w.peak = 39_600;
+        w.last_ack = now + w.base;
+        assert_eq!(w.window(), 39_600);
+        for (clear, extra_ms, acked, released) in [
+            (2, 1, 36_000, true),
+            (1, 1, 36_000, false),
+            (2, 3, 36_000, false),
+            (2, 1, 18_000, false),
+        ] {
+            let mut probe = w.clone();
+            probe.clear_rounds = clear;
+            probe.acked = acked;
+            probe.mean = w.base + Duration::from_millis(extra_ms);
+            probe.latest = probe.mean;
+            probe.round_min = probe.mean;
+            probe.finish_round(w.last_ack);
+            assert_eq!(probe.calibration_released, released);
+            if extra_ms > 2 {
+                assert!(!probe.startup);
+            }
+            probe.cwnd = 50_000;
+            probe.delivered_rate = 1_000_000.;
+            assert_eq!(probe.window(), if released { 50_000 } else { 39_600 });
+            probe.last_ack = now + Duration::from_secs(4);
+            assert_eq!(probe.window(), 50_000);
+        }
+    }
+
+    #[test]
+    fn only_a_recent_narrow_train_limits_an_idle_opening() {
+        let begin = Instant::now();
+        let base = Duration::from_millis(100);
+        let block = crate::wire::BLOCK as u64;
+        let mut w = Window::new(begin, 1200);
+        w.base = base;
+        w.min_rtt = base;
+        w.latest = base;
+        w.cwnd = 1 << 20;
+        w.train.rate = 600_000.;
+        w.train.observations = 1;
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    pending: Arc::new(AtomicU64::new(block)),
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        let mut stale = w.clone();
+        let mut fast = w.clone();
+        fast.train.rate = 2_000_000.;
+        w.on_sent(begin + 5 * base, 1200, 1);
+        assert_eq!(w.window(), block);
+        stale.on_sent(begin + Duration::from_secs(2), 1200, 1);
+        assert!(stale.window() > block);
+        fast.on_sent(begin + 5 * base, 1200, 1);
+        assert!(fast.window() > block);
+    }
+
+    #[test]
+    fn a_call_shares_upload_restart_credit_only_while_active() {
+        let begin = Instant::now();
+        let base = Duration::from_millis(100);
+        let now = begin + 4 * base;
+        let block = crate::wire::BLOCK as u64;
+        let mut w = Window::new(begin, 1200);
+        w.base = base;
+        w.min_rtt = base;
+        w.latest = base;
+        w.cwnd = 1 << 20;
+        w.startup = false;
+        let route = Arc::new(Service::default());
+        *route.realtime.lock() = Some(now);
+        assert!(w.service.set(route).is_ok());
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    pending: Arc::new(AtomicU64::new(block)),
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+
+        w.on_sent(now, 1200, 1);
+        assert_eq!(w.window(), block);
+        w.batch = block / 4;
+        w.ack_min = base;
+        w.on_end_acks(now + base, block, false, None);
+        assert_eq!(w.window(), block * 5 / 4);
+        w.batch = block / 4;
+        w.latest = 2 * base;
+        w.ack_min = w.latest;
+        w.on_end_acks(now + 2 * base, block, false, None);
+        assert_eq!(w.window(), block * 9 / 8);
+        w.on_sent(now + 4 * base, 1200, 2);
+        assert!(w.window() > block * 2);
+    }
+
+    #[test]
+    fn datagram_demand_is_independent_of_the_discovered_mtu() {
+        let start = Instant::now();
+        let base = Duration::from_millis(100);
+        let send = |mtu| {
+            let mut w = Window::new(start, 1200);
+            w.on_mtu_update(mtu);
+            w.base = base;
+            w.latest = base;
+            w.datagrams.store(true, Relaxed);
+            assert!(w.service.set(Arc::default()).is_ok());
+            for i in 0..4 {
+                w.on_sent(start + base + Duration::from_millis(i * 4), 819, i);
+            }
+            assert!(w.probe_bytes > 0);
+            w.window()
+        };
+        assert_eq!(send(1472), send(1710));
+    }
+
+    #[test]
     fn datagram_demand_can_probe_and_congestion_revokes_it() {
         let now = Instant::now();
         let base = Duration::from_millis(95);
@@ -1577,6 +3633,34 @@ mod tests {
                 w.on_sent(now + base + Duration::from_millis(3 * i), size, i);
             }
         };
+        let mut opening = new();
+        opening.variation = base / 6;
+        opening.datagrams.store(true, Relaxed);
+        let mut late = opening.clone();
+        late.latest += crate::net::ACK_DELAY + Duration::from_millis(1);
+        send(&mut late, 1045);
+        assert_eq!(late.probe_bytes, 0);
+        send(&mut opening, 1045);
+        assert!(opening.probe_bytes > 0 && opening.window() <= 16 * opening.mtu);
+        let mut ordered = new();
+        ordered.variation = base / 6;
+        ordered.min_rtt = base;
+        ordered.datagrams.store(true, Relaxed);
+        assert!(
+            ordered
+                .feedback
+                .set(Feedback {
+                    ordered_payload: Some(Arc::default()),
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        let mut queued = ordered.clone();
+        queued.latest += Duration::from_millis(3);
+        send(&mut ordered, 1045);
+        send(&mut queued, 1045);
+        assert_eq!(ordered.window(), 32 * ordered.mtu);
+        assert_eq!(queued.window(), 16 * queued.mtu);
         let mut tcp = new();
         send(&mut tcp, 1200);
         assert_eq!(tcp.window(), tcp.initial_window());
@@ -1593,6 +3677,62 @@ mod tests {
         assert_eq!(sibling.window(), sibling.initial_window());
     }
     #[test]
+    fn a_sparse_gateway_ack_is_not_a_busy_route_sample() {
+        let mut w = Window::new(Instant::now(), 1200);
+        w.min_rtt = Duration::from_millis(100);
+        w.base = w.min_rtt;
+        w.latest = w.base;
+        w.acked = w.mtu;
+        w.peak = w.mtu;
+        w.round_min = w.base + Duration::from_millis(25);
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        w.observe_flight(false);
+        assert!(w.variation.is_zero());
+        w.latest = w.base + 2 * crate::net::ACK_DELAY;
+        w.observe_flight(false);
+        assert_eq!(w.variation, Duration::from_millis(17));
+    }
+
+    #[test]
+    fn control_ack_does_not_consume_the_first_webtransport_probe() {
+        let start = Instant::now();
+        let mut w = Window::new(start, 1200);
+        w.base = Duration::from_millis(80);
+        w.min_rtt = w.base - crate::net::ACK_DELAY;
+        w.latest = w.base;
+        w.train.hints = [10_000_000.; 2];
+        w.burst_packets = 2;
+        w.batch = 128;
+        let now = start + w.base;
+        assert!(w.service.set(Arc::default()).is_ok());
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        let initial = w.initial_window();
+        w.startup_ack(now, initial);
+        assert_eq!(w.last_probe, start);
+        assert!(w.cwnd <= initial + 128);
+        let pending = w.feedback.get().unwrap().pending.clone();
+        pending.store(16 * w.mtu, Relaxed);
+        w.on_sent(now, w.mtu, 1);
+        assert_eq!(w.window(), 96 * w.mtu);
+        w.on_sent(now + w.base, 4 * w.mtu, 2);
+        assert_eq!(w.window(), 96 * w.mtu);
+    }
+
+    #[test]
     fn segmented_stream_probe_requires_demand_and_is_debited_once() {
         let now = Instant::now();
         let mut w = Window::new(now, 1200);
@@ -1607,10 +3747,7 @@ mod tests {
                     bytes: bytes.clone(),
                     signal,
                     pending: pending.clone(),
-                    acknowledged: Arc::default(),
-                    pace: Arc::default(),
-                    peer_rate: Arc::default(),
-                    receiver: Arc::default(),
+                    ..Feedback::default()
                 })
                 .is_ok()
         );
@@ -1642,6 +3779,365 @@ mod tests {
         assert_eq!(w.window(), first);
     }
     #[test]
+    fn busy_gateway_upload_stays_paced_after_the_train_expires() {
+        let train = Instant::now();
+        let now = train + crate::path::startup::RATE_TTL;
+        let mut w = Window::new(now, 1200);
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 64,
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        w.startup = false;
+        w.base = Duration::from_millis(90);
+        w.min_rtt = w.base;
+        w.mean = w.base;
+        w.train.observations = 4;
+        w.train.rate = 600_000.;
+        w.train.sampled = train;
+        w.cwnd = 60_000;
+        w.acked = 54_000;
+        let mut duplex = w.clone();
+        let receiving = w.feedback.get().unwrap().downloading.clone();
+        receiving.store(true, Relaxed);
+        duplex.finish_round(now + w.base);
+        assert_eq!(duplex.socket_rate, 612_000);
+        let mut delayed = w.clone();
+        delayed.mean += Duration::from_millis(15);
+        delayed.round_min = delayed.mean;
+        delayed.previous_min = delayed.mean;
+        delayed.train.rate = 800_000.;
+        let mut fresh = delayed.clone();
+        fresh.train.sampled = now;
+        delayed.finish_round(now + w.base);
+        fresh.finish_round(now + w.base);
+        assert_eq!(delayed.socket_rate, 552_000);
+        assert_eq!(fresh.socket_rate, 600_000);
+
+        let mut congested = w.clone();
+        congested.train.rate = 800_000.;
+        congested.train.sampled = now;
+        congested.lost = congested.mtu;
+        congested.finish_round(now + w.base);
+        assert_eq!(congested.socket_rate, 552_000);
+
+        receiving.store(false, Relaxed);
+        w.finish_round(now + w.base);
+        assert_eq!(w.socket_rate, 648_000);
+
+        // A quiet round cannot renew the clock from stale measurements.
+        w.acked = 6 * w.mtu;
+        w.finish_round(now + w.base * 2);
+        assert_eq!(w.socket_rate, 0);
+    }
+
+    #[test]
+    fn a_clear_duplex_round_only_probes_with_a_backlog_and_current_feedback() {
+        let now = Instant::now();
+        for (backlog, fresh, gain) in [(false, true, 1.03), (true, false, 1.03), (true, true, 1.10)]
+        {
+            let mut w = Window::new(now, 1200);
+            w.startup = false;
+            w.base = Duration::from_millis(80);
+            w.min_rtt = w.base;
+            w.mean = w.base;
+            w.round_min = w.base;
+            w.previous_min = w.base;
+            w.cwnd = 160_000;
+            w.acked = w.cwnd;
+            w.train.observations = 4;
+            w.train.rate = 2_500_000.;
+            if !fresh {
+                w.train.sampled = now - crate::path::startup::RATE_TTL;
+            }
+            let feedback = Feedback {
+                queue_packets: 256,
+                downloading: Arc::new(AtomicBool::new(true)),
+                receiver: Arc::new(AtomicU64::new(1_800_000)),
+                ..Feedback::default()
+            };
+            if backlog {
+                feedback.pending.store(w.cwnd, Relaxed);
+            }
+            assert!(w.feedback.set(feedback).is_ok());
+            w.finish_round(now + w.base);
+            let pace = w.feedback.get().unwrap().pace.load(Relaxed);
+            assert_eq!(pace, (2_000_000. * gain) as u64);
+            if fresh && backlog {
+                assert!(w.cwnd >= 170_000);
+            }
+        }
+    }
+
+    #[test]
+    fn duplex_retains_a_busy_narrow_flight_only_while_delivery_confirms_it() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1400);
+        w.base = Duration::from_millis(60);
+        w.min_rtt = w.base;
+        w.mean = w.base + Duration::from_millis(9);
+        w.previous_min = w.mean;
+        w.round_min = w.mean;
+        w.startup = false;
+        w.cwnd = 120_000;
+        w.acked = 96_000;
+        w.delivered_rate = 2_000_000.;
+        w.train.rate = 2_100_000.;
+        w.train.observations = 4;
+        let pending = Arc::new(AtomicU64::new(w.cwnd));
+        let service = Arc::new(AtomicU64::new(1_900_000));
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    downloading: Arc::new(AtomicBool::new(true)),
+                    receiver: service.clone(),
+                    pending: pending.clone(),
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        let run = |mut flight: Window| {
+            flight.finish_round(now + flight.mean);
+            flight.cwnd
+        };
+        assert_eq!(run(w.clone()), w.cwnd);
+        let mut lost = w.clone();
+        lost.lost = w.mtu;
+        assert!(run(lost) < w.cwnd);
+        pending.store(0, Relaxed);
+        assert!(run(w.clone()) < w.cwnd);
+        pending.store(w.cwnd, Relaxed);
+        service.store(800_000, Relaxed);
+        assert!(run(w.clone()) < w.cwnd);
+    }
+
+    #[test]
+    fn return_delay_needs_live_ordered_data_or_a_busy_short_download() {
+        let now = Instant::now();
+        for (packets, rtt_ms) in [(0, 6), (128, 6), (128, 12)] {
+            let mut w = Window::new(now, 1400);
+            w.min_rtt = Duration::from_millis(rtt_ms);
+            w.cwnd = 20_000;
+            w.acked = 5600;
+            let offset = Arc::new(AtomicI64::new(-50_000));
+            let feedback = Feedback {
+                queue_packets: packets,
+                ordered_payload: (packets == 0).then(Arc::default),
+                return_offset_us: offset.clone(),
+                ..Default::default()
+            };
+            let pending = feedback.pending.clone();
+            let downloading = feedback.downloading.clone();
+            let rate = feedback.download_rate.clone();
+            assert!(w.feedback.set(feedback).is_ok());
+            assert_eq!(w.return_allowance(now, 0.008, false), 0.);
+            let sample = |w: &mut Window| {
+                offset.store(-38_000, Relaxed);
+                w.return_allowance(now + w.min_rtt, 0.008, false)
+            };
+            assert_eq!(sample(&mut w), 0.);
+            pending.store(w.cwnd, Relaxed);
+            if packets != 0 {
+                assert_eq!(sample(&mut w), 0.);
+                downloading.store(true, Relaxed);
+                assert_eq!(sample(&mut w), 0.);
+                rate.store(10_000_000, Relaxed);
+            }
+            assert_eq!(sample(&mut w), 0.007);
+            assert_eq!(w.return_allowance(now + w.min_rtt, 0.008, false), 0.);
+            w.lost = w.mtu;
+            assert_eq!(sample(&mut w), 0.);
+            w.lost = 0;
+            offset.store(-38_000, Relaxed);
+            assert_eq!(w.return_allowance(now + w.min_rtt, 0.021, false), 0.);
+        }
+    }
+
+    #[test]
+    fn only_fresh_return_samples_can_discount_a_busy_uplink_queue() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1400);
+        w.startup = false;
+        w.base = Duration::from_millis(80);
+        w.min_rtt = w.base;
+        w.mean = w.base + Duration::from_millis(10);
+        w.cwnd = 80_000;
+        w.acked = w.cwnd;
+        let offset = Arc::new(AtomicI64::new(-50_000));
+        let feedback = Feedback {
+            queue_packets: 128,
+            return_offset_us: offset.clone(),
+            downloading: Arc::new(AtomicBool::new(true)),
+            ..Default::default()
+        };
+        feedback.pending.store(140_000, Relaxed);
+        feedback.receiver.store(880_000, Relaxed);
+        assert!(w.feedback.set(feedback).is_ok());
+        assert_eq!(w.return_allowance(now, 0.008, true), 0.);
+        offset.store(-38_000, Relaxed);
+        assert_eq!(w.return_allowance(now + w.base, 0.008, true), 0.006);
+        // Receipts only cover one round. A deep queue or packet loss
+        // still demands the full response.
+        assert_eq!(w.return_allowance(now + w.base * 2, 0.008, true), 0.);
+        offset.store(-38_000, Relaxed);
+        assert_eq!(w.return_allowance(now + w.base * 3, 0.024, true), 0.);
+        w.lost = w.mtu;
+        offset.store(-38_000, Relaxed);
+        assert_eq!(w.return_allowance(now + w.base * 4, 0.008, true), 0.);
+        w.lost = 0;
+        offset.store(-38_000, Relaxed);
+        assert_eq!(
+            w.return_allowance(now + Duration::from_secs(5), 0.008, true),
+            0.
+        );
+        w.clear_history();
+        assert!(w.return_floor.is_none());
+    }
+
+    #[test]
+    fn a_busy_socket_needs_recent_service_to_remeasure_a_stale_train() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1400);
+        w.startup = false;
+        w.base = Duration::from_millis(80);
+        w.min_rtt = w.base;
+        w.mean = w.base;
+        w.clear_rounds = 1;
+        // Below the 48-packet flight that can already probe the window.
+        w.cwnd = 64_000;
+        w.acked = 60_000;
+        w.socket_rate = 750_000;
+        w.train.rate = 750_000.;
+        w.train.observations = 5;
+        let pending = Arc::new(AtomicU64::new(160_000));
+        let receiver = Arc::new(AtomicU64::new(750_000));
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 128,
+                    pending: pending.clone(),
+                    receiver: receiver.clone(),
+                    downloading: Arc::new(AtomicBool::new(true)),
+                    ..Default::default()
+                })
+                .is_ok()
+        );
+        let run = |mut w: Window| {
+            w.train.sampled = now - crate::path::startup::RATE_TTL;
+            w.finish_round(now + w.base);
+            w.socket_rate
+        };
+        assert_eq!(run(w.clone()), 0);
+        let mut lost = w.clone();
+        lost.lost = w.mtu;
+        assert_ne!(run(lost), 0);
+        pending.store(0, Relaxed);
+        assert_ne!(run(w.clone()), 0);
+        pending.store(160_000, Relaxed);
+        receiver.store(450_000, Relaxed);
+        assert_ne!(run(w), 0);
+    }
+
+    #[test]
+    fn busy_duplex_upload_uses_both_delivery_clocks_before_releasing_timer() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1200);
+        let delivered = Arc::new(AtomicU64::new(1_800_000));
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    downloading: Arc::new(AtomicBool::new(true)),
+                    receiver: delivered.clone(),
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        w.startup = false;
+        w.base = Duration::from_millis(80);
+        w.min_rtt = w.base;
+        w.mean = w.base + Duration::from_millis(8);
+        w.previous_min = w.mean;
+        w.round_min = w.mean;
+        w.train.observations = 4;
+        w.train.rate = 500_000.;
+        w.acked = 160_000;
+        w.cwnd = w.acked;
+        let mut busy = w.clone();
+        busy.finish_round(now + w.base);
+        assert_eq!(busy.socket_rate, 0);
+        let mut lost = w.clone();
+        lost.lost = 2 * w.mtu;
+        lost.finish_round(now + w.base);
+        assert_ne!(lost.socket_rate, 0);
+        delivered.store(500_000, Relaxed);
+        let mut slow = w.clone();
+        slow.finish_round(now + w.base);
+        assert_eq!(slow.socket_rate, 500_000);
+
+        w.mean = w.base;
+        w.train.rate = 1_300_000.;
+        w.clear_rounds = 3;
+        w.cwnd = 88_000;
+        w.acked = w.cwnd;
+        w.finish_round(now + w.base);
+        assert_eq!(w.socket_rate, 0);
+    }
+
+    #[test]
+    fn a_drained_upload_needs_rising_delivery_to_outgrow_its_pacer() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1200);
+        let feedback = Feedback {
+            queue_packets: 64,
+            ..Feedback::default()
+        };
+        feedback.pending.store(192_000, Relaxed);
+        let downloading = feedback.downloading.clone();
+        assert!(w.feedback.set(feedback).is_ok());
+        w.startup = false;
+        w.base = Duration::from_millis(100);
+        w.min_rtt = w.base;
+        w.mean = w.base + Duration::from_millis(1);
+        w.round_min = w.base;
+        w.clear_rounds = 1;
+        w.cwnd = 96_000;
+        w.acked = 84_000;
+        w.train.observations = 4;
+        w.train.rate = 650_000.;
+        w.delivered_rate = 720_000.;
+        // A full receiver sample after a duplex transfer still permits
+        // a probe but must not mistake a released ACK batch for a
+        // sustained rate increase.
+        let mut measured = w.clone();
+        measured.train.sampled = now;
+        measured
+            .feedback
+            .get()
+            .unwrap()
+            .receiver
+            .store(800_000, Relaxed);
+        measured.finish_round(now + w.base);
+        assert!(measured.cwnd > w.cwnd && measured.cwnd <= w.cwnd * 106 / 100);
+        w.feedback.get().unwrap().receiver.store(0, Relaxed);
+        let mut flat = w.clone();
+        flat.delivered_rate = 840_000.;
+        let mut duplex = w.clone();
+        let end = now + w.base;
+        w.finish_round(end);
+        flat.finish_round(end);
+        downloading.store(true, Relaxed);
+        duplex.finish_round(end);
+        assert!(w.cwnd > flat.cwnd && w.cwnd > duplex.cwnd);
+        assert!(w.socket_rate > flat.socket_rate);
+        assert!(duplex.socket_rate <= flat.socket_rate);
+    }
+
+    #[test]
     fn wire_clock_replaces_stream_pacing_and_expires_with_its_samples() {
         let now = Instant::now();
         let mut w = Window::new(now, 1200);
@@ -1649,13 +4145,8 @@ mod tests {
         assert!(
             w.feedback
                 .set(Feedback {
-                    bytes: Arc::default(),
-                    signal: Arc::default(),
-                    pending: Arc::default(),
-                    acknowledged: Arc::default(),
                     pace: pace.clone(),
-                    peer_rate: Arc::default(),
-                    receiver: Arc::default(),
+                    ..Feedback::default()
                 })
                 .is_ok()
         );
@@ -1691,6 +4182,107 @@ mod tests {
         w.finish_round(now + w.base * 5);
         assert_eq!(pace.load(Relaxed), 0);
     }
+    #[test]
+    fn webtransport_uplink_only_spaces_writes_with_a_fresh_slow_train() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1400);
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        w.startup = false;
+        w.base = Duration::from_millis(50);
+        w.min_rtt = w.base;
+        w.mean = w.base + Duration::from_millis(5);
+        w.round_min = w.base;
+        w.cwnd = 50 * w.mtu;
+        w.acked = w.cwnd;
+        w.delivered_rate = 1_200_000.;
+        w.train.rate = 1_100_000.;
+        w.train.observations = 4;
+        let mut fresh = w.clone();
+        fresh.finish_round(now + w.mean);
+        assert!(fresh.socket_rate > 0);
+        assert_eq!(fresh.feedback.get().unwrap().pace.load(Relaxed), 0);
+
+        let mut expired = w.clone();
+        expired.finish_round(now + crate::path::startup::RATE_TTL);
+        assert_eq!(expired.socket_rate, 0);
+        let mut fast = w.clone();
+        fast.train.rate = SHARED_QUEUE_RATE;
+        fast.finish_round(now + w.mean);
+        assert_eq!(fast.socket_rate, 0);
+        assert!(fresh.standing < fast.standing);
+
+        let mut congested = w.clone();
+        congested.round_min = w.mean;
+        congested.finish_round(now + w.mean);
+        assert_eq!(congested.standing, w.mean - w.base);
+        assert!(congested.cwnd < w.cwnd);
+        w.lost = w.mtu;
+        w.finish_round(now + w.mean);
+        assert!(w.standing >= fast.standing);
+    }
+
+    #[test]
+    fn ordered_probes_do_not_refresh_the_realtime_hint() {
+        let start = Instant::now();
+        let service = Arc::new(Service::default());
+        let mut w = Window::new(start, 1200);
+        assert!(w.service.set(service.clone()).is_ok());
+        let sent = Arc::new(AtomicU64::new(0));
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    ordered_payload: Some(sent.clone()),
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        w.datagrams.store(true, Relaxed);
+        let base = Duration::from_millis(72);
+        w.base = base;
+        w.min_rtt = base;
+        for i in 1..=4 {
+            w.acked = 2 * w.mtu;
+            w.mean = base;
+            w.round_min = base;
+            if i == 2 || i == 4 {
+                sent.fetch_add(128, Relaxed);
+            }
+            w.finish_round(start + i * base);
+            let last = match i {
+                1 => None,
+                2 | 3 => Some(start + 2 * base),
+                _ => Some(start + 4 * base),
+            };
+            assert_eq!(*service.realtime.lock(), last);
+        }
+    }
+
+    #[test]
+    fn game_pressure_expires_before_the_realtime_hint() {
+        let now = Instant::now();
+        let s = Service::default();
+        *s.datagram_pressure.lock() = Some(now);
+        *s.realtime.lock() = Some(now);
+        assert_eq!(s.game_load(now), GameLoad::Quiet);
+        *s.narrow.lock() = Some(now);
+        assert_eq!(s.game_load(now), GameLoad::Congested);
+        assert_eq!(
+            s.game_load(now + 3 * crate::path::MEASURE_INTERVAL),
+            GameLoad::Shared
+        );
+        assert_eq!(
+            s.game_load(now + Duration::from_millis(500)),
+            GameLoad::Quiet
+        );
+    }
+
     #[test]
     fn only_bulk_delivery_can_report_the_capacity_of_a_shared_route() {
         let start = Instant::now();
@@ -1851,6 +4443,166 @@ mod tests {
     }
 
     #[test]
+    fn medium_upload_probes_only_a_busy_measured_uplink() {
+        let start = Instant::now();
+        let mut w = Window::new(start, 1200);
+        w.base = Duration::from_millis(40);
+        w.min_rtt = w.base - Duration::from_millis(1);
+        w.latest = w.base;
+        w.cwnd = 72 * w.mtu;
+        w.burst_packets = 4;
+        let now = start + w.base;
+        w.train.last = now;
+        w.train.sampled = now;
+        w.train.observations = 2;
+        w.train.rate = 8_000_000.;
+        w.train.delivered = 6 * w.mtu;
+        w.probe_acked = w.train.delivered;
+        w.batch = w.train.delivered;
+        w.ack_min = w.base + Duration::from_micros(700);
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        let check = |mut path: Window, jump: bool| {
+            path.startup_ack(now, w.cwnd);
+            assert_eq!(path.cwnd > 2 * w.cwnd, jump);
+            assert!(path.cwnd <= 312_000 + 4 * w.mtu);
+        };
+        check(w.clone(), false);
+        let f = w.feedback.get().unwrap();
+        f.pending.store(2 * w.cwnd, Relaxed);
+        check(w.clone(), true);
+        let mut thin = w.clone();
+        thin.train.observations = 1;
+        check(thin, false);
+        f.downloading.store(true, Relaxed);
+        check(w.clone(), false);
+    }
+
+    #[test]
+    fn an_unmeasured_duplex_ack_batch_can_only_double_the_window() {
+        let start = Instant::now();
+        let mut w = Window::new(start, 1200);
+        w.base = Duration::from_millis(20);
+        w.min_rtt = w.base;
+        w.latest = w.base;
+        w.burst_packets = 4;
+        let now = start + w.base;
+        w.train.last = now;
+        w.train.delivered = 8 * w.mtu;
+        w.probe_acked = w.train.delivered;
+        w.batch = w.train.delivered;
+        w.ack_min = w.base;
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        let initial = w.cwnd;
+        let mut single = w.clone();
+        single.startup_ack(now, initial);
+        assert!(single.cwnd > initial * 2);
+        w.feedback.get().unwrap().downloading.store(true, Relaxed);
+        w.startup_ack(now, initial);
+        assert_eq!(w.cwnd, 2 * initial);
+    }
+
+    #[test]
+    fn partial_opening_train_needs_backlog_and_a_prompt_lossless_ack() {
+        let t = Instant::now();
+        let mut w = Window::new(t, 1472);
+        w.base = Duration::from_millis(110);
+        w.min_rtt = w.base;
+        w.latest = w.base;
+        w.ack_min = w.base;
+        w.cwnd = 96 * w.mtu;
+        w.burst_packets = 4;
+        w.probe_bytes = 86 * w.mtu;
+        w.probe_acked = 24 * w.mtu;
+        w.batch = 6 * w.mtu;
+        w.train.delivered = w.batch;
+        let now = t + w.base;
+        w.train.last = now;
+        let pending = Arc::new(AtomicU64::new(0));
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    pending: pending.clone(),
+                    ..Default::default()
+                })
+                .is_ok()
+        );
+        let original = w.cwnd;
+        let sample = |mut x: Window| {
+            x.startup_ack(now, 40 * x.mtu);
+            x.cwnd
+        };
+        assert_eq!(sample(w.clone()), original);
+        pending.store(original / 4, Relaxed);
+        assert_eq!(sample(w.clone()), original);
+        pending.store(crate::wire::BLOCK as u64, Relaxed);
+        let mut late = w.clone();
+        late.ack_min += Duration::from_millis(4);
+        assert_eq!(sample(late), original);
+        let mut loss = w.clone();
+        loss.loss_missing = w.mtu;
+        assert_eq!(sample(loss), original);
+        // A slow handshake can leave three milliseconds of queueing in
+        // the smoothed baseline. The train still took the full wire time.
+        let mut delayed = w.clone();
+        delayed.min_rtt -= Duration::from_millis(3);
+        let target = sample(delayed);
+        assert!(target > original && target <= 2 * original);
+        assert!(sample(w) > original * 2);
+    }
+
+    #[test]
+    fn download_only_discounts_one_shallow_startup_queue() {
+        let t = Instant::now();
+        let mut w = Window::new(t, 1472);
+        w.base = Duration::from_millis(110);
+        w.min_rtt = w.base;
+        w.latest = w.base + Duration::from_millis(9);
+        w.ack_min = w.latest;
+        w.cwnd = 96 * w.mtu;
+        w.batch = 24 * w.mtu;
+        let rate = Arc::new(AtomicU64::new(0));
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    download_rate: rate.clone(),
+                    ..Default::default()
+                })
+                .is_ok()
+        );
+        let sample = |mut x: Window| {
+            x.startup_ack(t + x.base, x.cwnd);
+            x.startup
+        };
+        assert!(!sample(w.clone()));
+        rate.store(12_000_000, Relaxed);
+        assert!(sample(w.clone()));
+        let mut busy = w.clone();
+        busy.standing = Duration::from_millis(8);
+        assert!(!sample(busy));
+        let mut loss = w.clone();
+        loss.lost = w.mtu;
+        assert!(!sample(loss));
+        w.latest += Duration::from_millis(8);
+        w.ack_min = w.latest;
+        assert!(!sample(w));
+    }
+    #[test]
     fn a_second_large_jump_needs_feedback_from_the_first() {
         let t = Instant::now();
         let mut w = Window::new(t, 1200);
@@ -1887,6 +4639,254 @@ mod tests {
         assert!(w.startup && w.cwnd > 256_000 && w.cwnd <= 257_000);
     }
     #[test]
+    fn medium_gateway_limits_a_full_upload_without_restarting_discovery() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1200);
+        w.base = Duration::from_millis(42);
+        w.latest = w.base;
+        w.min_rtt = Duration::from_millis(40);
+        w.ack_min = w.base;
+        w.cwnd = 72_000;
+        w.probe_bytes = 48_000;
+        w.train.observations = 1;
+        w.train.rate = 1_800_000.;
+        w.delivered_rate = w.train.rate;
+        w.batch = 12_000;
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    pending: Arc::new(AtomicU64::new(144_000)),
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        let mut stale = w.clone();
+        // Two clear flights can disprove a train limited by our own
+        // opening pace, even before the upload reaches the fast rate.
+        let mut paced = w.clone();
+        paced.train.observations = 2;
+        paced.startup_ack(now + w.base, paced.cwnd);
+        assert_eq!(paced.cwnd, 76_200);
+        w.startup_ack(now + w.base, w.cwnd);
+        assert!(w.cwnd > 72_000 && w.cwnd < 73_000);
+        stale.startup_ack(now + crate::path::startup::RATE_TTL, stale.cwnd);
+        assert_eq!(stale.cwnd, 84_000);
+
+        w.startup = false;
+        w.clear_rounds = 2;
+        w.acked = w.cwnd;
+        w.reverse_drain.set(now).unwrap();
+        w.recheck_startup(now + w.base, true);
+        assert!(!w.startup);
+        w.train.rate *= 2.;
+        w.recheck_startup(now + w.base, true);
+        assert!(w.startup);
+    }
+
+    #[test]
+    fn a_drained_download_does_not_reopen_a_full_long_uplink() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1200);
+        w.min_rtt = Duration::from_millis(80);
+        w.base = w.min_rtt;
+        w.cwnd = 144_000;
+        w.train.observations = 3;
+        w.train.rate = 1_800_000.;
+        w.delivered_rate = w.train.rate;
+        w.startup = false;
+        w.clear_rounds = 2;
+        w.acked = w.cwnd;
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    pending: Arc::new(AtomicU64::new(2 * w.cwnd)),
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        w.reverse_drain.set(now).unwrap();
+        w.recheck_startup(now + w.base, true);
+        assert!(!w.startup);
+        w.delivered_rate *= 0.5;
+        w.recheck_startup(now + w.base, true);
+        assert!(w.startup);
+    }
+
+    #[test]
+    fn a_full_fast_uplink_tapers_even_while_downloading() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1200);
+        w.min_rtt = Duration::from_millis(80);
+        w.base = w.min_rtt;
+        w.latest = w.base;
+        w.ack_min = w.base;
+        w.cwnd = 320_000;
+        w.train.observations = 3;
+        w.train.rate = 4_000_000.;
+        w.delivered_rate = w.train.rate;
+        w.batch = 24_000;
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    download_rate: Arc::new(AtomicU64::new(12_000_000)),
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        let mut expired = w.clone();
+        w.startup_ack(now + w.base, w.cwnd);
+        expired.startup_ack(now + crate::path::startup::RATE_TTL, expired.cwnd);
+        // At a full measured flight, the same cap applies during a
+        // download and between ranges. An expired sample cannot cap it.
+        assert_eq!(w.cwnd, 320_000 + 24_000 / 16);
+        assert_eq!(expired.cwnd, 320_000 + 24_000 * 3 / 4);
+    }
+
+    #[test]
+    fn a_compressed_upload_train_cannot_double_a_full_flight() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1200);
+        w.min_rtt = Duration::from_millis(65);
+        w.base = w.min_rtt;
+        w.latest = w.base;
+        w.ack_min = w.base;
+        w.cwnd = 120_000;
+        w.delivered_rate = 1_600_000.;
+        w.train.rate = 5_500_000.;
+        w.train.sampled = now;
+        w.train.observations = 2;
+        w.train.delivered = 12_000;
+        w.probe_bytes = 96_000;
+        w.probe_acked = 48_000;
+        w.burst_packets = 4;
+        w.batch = 24_000;
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        w.startup_ack(now + w.base, w.cwnd);
+        assert_eq!(w.cwnd, 124_000);
+    }
+
+    #[test]
+    fn long_upload_probe_requires_a_clear_backlogged_train() {
+        let t = Instant::now();
+        let base = Duration::from_millis(80);
+        let run = |count: u64, delay: u64, pending: u64, down: bool, realtime: bool| {
+            let mut w = Window::new(t, 1200);
+            let now = t + base + Duration::from_millis(delay);
+            w.base = base;
+            w.min_rtt = base;
+            w.latest = base;
+            w.ack_min = base;
+            w.cwnd = 144_000;
+            w.delivered_rate = 1_600_000.;
+            w.train.rate = 1_700_000.;
+            w.train.observations = 3;
+            w.train.delivered = count * w.mtu;
+            w.train.last = now;
+            w.train.sampled = now;
+            w.clear_rounds = 2;
+            w.probe_bytes = 96_000;
+            w.probe_acked = 48_000;
+            w.burst_packets = 4;
+            w.batch = 24_000;
+            let f = Feedback {
+                queue_packets: 256,
+                ..Feedback::default()
+            };
+            f.pending.store(pending, Relaxed);
+            f.downloading.store(down, Relaxed);
+            assert!(w.feedback.set(f).is_ok());
+            let service = Arc::new(Service::default());
+            *service.realtime.lock() = realtime.then_some(now);
+            assert!(w.service.set(service).is_ok());
+            w.startup_ack(now, w.cwnd);
+            w.cwnd
+        };
+        let flight = 144_000;
+        let ceiling = (12_000. * base.as_secs_f64() / Train::SPAN.as_secs_f64()) as u64;
+        let cwnd = run(10, 0, flight, false, false);
+        assert!(cwnd > flight * 2 && cwnd <= ceiling, "{cwnd}");
+        assert!(run(7, 0, flight, false, false) < flight * 2);
+        assert!(run(10, 5, flight, false, false) < flight * 2);
+        assert!(run(10, 0, 0, false, false) < flight * 2);
+        assert!(run(10, 0, flight, true, false) < flight * 2);
+        assert!(run(10, 0, flight, false, true) < flight * 2);
+    }
+
+    #[test]
+    fn narrow_gateway_limits_the_last_clean_startup_train() {
+        let t = Instant::now();
+        let run = |packets, down| {
+            let mut w = Window::new(t, 1200);
+            w.base = Duration::from_millis(80);
+            w.latest = w.base;
+            w.min_rtt = w.base;
+            w.cwnd = 144_000;
+            w.ack_min = w.base;
+            w.train.observations = 5;
+            w.train.rate = 1_700_000.;
+            w.delivered_rate = 1_700_000.;
+            w.probe_bytes = 96_000;
+            w.batch = 24_000;
+            assert!(
+                w.feedback
+                    .set(Feedback {
+                        queue_packets: packets,
+                        download_rate: Arc::new(AtomicU64::new(down)),
+                        ..Feedback::default()
+                    })
+                    .is_ok()
+            );
+            w.startup_ack(t + w.base, w.cwnd);
+            w.cwnd
+        };
+        assert_eq!(run(0, 0), 168_000);
+        assert_eq!(run(256, 0), 144_960);
+        assert_eq!(run(256, 12_000_000), 144_960);
+    }
+    #[test]
+    fn a_range_pause_does_not_double_a_full_upload() {
+        let now = Instant::now();
+        let grow = |rate, age| {
+            let mut w = Window::new(now, 1400);
+            w.base = Duration::from_millis(80);
+            w.latest = w.base;
+            w.min_rtt = w.base;
+            w.cwnd = 400_000;
+            w.ack_min = w.base;
+            w.train.observations = 5;
+            w.train.rate = rate;
+            w.train.sampled = now;
+            w.delivered_rate = 5_000_000.;
+            w.probe_bytes = 96_000;
+            w.batch = 32_000;
+            assert!(
+                w.feedback
+                    .set(Feedback {
+                        queue_packets: 256,
+                        receiver: Arc::new(AtomicU64::new(5_000_000)),
+                        ..Feedback::default()
+                    })
+                    .is_ok()
+            );
+            w.startup_ack(now + age, w.cwnd);
+            w.cwnd
+        };
+        let fresh = Duration::from_millis(80);
+        assert_eq!(grow(5_000_000., fresh), 402_000);
+        assert_eq!(grow(10_000_000., fresh), 432_000);
+        assert_eq!(grow(5_000_000., crate::path::startup::RATE_TTL), 432_000);
+    }
+    #[test]
     fn several_spaced_trains_temper_growth_near_capacity() {
         let t = Instant::now();
         let mut train = Train::new(t);
@@ -1915,6 +4915,138 @@ mod tests {
         }
         assert!(!compressed.near_capacity(800_000, base));
     }
+    #[test]
+    fn gateway_delivery_floor_recovers_without_forgetting_a_real_queue() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1400);
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        w.delivered_rate = 125_000_000.;
+        w.cwnd = 2_000_000;
+        w.min_rtt = Duration::from_millis(5);
+        let clean = Duration::from_micros(5200);
+        w.observe_delay(now, clean);
+        w.observe_delay(now + Duration::from_millis(50), Duration::from_millis(9));
+        assert_eq!(w.base, Duration::from_micros(5180));
+
+        // The raw low is now impossible to reach. A single queued
+        // sample must not become the propagation estimate either.
+        w.min_rtt = Duration::from_millis(3);
+        w.observe_delay(now + Duration::from_millis(100), clean);
+        assert_eq!(w.delivery_floor(), Duration::from_micros(4600));
+        assert_eq!(w.base, Duration::from_micros(4780));
+        let feedback = w.feedback.get().unwrap();
+        feedback.downloading.store(true, Relaxed);
+        assert_eq!(w.delivery_floor(), Duration::from_micros(4600));
+        feedback.pending.store(crate::wire::BLOCK as u64, Relaxed);
+        assert_eq!(w.delivery_floor(), Duration::from_micros(4000));
+        feedback.downloading.store(false, Relaxed);
+        feedback.pending.store(0, Relaxed);
+        assert_eq!(w.delivery_floor(), Duration::from_micros(4600));
+        // Keep room for one real 5 ms flight at the observed rate.
+        assert!(w.window() >= 625_000);
+
+        // A lasting increase also has to replace both earlier epochs.
+        let longer = Duration::from_micros(6400);
+        w.observe_delay(now + Duration::from_millis(500), longer);
+        assert!(w.delivery_floor() < clean);
+        w.observe_delay(now + Duration::from_millis(1000), longer);
+        assert_eq!(w.delivery_floor(), Duration::from_micros(5800));
+        w.acked = w.mtu;
+        w.mean = longer;
+        w.finish_round(now + Duration::from_millis(1000));
+        assert_eq!(w.feedback.get().unwrap().floor_us.load(Relaxed), 5800);
+    }
+
+    #[test]
+    fn a_batched_gateway_ack_keeps_a_full_busy_rtt_for_uploads() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1200);
+        let feedback = Feedback {
+            queue_packets: 256,
+            ..Feedback::default()
+        };
+        feedback.downloading.store(true, Relaxed);
+        feedback
+            .pending
+            .store(2 * crate::wire::BLOCK as u64, Relaxed);
+        assert!(w.feedback.set(feedback).is_ok());
+        w.delivered_rate = 20_000_000.;
+        w.min_rtt = Duration::from_micros(690);
+        let busy = Duration::from_micros(2400);
+        w.observe_delay(now, busy);
+        assert_eq!(w.base, busy);
+        // Correct delivery credit independently. The same ACK wait
+        // must not be charged as a standing queue on every flight.
+        assert_eq!(w.delivery_floor(), busy - crate::path::FLOOR_MARGIN);
+        w.observe_delay(now + Duration::from_millis(1), busy * 2);
+        assert_eq!(w.base, busy);
+        w.feedback.get().unwrap().downloading.store(false, Relaxed);
+        w.observe_delay(now + Duration::from_millis(2), busy);
+        assert_eq!(w.base, w.min_rtt + 2 * crate::path::FLOOR_MARGIN);
+        w.observe_delay(now + Duration::from_millis(3), w.min_rtt);
+        assert_eq!(w.base, w.min_rtt);
+        assert!(!w.small_upload_flight());
+    }
+
+    #[test]
+    fn submillisecond_low_cannot_pin_a_longer_gateway_route() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1400);
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        let local = Duration::from_micros(400);
+        w.min_rtt = local;
+        w.observe_delay(now, local);
+        let next = Duration::from_millis(5);
+        w.observe_delay(now + Duration::from_millis(25), next);
+        assert_eq!(w.delivery_floor(), local);
+        w.observe_delay(now + Duration::from_millis(300), next);
+        assert_eq!(w.delivery_floor(), next - crate::path::FLOOR_MARGIN);
+        w.observe_delay(now + Duration::from_millis(325), local);
+        assert_eq!(w.delivery_floor(), local);
+    }
+
+    #[test]
+    fn long_gateway_route_ages_a_fast_handshake_after_two_busy_epochs() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1200);
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        let first = Duration::from_millis(84);
+        let next = Duration::from_millis(104);
+        w.min_rtt = first;
+        w.observe_delay(now, first);
+        w.observe_delay(now + Duration::from_secs(1), next);
+        assert_eq!(w.base, first);
+        w.observe_delay(now + Duration::from_secs(2), next);
+        assert_eq!(w.base, next);
+        w.acked = w.mtu;
+        w.mean = next;
+        w.finish_round(now + Duration::from_secs(2));
+        assert_eq!(w.feedback.get().unwrap().floor_us.load(Relaxed), 104_000);
+        w.observe_delay(now + Duration::from_millis(2100), first);
+        assert_eq!(w.base, first);
+    }
+
     #[test]
     fn old_route_cannot_hold_window_at_minimum() {
         let now = Instant::now();
@@ -2014,6 +5146,41 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_sibling_does_not_restart_a_short_upload_on_queueing() {
+        let begin = Instant::now();
+        let now = begin + Duration::from_secs(2);
+        let assess = |age: Duration, excess: u64| {
+            let mut w = Window::new(begin, 1200);
+            w.base = Duration::from_millis(12);
+            w.min_rtt = w.base;
+            w.start = now - w.base;
+            w.mean = w.base + Duration::from_millis(excess);
+            w.latest = w.mean;
+            w.round_min = w.mean;
+            w.startup = false;
+            w.acked = w.cwnd;
+            let route = Arc::new(Service::default());
+            *route.realtime.lock() = Some(now - age);
+            assert!(w.service.set(route).is_ok());
+            assert!(
+                w.feedback
+                    .set(Feedback {
+                        queue_packets: 256,
+                        ..Feedback::default()
+                    })
+                    .is_ok()
+            );
+            w.finish_round(now);
+            w
+        };
+
+        let busy = assess(Duration::ZERO, 4);
+        assert!(!busy.startup && busy.delivered_rate > 0.);
+        assert!(assess(Duration::from_millis(500), 4).startup);
+        assert!(assess(Duration::ZERO, 12).startup);
+    }
+
+    #[test]
     fn delayed_ack_is_not_a_standing_queue() {
         let now = Instant::now();
         let mut w = Window::new(now, 1200);
@@ -2085,6 +5252,73 @@ mod tests {
         assert!(w.variation.is_zero());
         assert_eq!(w.train.observations, 0);
     }
+    #[test]
+    fn a_gateway_can_confirm_a_rate_drop_in_one_full_queued_flight() {
+        let start = Instant::now();
+        let mut w = Window::new(start, 1250);
+        w.base = Duration::from_millis(85);
+        w.min_rtt = w.base;
+        w.cwnd = 850_000;
+        w.peak = 615_000;
+        w.acked = 255_000;
+        w.lost = 185_000;
+        w.delivered_rate = 8_000_000.;
+        w.startup = false;
+        w.mean = w.base;
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        let mut queued = w.clone();
+        queued.mean += Duration::from_millis(35);
+        queued.round_min = queued.mean;
+        w.finish_round(start + w.base);
+        queued.finish_round(start + queued.mean);
+        assert!(w.delivered_rate > 7_000_000.);
+        assert!(queued.delivered_rate < 3_000_000.);
+        assert!(queued.cwnd < 400_000);
+    }
+
+    #[test]
+    fn a_heavily_lost_flight_can_still_confirm_an_uplink_drop() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1400);
+        w.startup = false;
+        w.base = Duration::from_millis(75);
+        w.min_rtt = w.base;
+        w.mean = w.base + Duration::from_millis(24);
+        w.round_min = w.mean;
+        w.previous_min = w.mean;
+        w.cwnd = 128 * w.mtu;
+        w.acked = 38 * w.mtu;
+        w.lost = 74 * w.mtu;
+        w.delivered_rate = 2_400_000.;
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        let mut queued = w.clone();
+        queued.finish_round(now + queued.mean);
+        assert!(queued.cwnd < w.cwnd / 2);
+        let mut clear = w.clone();
+        clear.mean = clear.base;
+        clear.finish_round(now + clear.base);
+        assert!(clear.cwnd > w.cwnd / 2);
+        w.acked = 14 * w.mtu;
+        w.lost = 24 * w.mtu;
+        let before = w.cwnd;
+        w.finish_round(now + w.mean);
+        assert!(w.cwnd > before / 2);
+    }
+
     #[test]
     fn a_capacity_drop_retires_the_old_delivery_peak_only_with_queueing() {
         let t = Instant::now();

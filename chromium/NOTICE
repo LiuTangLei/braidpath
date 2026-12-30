@@ -1,0 +1,20 @@
+BraidPath uses BoringSSL at revision ac39ea6853833c1f18fd23614091d11855e71752
+https://github.com/google/boringssl
+and quinn-boring at revision 8aeaa43a82ffa75cb4621a7fb1211c10f047d02e
+https://github.com/quinn-rs/quinn-boring
+
+The quinn-boring client is modified to support the configured BoringSSL
+version, a custom certificate verifier, verification on resumption, ALPS
+and the dedicated WebTransport endpoint's QUIC parameters. See
+quinn-boring.patch and transport.rs for the changes.
+
+This build also uses quinn-proto 0.11.19 from
+https://crates.io/crates/quinn-proto/0.11.19
+with an opt-in local ACK policy for bulk transfers. See quinn-proto.patch.
+
+The Quinn 0.11.12 receive loop uses per-batch timestamps based on
+https://github.com/quinn-rs/quinn/commit/b209d0c6c882f8899d84137a1c54940312f50724
+See quinn.patch for the local changes.
+
+Retain the accompanying license notices with binary distributions.
+The build places these in LICENSES.txt.

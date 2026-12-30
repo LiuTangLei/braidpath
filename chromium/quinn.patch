@@ -1,0 +1,24 @@
+--- a/src/endpoint.rs
++++ b/src/endpoint.rs
+@@ -21 +20,0 @@
+-    Instant,
+@@ -375 +373,0 @@
+-        let now = endpoint.runtime.now();
+@@ -377 +375 @@
+-        keep_going |= endpoint.drive_recv(cx, now)?;
++        keep_going |= endpoint.drive_recv(cx)?;
+@@ -497 +495 @@
+-    fn drive_recv(&mut self, cx: &mut Context, now: Instant) -> Result<bool, io::Error> {
++    fn drive_recv(&mut self, cx: &mut Context) -> Result<bool, io::Error> {
+@@ -504 +502 @@
+-                    .poll_socket(cx, &mut self.inner, &**socket, &*self.runtime, now);
++                    .poll_socket(cx, &mut self.inner, &**socket, &*self.runtime);
+@@ -511 +509 @@
+-                .poll_socket(cx, &mut self.inner, &*self.socket, &*self.runtime, now);
++                .poll_socket(cx, &mut self.inner, &*self.socket, &*self.runtime);
+@@ -778 +775,0 @@
+-        now: Instant,
+@@ -795,0 +793,3 @@
++                    // A receive poll can span several batches and be descheduled.
++                    // Timestamp this batch after reading it, before dispatch.
++                    let now = runtime.now();

@@ -1,0 +1,236 @@
+--- a/connection.go
++++ b/connection.go
+@@ -152,0 +153,2 @@
++	bpProbed  bool
++	bpAckSeq  atomic.Uint64
+@@ -346 +347 @@
+-		MaxUDPPayloadSize:               protocol.MaxPacketBufferSize,
++		MaxUDPPayloadSize:               s.receiveLimit(),
+@@ -481 +482 @@
+-		MaxUDPPayloadSize:              protocol.MaxPacketBufferSize,
++		MaxUDPPayloadSize:              protocol.StandardPacketSize,
+@@ -2051,3 +2053 @@
+-	// Discard packets once the amount of queued packets is larger than
+-	// the channel size, protocol.MaxConnUnprocessedPackets
+-	if !c.receivedPackets.Push(p, source) {
++	if !c.receivedPackets.Push(p, source, c.activeQueueLimit()) {
+@@ -2562,0 +2564,4 @@
++	limit := protocol.ByteCount(protocol.StandardPacketSize)
++	if c.bpProbed && c.connStats.BraidPathSessions.Load() > 0 {
++		limit = protocol.MaxPacketBufferSize
++	}
+@@ -2565,3 +2570,3 @@
+-		return protocol.MaxPacketBufferSize
+-	}
+-	return min(protocol.MaxPacketBufferSize, p.MaxUDPPayloadSize)
++		return limit
++	}
++	return min(limit, p.MaxUDPPayloadSize)
+@@ -2631,0 +2637 @@
++	c.extendBraidPathMTU(now)
+@@ -2721 +2727 @@
+-	for {
++	for packets := 1; ; packets++ {
+@@ -2768,2 +2774 @@
+-		// Prioritize receiving of packets over sending out more packets.
+-		if !c.receivedPackets.Empty() {
++		if c.shouldYieldGSO(packets) {
+@@ -2867,0 +2872 @@
++	recycleSentDatagrams(p.Frames)
+@@ -3183,0 +3189,6 @@
++	return c.SendDatagramWithPrefix(nil, p)
++}
++
++// SendDatagramWithPrefix queues prefix followed by p in one private buffer.
++// The caller may reuse both slices as soon as this method returns.
++func (c *Conn) SendDatagramWithPrefix(prefix, p []byte) error {
+@@ -3197 +3208 @@
+-	if protocol.ByteCount(len(p)) > maxDataLen || params.MaxDatagramFrameSize == 1 {
++	if protocol.ByteCount(len(p)) > maxDataLen-protocol.ByteCount(len(prefix)) || params.MaxDatagramFrameSize == 1 {
+@@ -3200,2 +3211,3 @@
+-	f.Data = make([]byte, len(p))
+-	copy(f.Data, p)
++	f.Data = takeDatagramBuffer(len(prefix) + len(p))
++	n := copy(f.Data, prefix)
++	copy(f.Data[n:], p)
+--- a/received_packet_queue.go
++++ b/received_packet_queue.go
+@@ -37 +37 @@
+-func (q *receivedPacketQueue) Push(p receivedPacket, source *pathReceiver) bool {
++func (q *receivedPacketQueue) Push(p receivedPacket, source *pathReceiver, mainLimit int) bool {
+@@ -42 +42 @@
+-		if q.main.Len() >= protocol.MaxConnUnprocessedPackets {
++		if q.main.Len() >= mainLimit {
+--- a/config.go
++++ b/config.go
+@@ -52,2 +52,2 @@
+-	if config.InitialPacketSize > protocol.MaxPacketBufferSize {
+-		config.InitialPacketSize = protocol.MaxPacketBufferSize
++	if config.InitialPacketSize > protocol.StandardPacketSize {
++		config.InitialPacketSize = protocol.StandardPacketSize
+--- a/internal/protocol/protocol.go
++++ b/internal/protocol/protocol.go
+@@ -108 +108 @@
+-// MaxPacketBufferSize maximum packet size of any QUIC packet, based on
++// StandardPacketSize is the usual maximum QUIC packet size, based on
+@@ -112 +112,5 @@
+-const MaxPacketBufferSize = 1452
++const StandardPacketSize = 1452
++
++// MaxPacketBufferSize also accommodates WebTransport probes up to
++// the BraidPath endpoint limit. A larger buffer grants no send credit.
++const MaxPacketBufferSize = 1744
+--- a/internal/utils/connstats.go
++++ b/internal/utils/connstats.go
+@@ -7,0 +8,7 @@
++	BraidPathReturnUS atomic.Uint64
++	BraidPathShortOpening atomic.Bool
++	BraidPathSessions atomic.Int32
++	BraidPathBulkEnd  atomic.Uint64
++	BraidPathPaceEnd  atomic.Int64
++	BraidPathBulkWrites atomic.Int32
++
+--- a/streams_map_incoming.go
++++ b/streams_map_incoming.go
+@@ -38,0 +39 @@
++	bpBatchCredit        bool
+@@ -118,0 +120 @@
++		limit := m.maxStream
+@@ -122 +124 @@
+-			ErrorMessage: fmt.Sprintf("peer tried to open stream %d (current limit: %d)", id, m.maxStream),
++			ErrorMessage: fmt.Sprintf("peer tried to open stream %d (current limit: %d)", id, limit),
+@@ -150,0 +153,3 @@
++	if m.bpBatchCredit && m.braidPathCreditLow() {
++		m.queueStreamCredit()
++	}
+@@ -213,0 +219,4 @@
++	m.queueStreamCredit()
++}
++
++func (m *incomingStreamsMap[T]) queueStreamCredit() {
+@@ -218 +227,4 @@
+-		if maxStream <= protocol.MaxStreamID {
++		if m.bpBatchCredit && !m.braidPathCreditLow() && maxStream < m.maxStream+4*braidPathCreditBatch {
++			return
++		}
++		if maxStream > m.maxStream && maxStream <= protocol.MaxStreamID {
+--- a/internal/ackhandler/sent_packet_handler.go
++++ b/internal/ackhandler/sent_packet_handler.go
+@@ -155 +155 @@
+-	congestion := congestion.NewRenoSender(rttStats, initialMaxDatagramSize, qlogger)
++	congestion := congestion.NewRenoSender(rttStats, connStats, initialMaxDatagramSize, qlogger)
+@@ -470 +470,5 @@
+-			h.congestion.MaybeExitSlowStart()
++			// During an upload, delayed ACKs for sparse replies say little about
++			// the return path. Sample HyStart on a busy flight, as in Reno growth.
++			if h.connStats.BraidPathSessions.Load() == 0 || h.bytesInFlight > h.congestion.GetCongestionWindow()/2 {
++				h.congestion.MaybeExitSlowStart()
++			}
+@@ -518,0 +523 @@
++	before := h.bytesInFlight
+@@ -530,0 +536,4 @@
++	if before > h.bytesInFlight && (h.connStats.BraidPathPaceEnd.Load() != 0 ||
++		h.connStats.BytesSent.Load() <= 16<<10 && h.connStats.BraidPathSessions.Load() > 0) {
++		h.congestion.OnDelivery(rcvTime, before-h.bytesInFlight)
++	}
+@@ -985 +994 @@
+-					h.congestion.OnCongestionEvent(pn)
++					h.congestion.OnPacketLost(pn)
+@@ -1275 +1284 @@
+-	h.congestion = congestion.NewRenoSender(h.rttStats, initialMaxDatagramSize, h.qlogger)
++	h.congestion = congestion.NewRenoSender(h.rttStats, h.connStats, initialMaxDatagramSize, h.qlogger)
+--- a/internal/congestion/interface.go
++++ b/internal/congestion/interface.go
+@@ -16,0 +17,2 @@
++	OnDelivery(now monotime.Time, bytes protocol.ByteCount)
++	OnPacketLost(number protocol.PacketNumber)
+--- a/internal/congestion/reno_sender.go
++++ b/internal/congestion/reno_sender.go
+@@ -42,0 +43,4 @@
++	connStats       *utils.ConnectionStats
++	bulk            bulkDelivery
++	opening         openingTrain
++	lossEnd         monotime.Time
+@@ -76,0 +81 @@
++	connStats *utils.ConnectionStats,
+@@ -80 +85 @@
+-	return newRenoSender(
++	c := newRenoSender(
+@@ -85,0 +91,2 @@
++	c.connStats = connStats
++	return c
+@@ -136,0 +144,3 @@
++	if isRetransmittable && c.opening.acked >= openingBytes {
++		c.startOpening(sentTime)
++	}
+@@ -137 +147,3 @@
+-	c.pacer.SentPacket(sentTime, bytes, c.pacingRate())
++	rate := c.pacingRate()
++	c.pacer.SentPacket(sentTime, bytes, rate)
++	c.boundBurst(sentTime, bytes, rate)
+@@ -181 +193 @@
+-func (c *renoSender) OnCongestionEvent(packetNumber protocol.PacketNumber) {
++func (c *renoSender) cutWindow(packetNumber protocol.PacketNumber, factor float64) {
+@@ -201 +213 @@
+-	c.congestionWindow = protocol.ByteCount(float64(c.congestionWindow) * renoBeta)
++	c.congestionWindow = protocol.ByteCount(float64(c.congestionWindow) * factor)
+@@ -259 +271 @@
+-		c.congestionWindow += c.maxDatagramSize
++		c.congestionWindow += c.startupIncrement(priorInFlight)
+@@ -266 +278 @@
+-	if c.numAckedPackets >= uint64(c.congestionWindow/c.maxDatagramSize) {
++	if c.numAckedPackets >= c.acksPerIncrement() {
+@@ -278 +290 @@
+-	return slowStartLimited || availableBytes <= maxBurstPackets*c.maxDatagramSize
++	return slowStartLimited || availableBytes <= maxBurstPackets*c.maxDatagramSize || c.batchLimited(availableBytes)
+@@ -292 +304,7 @@
+-	if c.inSlowStart() {
++	if c.bulk.limit != 0 && c.bulkActive(monotime.Now()) {
++		return min(c.bulk.limit, c.bandwidthEstimate()*5/4)
++	}
++	if pace := c.openingPace(); pace != 0 && c.bulkActive(monotime.Now()) {
++		return pace
++	}
++	if c.inSlowStart() && !c.largeBulkFlight() {
+--- a/datagram_queue.go
++++ b/datagram_queue.go
+@@ -5,0 +6 @@
++	"sync/atomic"
+@@ -19,0 +21,2 @@
++	bp atomic.Pointer[func([]byte) bool]
++
+@@ -105 +108 @@
+-// HandleDatagramFrame handles a received DATAGRAM frame.
++// HandleDatagramFrame borrows the packet only until it returns.
+@@ -107,2 +110,3 @@
+-	data := make([]byte, len(f.Data))
+-	copy(data, f.Data)
++	if receive := h.bp.Load(); receive != nil && (*receive)(f.Data) {
++		return
++	}
+@@ -111,0 +116,2 @@
++		data := make([]byte, len(f.Data))
++		copy(data, f.Data)
+--- a/internal/wire/datagram_frame.go
++++ b/internal/wire/datagram_frame.go
+@@ -42,2 +42,2 @@
+-	f.Data = make([]byte, length)
+-	copy(f.Data, b)
++	// The receiver must consume the view synchronously or copy it before queuing.
++	f.Data = b[:length:length]
+--- a/http3/conn.go
++++ b/http3/conn.go
+@@ -342,2 +341,0 @@
+-	// TODO: this creates a lot of garbage and an additional copy
+-	data := make([]byte, 0, len(b)+8)
+@@ -345,2 +343,2 @@
+-	data = quicvarint.Append(data, uint64(streamID/4))
+-	data = append(data, b...)
++	var buf [8]byte
++	prefix := quicvarint.Append(buf[:0], quarterStreamID)
+@@ -351 +349 @@
+-				Length:        len(data),
++				Length:        len(prefix) + len(b),
+@@ -356 +354 @@
+-	return c.conn.SendDatagram(data)
++	return c.conn.SendDatagramWithPrefix(prefix, b)

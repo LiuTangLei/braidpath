@@ -22,7 +22,7 @@ pub struct Identity {
     pub key: String,
     pub token: String,
 }
-fn secret() -> String {
+pub(crate) fn secret() -> String {
     use rand::TryRngCore;
     let mut bytes = [0; 32];
     rand::rngs::OsRng

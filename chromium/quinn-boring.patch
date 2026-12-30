@@ -1,0 +1,71 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -21,2 +21,2 @@
+-boring = "4"
+-boring-sys = "4"
++boring = "=5.6.0"
++boring-sys = "=5.7.2"
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -19,0 +20 @@
++mod wt_profile;
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -9 +9 @@
+-use bytes::{Bytes, BytesMut};
++use bytes::Bytes;
+@@ -33 +33,7 @@
+-
++        builder.set_default_verify_paths()?;
++        builder.set_verify(boring::ssl::SslVerifyMode::PEER);
++        Self::from_builder(builder)
++    }
++
++    /// The caller installs a verifier on the context before constructing this client.
++    pub fn from_builder(mut builder: SslContextBuilder) -> Result<Self> {
+@@ -38,2 +43,0 @@
+-        builder.set_default_verify_paths()?;
+-
+@@ -59,2 +63,3 @@
+-        // For clients, verification of the server is on by default.
+-        ctx.verify_peer(true);
++        // Preserve the builder's verifier, including on resumed handshakes.
++        // SAFETY: the context is still uniquely owned here.
++        unsafe { bffi::SSL_CTX_set_reverify_on_resume(ctx.as_ptr(), 1) };
+@@ -135 +140,4 @@
+-        let version = QuicVersion::parse(version).unwrap();
++        if version != 1 {
++            return Err(ConnectError::UnsupportedVersion);
++        }
++        let version = QuicVersion::V1;
+@@ -164 +172 @@
+-        let mut ssl = Ssl::new(&cfg.ctx).unwrap();
++        let mut ssl = Ssl::new(&cfg.ctx)?;
+@@ -170,0 +179,11 @@
++        // Advertise h3 ALPS using the current code point and empty settings.
++        // SAFETY: this is a fresh client SSL, the protocol is a static byte
++        // slice, and the zero-length settings reference no caller data.
++        unsafe {
++            bffi::SSL_set_alps_use_new_codepoint(ssl.as_ptr(), 1);
++            if bffi::SSL_add_application_settings(ssl.as_ptr(), b"h3".as_ptr(), 2, b"".as_ptr(), 0)
++                != 1
++            {
++                return Err(ConnectError::EndpointStopping.into());
++            }
++        }
+@@ -182 +201,3 @@
+-        ssl.set_quic_transport_params(&encode_params(params))
++        let encoded =
++            crate::wt_profile::client_parameters(params).ok_or(ConnectError::EndpointStopping)?;
++        ssl.set_quic_transport_params(&encoded)
+@@ -382,0 +404,3 @@
++        if let Some(peer) = self.state.ssl.get_peer_quic_transport_params() {
++            crate::wt_profile::check_version(peer)?;
++        }
+@@ -416,6 +439,0 @@
+-
+-fn encode_params(params: &TransportParameters) -> Bytes {
+-    let mut out = BytesMut::with_capacity(128);
+-    params.write(&mut out);
+-    out.freeze()
+-}

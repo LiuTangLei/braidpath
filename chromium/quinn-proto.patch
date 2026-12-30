@@ -1,0 +1,45 @@
+--- a/src/config/transport.rs
++++ b/src/config/transport.rs
+@@ -43,0 +44 @@
++    pub(crate) ack_decimation: bool,
+@@ -249,0 +251,7 @@
++        self
++    }
++
++    /// Batch local acknowledgments for a bulk data connection after startup.
++    /// Does not request the ACK_FREQUENCY extension or change the wire parameters.
++    pub fn ack_decimation(&mut self, enabled: bool) -> &mut Self {
++        self.ack_decimation = enabled;
+@@ -389,0 +398 @@
++            ack_decimation: false,
+@@ -426,0 +436 @@
++            ack_decimation,
+@@ -455,0 +466 @@
++            .field("ack_decimation", ack_decimation)
+--- a/src/connection/ack_frequency.rs
++++ b/src/connection/ack_frequency.rs
+@@ -19 +19 @@
+-    last_ack_frequency_frame: Option<u64>,
++    pub(super) last_ack_frequency_frame: Option<u64>,
+--- a/src/connection/spaces.rs
++++ b/src/connection/spaces.rs
+@@ -658,0 +659,4 @@
++    }
++
++    pub(super) fn decimate(&mut self) {
++        self.ack_eliciting_threshold = 6;
+--- a/src/connection/mod.rs
++++ b/src/connection/mod.rs
+@@ -3020,0 +3021,12 @@
++        // Keep immediate gap notifications and piggybacking. On a busy
++        // transfer use the same threshold as the BraidPath gateway. Never
++        // override a peer request or change how we acknowledge the handshake.
++        if self.config.ack_decimation
++            && number >= 128
++            && (number >= 1024 || self.path.rtt.min() <= Duration::from_millis(50))
++            && self.ack_frequency.last_ack_frequency_frame.is_none()
++        {
++            space.pending_acks.decimate();
++            self.ack_frequency.max_ack_delay = (self.path.rtt.min() / 4)
++                .clamp(Duration::from_millis(1), Duration::from_millis(8));
++        }

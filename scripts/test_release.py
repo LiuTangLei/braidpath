@@ -68,6 +68,43 @@ class ReleaseBoundaryTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode == 0, valid, result.stderr)
 
+    def stage_h3(self, directory):
+        binary = directory / 'program'
+        files = {name: name.encode() for name in ['LICENSE', 'NOTICE', 'README.md']}
+        files['revision'] = release.release_revision()
+        caddy = {'Caddyfile': b'site', **{'licenses/' + k: k.encode() for k in release.GO_LICENSES}}
+        for platform in release.H3_PLATFORMS:
+            binary.write_bytes(binary_header('fixture-' + platform))
+            release.write_archive(directory, 'caddy', platform, binary, {**files, **caddy})
+            release.write_archive(directory, 'chromium', platform, binary, {**files, 'LICENSES.txt': b'licenses'})
+        binary.unlink()
+
+    def test_same_version_archive_from_another_commit_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            binary = directory / 'program'
+            binary.write_bytes(binary_header('fixture-linux-arm64'))
+            files = {k: k.encode() for k in ['LICENSE', 'NOTICE', 'README.md', 'LICENSES.txt']}
+            files['revision'] = b'0' * 40 + b'\n'
+            release.write_archive(directory, 'chromium', 'linux-arm64', binary, files)
+            with self.assertRaisesRegex(ValueError, 'wrong release revision'):
+                release.validate_archive(directory, 'chromium', 'linux-arm64')
+
+    def test_archived_gateway_must_match_platform_and_include_licenses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            self.stage_h3(directory)
+            path = directory / release.archive_name('caddy', 'linux-arm64')
+            self.assertTrue(path.is_file())
+            binary = directory / 'program'
+            binary.write_bytes(binary_header('fixture-linux-amd64'))
+            with self.assertRaisesRegex(ValueError, 'wrong machine'):
+                release.write_archive(directory, 'caddy', 'linux-arm64', binary, {})
+            binary.write_bytes(binary_header('fixture-linux-arm64'))
+            release.write_archive(directory, 'caddy', 'linux-arm64', binary, {})
+            with self.assertRaisesRegex(ValueError, 'unexpected archive contents'):
+                release.validate_archive(directory, 'caddy', 'linux-arm64')
+
     def test_complete_manifest_matches_all_platform_assets(self):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
@@ -77,6 +114,12 @@ class ReleaseBoundaryTests(unittest.TestCase):
             for name in ['install.sh', 'install.ps1', 'LICENSE', 'NOTICE']:
                 names.append(name)
                 (directory / name).write_bytes(name.encode('ascii'))
+            with self.assertRaises(FileNotFoundError):
+                release.checksums(directory)
+            self.stage_h3(directory)
+            names.extend(release.archive_name(kind, platform)
+                         for platform in ['linux-amd64', 'linux-arm64', 'darwin-arm64']
+                         for kind in ['chromium', 'caddy'])
             release.checksums(directory)
             manifest = directory / 'SHA256SUMS'
             original = manifest.read_bytes()

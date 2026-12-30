@@ -29,7 +29,7 @@ class InstallerTests(unittest.TestCase):
         self.command('getconf', 'echo "$TEST_BITS"')
         self.command('sysctl', 'echo 0')
         self.binary = self.root / 'fixture'
-        self.binary.write_text('#!/bin/sh\nif [ "$1" = --version ]; then echo "braidpath 1.0.0"; else printf "%s\\n" "$@"; fi\n')
+        self.binary.write_text('#!/bin/sh\nif [ "$1" = --version ]; then echo "braidpath 1.1.0"; else printf "%s\\n" "$@"; fi\n')
         self.binary.chmod(0o755)
 
     def command(self, name, body):
@@ -47,7 +47,7 @@ class InstallerTests(unittest.TestCase):
         (self.root / asset).write_bytes(self.binary.read_bytes())
         digest = hashlib.sha256(self.binary.read_bytes()).hexdigest()
         (self.root / 'SHA256SUMS').write_text(f'{digest}  {asset}\n')
-        (self.root / 'latest').write_text('{"tag_name":"v1.0.0"}')
+        (self.root / 'latest').write_text('{"tag_name":"v1.1.0"}')
         self.command('curl', '''url=; output=
 while [ "$#" -gt 0 ]; do
  case "$1" in https://*) url=$1; shift;; -o) output=$2; shift 2;; *) shift;; esac
@@ -110,17 +110,28 @@ cp "$TEST_PAYLOAD/${url##*/}" "$output"''')
         self.assertEqual(result.splitlines(),values)
         self.assertFalse(marker.exists())
 
-    def test_previous_major_requires_a_separate_prefix(self):
+    def test_previous_series_requires_a_separate_prefix(self):
         self.run_install('--local', self.binary)
         receipt = self.prefix/'lib/braidpath/installed'
         binary = self.prefix/'bin/braidpath'
-        receipt.write_text('BraidPath installer v1\nnone\nbraidpath 0.7.7\n')
-        binary.write_bytes(b'previous installation')
+        for version in ('0.7.7', '1.0.1'):
+            with self.subTest(version=version):
+                old = f'BraidPath installer v1\nnone\nbraidpath {version}\n'
+                receipt.write_text(old)
+                binary.write_bytes(b'previous installation')
+                result = self.run_install('--local', self.binary, success=False)
+                self.assertIn('separate --prefix', result.stderr)
+                self.assertEqual(binary.read_bytes(), b'previous installation')
+                self.assertEqual(receipt.read_text(), old)
+                self.assertFalse((receipt.parent/'install.lock').exists())
+
+    def test_reject_wrong_series_before_installing(self):
+        result = self.run_install('--version', 'v1.0.1', success=False)
+        self.assertIn('1.1.x release', result.stderr)
+        self.binary.write_text(self.binary.read_text().replace('1.1.0', '1.0.1'))
         result = self.run_install('--local', self.binary, success=False)
-        self.assertIn('separate --prefix', result.stderr)
-        self.assertEqual(binary.read_bytes(), b'previous installation')
-        self.assertIn('braidpath 0.7.7', receipt.read_text())
-        self.assertFalse((receipt.parent/'install.lock').exists())
+        self.assertIn('1.1.x executable', result.stderr)
+        self.assertFalse((self.prefix/'bin/braidpath').exists())
 
     def test_checksum_failure_preserves_installed_binary(self):
         self.run_install('--local',self.binary)
@@ -133,8 +144,8 @@ cp "$TEST_PAYLOAD/${url##*/}" "$output"''')
         self.download_fixture()
         self.run_install()
         result=self.run_install('--check')
-        self.assertIn('Installed: braidpath 1.0.0',result.stdout)
-        self.assertIn('Latest: v1.0.0',result.stdout)
+        self.assertIn('Installed: braidpath 1.1.0',result.stdout)
+        self.assertIn('Latest: v1.1.0',result.stdout)
 
     def test_duplicate_missing_and_corrupt_downloads_fail_closed(self):
         self.download_fixture()
@@ -147,7 +158,7 @@ cp "$TEST_PAYLOAD/${url##*/}" "$output"''')
 
     def test_wrong_version_and_unmanaged_binary_are_not_replaced(self):
         self.download_fixture()
-        self.run_install('--version','v1.9.9',success=False)
+        self.run_install('--version','v1.1.9',success=False)
         self.prefix.joinpath('bin').mkdir(parents=True)
         destination=self.prefix/'bin/braidpath'
         destination.write_text('user file')

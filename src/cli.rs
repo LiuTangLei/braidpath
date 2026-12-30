@@ -63,10 +63,9 @@ pub enum Command {
     Sink(Sink),
 }
 
-#[derive(Args)]
+#[derive(Args, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Services {
-    #[arg(long)]
-    pub listen: SocketAddr,
     /// Fixed UDP destination
     #[arg(long)]
     pub target: Option<SocketAddr>,
@@ -82,14 +81,25 @@ pub struct Services {
     /// Aggregate outbound payload ceiling in bits/s (automatic if omitted)
     #[arg(long,value_parser=clap::value_parser!(u64).range(8000..))]
     pub max_rate_bps: Option<u64>,
+}
+
+#[derive(Args)]
+pub struct Endpoint {
+    #[arg(long)]
+    pub listen: SocketAddr,
+    #[command(flatten)]
+    pub services: Services,
     #[command(flatten)]
     pub stats: Stats,
 }
 
 #[derive(Args)]
 pub struct Server {
+    /// Serve a dedicated HTTP/3 WebTransport origin for this DNS name.
+    #[arg(long)]
+    pub webtransport_domain: Option<String>,
     #[command(flatten)]
-    pub services: Services,
+    pub endpoint: Endpoint,
     #[arg(long)]
     pub cert: PathBuf,
     #[arg(long)]
@@ -101,7 +111,7 @@ pub struct Server {
 #[derive(Args)]
 pub struct MeshServer {
     #[command(flatten)]
-    pub services: Services,
+    pub endpoint: Endpoint,
     #[arg(long)]
     pub dir: PathBuf,
     #[arg(long)]
@@ -180,14 +190,18 @@ pub struct Forward {
 
 #[derive(Args)]
 pub struct Client {
+    /// Connect using WebTransport over HTTP/3.
+    #[arg(long)]
+    pub webtransport: bool,
     #[command(flatten)]
     pub forward: Forward,
     #[arg(long, required = true)]
-    pub entrance: Vec<SocketAddr>,
+    pub entrance: Vec<String>,
     #[arg(long)]
     pub server_name: String,
-    #[arg(long)]
-    pub ca: PathBuf,
+    /// Trust this PEM bundle, or pin a short-lived leaf in the BoringSSL build. WebTransport defaults to public roots.
+    #[arg(long, required_unless_present = "webtransport")]
+    pub ca: Option<PathBuf>,
     #[arg(long)]
     pub token_file: PathBuf,
     #[arg(long)]

@@ -91,7 +91,7 @@ if [ -z "$architecture" ]; then
         i386|i486|i586|i686|x86) architecture=386;;
         armv7*|armv8l) architecture=armv7;;
         armv6*) architecture=armv6;;
-        *) fail "No release target for $(uname -m); see docs/install.md";;
+        *) fail "No release target for $(uname -m). See scripts/release-targets.json for supported platforms.";;
     esac
     # Select the userspace ABI, which can differ from the running Linux kernel.
     if [ "$os" = linux ]; then
@@ -199,8 +199,8 @@ if [ -f "$metadata/installed" ]; then
     [ "$(sed -n '1p' "$metadata/installed")" = 'BraidPath installer v1' ] || fail 'Unrecognized installation receipt'
     if [ "$operation" = install ]; then
         case "$(sed -n '3p' "$metadata/installed")" in
-            'braidpath 1.'*) ;;
-            *) fail 'Cannot upgrade this installation in place. Use a separate --prefix and --service none for BraidPath 1.x.' ;;
+            'braidpath 1.1.'[0-9]*) ;;
+            *) fail 'Cannot upgrade this installation in place. Use a separate --prefix and --service none for BraidPath 1.1.x.' ;;
         esac
     fi
     previous_service=$(sed -n '2p' "$metadata/installed")
@@ -238,7 +238,7 @@ if [ -n "$local_file" ]; then
     cp "$local_file" "$work/braidpath"
 else
     [ -n "$version" ] || latest
-    case "$version" in v1.*) ;; *) fail 'A BraidPath 1.x release is required. Use --local for a source build.';; esac
+    case "$version" in v1.1.[0-9]*) ;; *) fail 'A BraidPath 1.1.x release is required. Use --local for a source build.';; esac
     base=$REPO/releases/download/$version
     fetch "$base/SHA256SUMS" "$work/SHA256SUMS" || fail "Missing release checksums for $version"
     expected_hash=$(awk -v name="$asset" '$2 == name {print $1}' "$work/SHA256SUMS")
@@ -256,7 +256,7 @@ if [ -n "$expected_hash" ]; then
 fi
 chmod 755 "$work/braidpath"
 binary_version=$("$work/braidpath" --version) || fail 'Binary cannot run on this OS/architecture; installed binary was not changed'
-case "$binary_version" in 'braidpath 1.'*) ;; *) fail 'Expected a BraidPath 1.x executable';; esac
+case "$binary_version" in 'braidpath 1.1.'[0-9]*) ;; *) fail 'Expected a BraidPath 1.1.x executable';; esac
 [ -z "$version" ] || [ "$binary_version" = "braidpath ${version#v}" ] || fail 'Binary version does not match release tag'
 
 # One argument per line: no shell evaluation of configuration or credentials.

@@ -1,0 +1,39 @@
+--- a/connection.go
++++ b/connection.go
+@@ -2681 +2681 @@
+-	if c.conn.capabilities().GSO {
++	if c.conn.capabilities().GSO || c.connStats.BraidPathSessions.Load() > 0 {
+--- a/internal/udp/conn_darwin.go
++++ b/internal/udp/conn_darwin.go
+@@ -27,3 +27,2 @@
+-// ReadBatch only returns a single packet on OSX,
+-// see https://godoc.org/golang.org/x/net/ipv4#PacketConn.ReadBatch.
+-const batchSize = 1
++// Apple sockets use one packet until a WebTransport session opts in.
++const batchSize = 16
+--- a/internal/udp/conn_oob.go
++++ b/internal/udp/conn_oob.go
+@@ -116 +116 @@
+-		bc = ipv4.NewPacketConn(c)
++		bc = newAppleSocket(c, rawConn)
+@@ -155 +155,5 @@
+-		n, err := c.batchConn.ReadBatch(c.messages, 0)
++		messages := c.messages
++		if _, ok := c.batchConn.(*appleSocket); !ok {
++			messages = messages[:1:1]
++		}
++		n, err := c.batchConn.ReadBatch(messages, 0)
+@@ -156,0 +161,2 @@
++			// A temporary error must not make unread slots appear valid on retry.
++			c.messages = c.messages[:0]
+@@ -230,6 +235,0 @@
+-	if gsoSize > 0 {
+-		if !c.Capabilities().GSO {
+-			panic("GSO disabled")
+-		}
+-		oob = appendUDPSegmentSizeMsg(oob, gsoSize)
+-	}
+@@ -247,0 +248,3 @@
++	if gsoSize > 0 && len(b) > int(gsoSize) {
++		return c.batchConn.(*appleSocket).send(b, oob, addr.(*net.UDPAddr), int(gsoSize))
++	}

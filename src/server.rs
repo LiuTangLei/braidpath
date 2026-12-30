@@ -1,6 +1,6 @@
 use crate::*;
 use crate::{
-    credentials::{Cluster, Identity},
+    credentials::Cluster,
     mesh::Mesh,
     path::{Budget, Path},
     session::Session,
@@ -9,23 +9,35 @@ use crate::{
 use parking_lot::Mutex;
 use quinn::{Connection, SendStream};
 use serde_json::json;
-use std::{collections::HashMap, fs, sync::Weak};
+use std::{collections::HashMap, sync::Weak};
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 
+pub mod caddy;
+
 pub async fn standalone(args: cli::Server) -> Result<()> {
-    let identity = Identity {
-        cert: fs::read_to_string(args.cert)?,
-        key: fs::read_to_string(args.key)?,
-        token: credentials::token(&args.token_file)?,
-    };
-    run(args.services, identity, None).await
+    if let Some(name) = args.webtransport_domain.as_deref() {
+        ensure!(
+            rustls::pki_types::DnsName::try_from(name).is_ok()
+                && !name.ends_with('.')
+                && !name.contains('_'),
+            "expected one WebTransport DNS hostname"
+        );
+    }
+    let token = credentials::token(&args.token_file)?;
+    let tls = net::server_tls(
+        &std::fs::read_to_string(args.cert)?,
+        &std::fs::read_to_string(args.key)?,
+    )?;
+    run(args.endpoint, tls, token, None, args.webtransport_domain).await
 }
+
 pub async fn mesh(args: cli::MeshServer) -> Result<()> {
     mesh::Node::validate_id(&args.id)?;
     let (cluster, identity, _lock) = Cluster::load(&args)?;
     let state = Mesh::new(&args, cluster)?;
-    run(args.services, identity, Some(state)).await
+    let tls = net::server_tls(&identity.cert, &identity.key)?;
+    run(args.endpoint, tls, identity.token, Some(state), None).await
 }
 
 // Parallel paths must agree on the epoch before any handshake completes.
@@ -56,7 +68,199 @@ async fn reply(mut tx: SendStream, value: Reply) -> Result<()> {
     timeout(Duration::from_secs(4), tx.stopped()).await??;
     Ok(())
 }
+async fn wt_send(
+    session: &web_transport_quinn::Session,
+    value: Reply,
+) -> Result<web_transport_quinn::SendStream> {
+    let data = serde_json::to_vec(&value)?;
+    ensure!(data.len() <= wire::MAX_CONTROL, "control limit exceeded");
+    let mut tx = session.open_uni().await?;
+    tx.write_all(&data).await?;
+    tx.finish()?;
+    Ok(tx)
+}
+async fn wt_reply(session: &web_transport_quinn::Session, value: Reply) -> Result<()> {
+    let tx = wt_send(session, value).await?;
+    timeout(Duration::from_secs(4), tx.stopped()).await??;
+    Ok(())
+}
 impl Server {
+    fn new(config: cli::Services, token: String, mesh: Option<Arc<Mesh>>) -> Arc<Self> {
+        Arc::new(Self {
+            budget: Budget::new(config.max_rate_bps, vec![]),
+            services: Arc::new(config),
+            mesh,
+            token,
+            sessions: Mutex::default(),
+            relay: Arc::default(),
+        })
+    }
+
+    async fn webtransport(
+        &self,
+        conn: Connection,
+        confirmed: quinn::ZeroRttAccepted,
+        domain: Option<&str>,
+    ) -> Result<()> {
+        let hello = conn
+            .handshake_data()
+            .and_then(|h| h.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+            .context("missing TLS handshake")?;
+        let name = hello.server_name.as_deref().context("missing SNI")?;
+        ensure!(
+            domain.is_some_and(|d| d.eq_ignore_ascii_case(name))
+                || self
+                    .mesh
+                    .as_ref()
+                    .is_some_and(|m| name == credentials::MESH_NAME
+                        || name == credentials::node_name(&m.me.id)),
+            "unexpected TLS name"
+        );
+        let req = timeout(
+            Duration::from_secs(6),
+            web_transport_quinn::Request::accept(conn.clone()),
+        )
+        .await??;
+        ensure!(
+            req.url
+                .host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case(name))
+                && req.url.path() == "/transport"
+                && req.url.query().is_none(),
+            "wrong origin"
+        );
+        let request = self.authorize(&req.headers)?;
+        let session = req.ok().await?;
+        self.serve_session(conn, confirmed, session, request).await
+    }
+
+    fn authorize(&self, headers: &http::HeaderMap) -> Result<Request> {
+        let bearer = headers
+            .get(http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .context("missing credential")?;
+
+        let value = headers.get("bp-admission").context("missing admission")?;
+        ensure!(value.len() <= 4096, "oversized admission");
+        let request: Request = serde_json::from_slice(value.as_bytes())?;
+        let valid = match &request {
+            Request::Peer(_) => self
+                .mesh
+                .as_ref()
+                .is_some_and(|m| matches(bearer, &m.cluster.membership)),
+            _ => matches(bearer, &self.token),
+        };
+        ensure!(valid, "invalid credential");
+        Ok(request)
+    }
+
+    async fn serve_session(
+        &self,
+        conn: Connection,
+        confirmed: quinn::ZeroRttAccepted,
+        session: web_transport_quinn::Session,
+        mut request: Request,
+    ) -> Result<()> {
+        if matches!(request, Request::QualifyGame) {
+            wt_send(&session, Reply::Qualified).await?;
+            let data = timeout(Duration::from_secs(5), async {
+                let mut rx = session.accept_uni().await?;
+                Ok::<_, anyhow::Error>(rx.read_to_end(4096).await?)
+            })
+            .await??;
+            request = serde_json::from_slice(&data)?;
+            ensure!(
+                matches!(request, Request::Attach { game: true, .. }),
+                "expected game attach"
+            );
+        }
+        let confirm = async {
+            timeout(Duration::from_secs(6), confirmed).await?;
+            ensure!(conn.close_reason().is_none(), "handshake failed");
+            Ok::<_, anyhow::Error>(())
+        };
+        if let Request::Attach {
+            group,
+            game,
+            route,
+            standby,
+        } = request
+        {
+            let epoch = self.reserve(group, game)?;
+            wt_send(
+                &session,
+                Reply::Attached {
+                    epoch: *epoch,
+                    queue_packets: 0,
+                },
+            )
+            .await?;
+            confirm.await?;
+            return self.attach(
+                group,
+                game,
+                &epoch,
+                Path::new(session, 0, "incoming".into(), route, standby, 0),
+            );
+        }
+        confirm.await?;
+        let Some(mesh) = &self.mesh else {
+            return wt_reply(&session, Reply::Denied).await;
+        };
+        match request {
+            Request::Directory | Request::Health => {
+                let health = matches!(request, Request::Health).then(|| {
+                    let sessions = self.sessions.lock().values().filter_map(Slot::active).collect::<Vec<_>>();
+                    json!({"version":env!("CARGO_PKG_VERSION"),"unix_ms":status::now_ms(),
+                        "sessions":sessions.len(),"paths":sessions.iter().map(|s|s.paths.0.read().len()).sum::<usize>(),
+                        "streams":sessions.iter().map(|s|s.streams.lock().len()).sum::<usize>(),
+                        "udp_flows":sessions.iter().map(|s|s.dgrams.len()).sum::<usize>(),"relay":self.relay.report()})
+                });
+                wt_reply(
+                    &session,
+                    Reply::Members {
+                        nodes: mesh.nodes(),
+                        health,
+                    },
+                )
+                .await
+            }
+            Request::Peer(node) => {
+                mesh.update(node, true)?;
+                wt_reply(
+                    &session,
+                    Reply::Members {
+                        nodes: mesh.nodes(),
+                        health: None,
+                    },
+                )
+                .await
+            }
+            Request::Lease { exit } => {
+                let Some(node) = mesh
+                    .nodes()
+                    .into_iter()
+                    .find(|n| n.id == exit && n.id != mesh.me.id)
+                else {
+                    return wt_reply(&session, Reply::Denied).await;
+                };
+                let socket = relay::lease(mesh.listen, mesh.ports)?;
+                wt_send(&session, Reply::Leased(socket.local_addr()?.port())).await?;
+
+                let source = conn.remote_address().ip().to_canonical();
+                let dest = node
+                    .addresses()
+                    .find(|a| a.is_ipv4() == source.is_ipv4())
+                    .unwrap_or(node.address);
+                tokio::select! {
+                    _ = conn.closed() => Ok(()),
+                    r = relay::forward(socket, dest, vec![source], self.budget.clone(), self.relay.clone(), 1) => r,
+                }
+            }
+            Request::Attach { .. } | Request::QualifyGame => bail!("invalid control"),
+        }
+    }
     fn report(&self) -> serde_json::Value {
         let sessions: Vec<_> = self
             .sessions
@@ -130,14 +334,7 @@ impl Server {
             secret,
             mut request,
         } = timeout(Duration::from_secs(5), wire::read(&mut rx, 4096)).await??;
-        let valid = match &request {
-            Request::Peer(_) => self
-                .mesh
-                .as_ref()
-                .is_some_and(|m| matches(&secret, &m.cluster.membership)),
-            _ => matches(&secret, &self.token),
-        };
-        if !valid {
+        if !matches(&secret, &self.token) {
             return reply(tx, Reply::Denied).await;
         }
         // A measured candidate does not own a session or a path slot.
@@ -168,91 +365,54 @@ impl Server {
             let epoch = self.reserve(group, game)?;
             // Send only the admission receipt early. Never expose a path
             // to user traffic until the client has proved handshake ownership.
-            wire::send(&mut tx, &Reply::Attached { epoch: *epoch }).await?;
+            wire::send(
+                &mut tx,
+                &Reply::Attached {
+                    epoch: *epoch,
+                    queue_packets: 0,
+                },
+            )
+            .await?;
             confirm.await?;
             return self.attach(
                 group,
                 game,
                 &epoch,
-                Path::new(conn, 0, "incoming".into(), route, standby),
+                Path::new(
+                    web_transport_quinn::Session::raw(conn),
+                    0,
+                    "incoming".into(),
+                    route,
+                    standby,
+                    0,
+                ),
             );
         }
-        let Some(mesh) = &self.mesh else {
-            return reply(tx, Reply::Denied).await;
-        };
-        match request {
-            Request::Directory | Request::Health => {
-                let health = matches!(request, Request::Health).then(|| {
-                    let sessions = self.sessions.lock().values().filter_map(Slot::active).collect::<Vec<_>>();
-                    json!({"version":env!("CARGO_PKG_VERSION"),"unix_ms":status::now_ms(),
-                        "sessions":sessions.len(),"paths":sessions.iter().map(|s|s.paths.0.read().len()).sum::<usize>(),
-                        "streams":sessions.iter().map(|s|s.streams.lock().len()).sum::<usize>(),
-                        "udp_flows":sessions.iter().map(|s|s.dgrams.len()).sum::<usize>(),"relay":self.relay.report()})
-                });
-                reply(
-                    tx,
-                    Reply::Members {
-                        nodes: mesh.nodes(),
-                        health,
-                    },
-                )
-                .await
-            }
-            Request::Peer(node) => {
-                confirm.await?;
-                mesh.update(node, true)?;
-                reply(
-                    tx,
-                    Reply::Members {
-                        nodes: mesh.nodes(),
-                        health: None,
-                    },
-                )
-                .await
-            }
-            Request::Lease { exit } => {
-                let Some(node) = mesh
-                    .nodes()
-                    .into_iter()
-                    .find(|n| n.id == exit && n.id != mesh.me.id)
-                else {
-                    return reply(tx, Reply::Denied).await;
-                };
-                let socket = relay::lease(self.services.listen, mesh.ports)?;
-                wire::send(&mut tx, &Reply::Leased(socket.local_addr()?.port())).await?;
-                confirm.await?;
-                let source = conn.remote_address().ip().to_canonical();
-                let dest = node
-                    .addresses()
-                    .find(|a| a.is_ipv4() == source.is_ipv4())
-                    .unwrap_or(node.address);
-                tokio::select! {
-                    _ = conn.closed() => Ok(()),
-                    r = relay::forward(socket, dest, vec![source], self.budget.clone(), self.relay.clone(), 1) => r,
-                }
-            }
-            Request::Attach { .. } | Request::QualifyGame => unreachable!(),
-        }
+        reply(tx, Reply::Denied).await
     }
 }
 
-async fn run(config: cli::Services, id: Identity, mesh: Option<Arc<Mesh>>) -> Result<()> {
+async fn run(
+    binding: cli::Endpoint,
+    tls: rustls::ServerConfig,
+    token: String,
+    mesh: Option<Arc<Mesh>>,
+    domain: Option<String>,
+) -> Result<()> {
+    let config = binding.services;
     ensure!(
         mesh.is_some() || config.target.is_some() || config.tcp_target.is_some() || config.proxy,
         "exit has no service"
     );
-    let listener = net::server(config.listen, &id)?;
+    let listener = net::listen(
+        net::socket(binding.listen, None)?,
+        tls,
+        domain.is_some() || mesh.is_some(),
+    )?;
     let endpoint = &listener.endpoint;
-    let state = Arc::new(Server {
-        budget: Budget::new(config.max_rate_bps, vec![]),
-        services: Arc::new(config),
-        mesh,
-        token: id.token,
-        sessions: Mutex::default(),
-        relay: Arc::default(),
-    });
+    let state = Server::new(config, token, mesh);
     let s = state.clone();
-    status::start(&state.services.stats, None, Arc::new(move || s.report()))?;
+    status::start(&binding.stats, None, Arc::new(move || s.report()))?;
     if let Some(m) = &state.mesh {
         tokio::spawn(m.clone().maintain());
     }
@@ -264,6 +424,7 @@ async fn run(config: cli::Services, id: Identity, mesh: Option<Arc<Mesh>>) -> Re
             continue;
         };
         let s = state.clone();
+        let domain = domain.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let Ok(Ok((conn, confirmed))) = timeout(Duration::from_secs(6), async {
@@ -277,7 +438,13 @@ async fn run(config: cli::Services, id: Identity, mesh: Option<Arc<Mesh>>) -> Re
             else {
                 return;
             };
-            if let Err(e) = s.accept(conn.clone(), confirmed).await {
+            let result = if domain.is_some() || s.mesh.is_some() {
+                s.webtransport(conn.clone(), confirmed, domain.as_deref())
+                    .await
+            } else {
+                s.accept(conn.clone(), confirmed).await
+            };
+            if let Err(e) = result {
                 conn.close(1u32.into(), b"request failed");
                 eprintln!("session refused: {e}");
             }

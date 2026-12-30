@@ -1,6 +1,7 @@
 //! One operation can use several connections. Stop on the first receipt,
 //! not on the first error. Every attempt carries the original flow ID.
 use super::*;
+use futures_util::FutureExt;
 
 pub(super) enum Control {
     Open { frame: Bytes, payload: usize },
@@ -9,40 +10,64 @@ pub(super) enum Control {
 }
 
 impl Control {
-    async fn attempt(&self, s: &Session, path: Arc<Path>, retry: bool) -> Result<()> {
-        match self {
+    async fn attempt(
+        &self,
+        s: &Session,
+        path: Arc<Path>,
+        retry: bool,
+        sent: Option<web_transport_quinn::RecvStream>,
+    ) -> Result<()> {
+        if let Some(rx) = sent {
+            return receipt(rx).await;
+        }
+        let (frame, bidi) = match self {
             Self::Open { frame, payload } => {
                 s.budget.acquire(path.group, *payload).await;
                 if retry {
                     s.count.open_retries.fetch_add(1, Relaxed);
                     s.count.rescued.fetch_add(*payload as u64, Relaxed);
                 }
-                let (mut tx, rx) = path.conn.open_bi().await?;
-                tx.set_priority(100)?;
-                tx.write_chunk(frame.clone()).await?;
-                tx.finish()?;
-                path.data.fetch_add(*payload as u64, Relaxed);
-                receipt(rx).await
+                (frame.clone(), true)
             }
-            Self::Progress { frame, .. } => {
-                let mut tx = path.conn.open_uni().await?;
-                tx.set_priority(100)?;
-                tx.write_chunk(frame.clone()).await?;
-                tx.finish()?;
-                ensure!(tx.stopped().await?.is_none(), "progress refused");
-                Ok(())
-            }
+            Self::Progress { frame, .. } => (frame.clone(), false),
             Self::Reset(id) => {
-                let (mut tx, rx) = path.conn.open_bi().await?;
-                tx.set_priority(100)?;
-                tx.write_all(&[wire::RESET]).await?;
-                wire::send(&mut tx, id).await?;
-                receipt(rx).await
+                let mut frame = vec![wire::RESET];
+                serde_json::to_writer(&mut frame, id)?;
+                (frame.into(), true)
             }
+        };
+        let conn = match &path.conn {
+            Link::Caddy(p) => {
+                use crate::StreamKind;
+                let kind = if bidi {
+                    StreamKind::Bidi
+                } else {
+                    StreamKind::Uni
+                };
+                return p.send(kind, Bytes::new(), frame).await;
+            }
+            Link::Direct(conn) => conn,
+        };
+        if bidi {
+            let (mut tx, rx) = conn.start_bi(100, frame).await?;
+            tx.finish()?;
+            if let Self::Open { payload, .. } = self {
+                path.data.fetch_add(*payload as u64, Relaxed);
+            }
+            receipt(rx).await
+        } else {
+            let mut tx = conn.start_uni(Some(100), [frame, Bytes::new()]).await?;
+            tx.finish()?;
+            ensure!(tx.stopped().await?.is_none(), "progress refused");
+            Ok(())
         }
     }
 
     pub async fn send(self, s: &Session) -> Result<()> {
+        self.send_from(s, None).await
+    }
+
+    pub(super) async fn send_from(self, s: &Session, sent: Option<FirstAttempt>) -> Result<()> {
         let (len, initial) = match &self {
             Self::Open { payload, .. } => {
                 let initial = if !parallel(s, *payload) {
@@ -59,6 +84,28 @@ impl Control {
         };
         let mut paths = Vec::<Arc<Path>>::new();
         let mut pending = FuturesUnordered::new();
+        if let Some(mut first) = sent {
+            match first.try_recv() {
+                Ok((owner, path, rx)) if std::ptr::eq(s, owner.as_ref()) => {
+                    pending.push(self.attempt(s, path.clone(), false, Some(rx)).left_future());
+                    paths.push(path);
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {
+                    // A companion attached first. Race its normal OPEN
+                    // against the original receipt without waiting for
+                    // the slower path to finish attaching.
+                    pending.push(
+                        async move {
+                            let (owner, _, rx) = first.await?;
+                            ensure!(std::ptr::eq(s, owner.as_ref()), "stale OPEN receipt");
+                            receipt(rx).await
+                        }
+                        .right_future(),
+                    );
+                }
+                _ => {}
+            }
+        }
         let mut failure = None;
         // A pair of dead return legs must not strand an otherwise healthy
         // flow. Leave earlier transmissions alive while trying other paths.
@@ -75,7 +122,7 @@ impl Control {
                         && len <= 384
                         && paths[0].route == paths[1].route))
                 && paths[0].estimate.read().loss >= 0.025
-                && paths[0].conn.close_reason().is_none()
+                && paths[0].conn.active()
             {
                 // A single lossy entrance can retry on a new QUIC stream.
                 paths[0].clone()
@@ -96,7 +143,10 @@ impl Control {
                     }
                 }
             }
-            pending.push(self.attempt(s, path.clone(), !paths.is_empty()));
+            pending.push(
+                self.attempt(s, path.clone(), !paths.is_empty(), None)
+                    .left_future(),
+            );
             paths.push(path);
             if repeat {
                 break;

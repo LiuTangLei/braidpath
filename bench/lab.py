@@ -1,6 +1,7 @@
 """Loopback fixtures for the executable. All identities are ephemeral."""
 
 import contextlib
+import errno
 import json
 import os
 import socket
@@ -25,10 +26,29 @@ def addr(port):
     return f"{IP}:{port}"
 
 
+def ports(count, *, udp=False, http3=False):
+    """Hold the whole group until all endpoints have distinct port numbers."""
+    assert not (http3 and udp)
+    with contextlib.ExitStack() as held:
+        result = []
+        while len(result) < count:
+            sock = held.enter_context(socket.socket(type=socket.SOCK_DGRAM if udp else socket.SOCK_STREAM))
+            sock.bind((IP, 0))
+            if http3 and not result:
+                # HTTPS and HTTP/3 share the first port. Skip an existing UDP listener.
+                quic = held.enter_context(socket.socket(type=socket.SOCK_DGRAM))
+                try:
+                    quic.bind(sock.getsockname())
+                except OSError as exc:
+                    if exc.errno == errno.EADDRINUSE:
+                        continue
+                    raise
+            result.append(sock.getsockname()[1])
+        return result
+
+
 def port(udp=False):
-    with socket.socket(type=socket.SOCK_DGRAM if udp else socket.SOCK_STREAM) as s:
-        s.bind((IP, 0))
-        return s.getsockname()[1]
+    return ports(1, udp=udp)[0]
 
 
 def exact(s, n):
@@ -129,7 +149,7 @@ class Lab(contextlib.ExitStack):
         self.udp_port = int(until(lambda: json.loads(ready.read_text()))["address"].split(":")[-1])
         self.tcp_port = server.server_address[1]
 
-    def single(self, private=True, stats=False):
+    def single(self, private=True, stats=False, webtransport=False):
         self.identity = self.path / "identity"
         self.cmd("init", "--dir", self.identity)
         self.token = self.identity / "token"
@@ -151,6 +171,8 @@ class Lab(contextlib.ExitStack):
             self.token,
             "--proxy",
         ]
+        if webtransport:
+            server.extend(["--webtransport-domain", "localhost"])
         if private:
             server.append("--proxy-allow-private")
         if stats:
@@ -160,8 +182,7 @@ class Lab(contextlib.ExitStack):
         self.server_cmd = server
 
     def client(self, entrances=None, game=False, extra=(), token=None):
-        self.fixed = port()
-        self.socks = port()
+        self.fixed, self.socks = ports(2)
         self.forward = port(True)
         args = [
             "client",
@@ -178,7 +199,7 @@ class Lab(contextlib.ExitStack):
         if game:
             args.append("--game-mode")
         for p in entrances or [self.entry]:
-            args.extend(["--entrance", addr(p)])
+            args.extend(["--entrance", addr(p) if isinstance(p, int) else p])
         return self.launch([*args, *extra])
 
     def launch(self, args):
@@ -204,9 +225,11 @@ class Lab(contextlib.ExitStack):
     def exit_state(self):
         return self.snapshot(self.server_stats)
 
-    def ready(self, paths=1):
+    def ready(self, paths=1, *, observe=None):
         def check():
             state = self.state()
+            if observe is not None:
+                observe(state)
             if all(
                 len((link["session"] or {}).get("paths", [])) >= paths for link in state["links"]
             ):

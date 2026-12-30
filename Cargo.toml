@@ -1,12 +1,17 @@
 [package]
 name = "braidpath"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.91"
 description = "Adaptive multipath transport for TCP and UDP"
 license = "Apache-2.0"
 repository = "https://github.com/LiuTangLei/braidpath"
 publish = false
+
+[workspace]
+members = ["h3/native"]
+default-members = ["."]
+exclude = ["vendor/wt", "chromium"]
 
 [dependencies]
 anyhow = "1"
@@ -22,6 +27,7 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 quinn-proto = { version = "0.11", default-features = false }
 rand = "0.9"
 rcgen = "0.14"
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
@@ -31,9 +37,17 @@ subtle = "2"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
+url = "2"
+web-transport-quinn = { path = "vendor/wt", default-features = false, features = ["ring"] }
+webpki-roots = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1", features = ["net"] }
+rustix = { version = "1.1", features = ["net", "thread"] }
+
+# Enable the existing Quinn socket driver's sendmsg_x / recvmsg_x support
+# for the macOS CLI. These are private Darwin interfaces.
+[target.'cfg(target_os = "macos")'.dependencies]
+quinn-udp = { version = "0.5.16", default-features = false, features = ["fast-apple-datapath"] }
 
 [profile.release]
 lto = "thin"

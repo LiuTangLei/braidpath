@@ -16,26 +16,69 @@ struct Sample {
     inbound: Inbound,
     offset: Option<(Instant, i64)>,
     forward_floor: Option<(Instant, i64)>,
+    reply_rtt: Duration,
 }
 
 impl Sample {
     // This comparison is local to a path. An increase in the return
     // delay changes the reply time but not the timestamp inside it.
-    fn outbound(&mut self, at: Instant, offset: i64) {
+    fn outbound(&mut self, at: Instant, offset: i64, rtt: Duration) {
         let floor = self.forward_floor.get_or_insert((at, offset));
         if offset < floor.1 || at.saturating_duration_since(floor.0) > PERIOD * 8 {
             *floor = (at, offset);
         }
         self.offset = Some((at, offset));
+        self.reply_rtt = rtt;
+    }
+
+    fn clear_reply(&self, now: Instant, base: Duration) -> bool {
+        self.offset.is_some_and(|(at, _)| {
+            now.saturating_duration_since(at) < PERIOD
+                && self.reply_rtt <= base + Duration::from_millis(2)
+        })
+    }
+
+    fn forward_delay(&self, now: Instant) -> Option<Duration> {
+        let (at, value) = self.offset?;
+        let (_, floor) = self.forward_floor?;
+        (now.saturating_duration_since(at) <= PERIOD * 2)
+            .then(|| Duration::from_micros(value.saturating_sub(floor).max(0) as u64))
     }
 
     fn forward_clear(&self, now: Instant) -> bool {
-        self.offset
-            .zip(self.forward_floor)
-            .is_some_and(|((at, value), (_, floor))| {
-                now.saturating_duration_since(at) <= PERIOD * 2
-                    && value.saturating_sub(floor) <= 8_000
-            })
+        self.forward_delay(now).is_some_and(|d| d <= net::ACK_DELAY)
+    }
+
+    // A receipt travels from the peer clock back to ours. Adding
+    // the best outbound offset cancels the epoch difference and
+    // leaves one minimum outbound leg plus the actual return time.
+    fn return_queue_us(&self, now: Instant, offset: i64, base: Duration) -> u64 {
+        // On medium routes even the first probe can contain several
+        // milliseconds of dispatch delay. Compare timestamps travelling
+        // in the same direction while that baseline is still fresh.
+        if base > SHORT_RTT
+            && base <= MEASURE_INTERVAL
+            && let Some((at, floor)) = self.inbound.floor
+            && now.saturating_duration_since(at) <= PERIOD * 4
+        {
+            return offset.saturating_sub(floor).max(0) as u64;
+        }
+        let Some((at, floor)) = self.forward_floor else {
+            return 0;
+        };
+        if now.saturating_duration_since(at) > PERIOD * 8 {
+            return 0;
+        }
+        let rtt = offset.saturating_add(floor).max(0) as u64;
+        rtt.saturating_sub(base.as_micros() as u64)
+    }
+
+    // A data receipt and a direction probe use the same two session
+    // clocks. Subtraction removes the offset without clock sync.
+    fn receipt_delay(&self, now: Instant, offset: i64) -> Option<Duration> {
+        let (at, floor) = self.forward_floor?;
+        (now.saturating_duration_since(at) <= PERIOD * 8)
+            .then(|| Duration::from_micros(offset.saturating_sub(floor).max(0) as u64))
     }
 }
 
@@ -117,6 +160,48 @@ fn frame(tag: u8, sent: u64, received: u64) -> Bytes {
 }
 
 impl Path {
+    pub(super) fn forward_delay(&self, now: Instant) -> Option<Duration> {
+        self.direction.pending.lock().forward_delay(now)
+    }
+
+    pub(super) fn recent_clear_reply(&self) -> bool {
+        let base = self.conn.min_rtt();
+        self.direction
+            .pending
+            .lock()
+            .clear_reply(Instant::now(), base)
+    }
+
+    pub(super) fn receipt_delay(&self, now: Instant, offset: i64) -> Option<Duration> {
+        if offset == i64::MAX {
+            return None;
+        }
+        self.direction.pending.lock().receipt_delay(now, offset)
+    }
+
+    pub(super) fn return_queue_us(&self, now: Instant, offset: i64, base: Duration) -> u64 {
+        if offset == i64::MAX {
+            return 0;
+        }
+        self.direction
+            .pending
+            .lock()
+            .return_queue_us(now, offset, base)
+    }
+
+    // A matching reply clears sent. Replace it under the same lock used
+    // to validate replies, so a late response cannot clear the next probe.
+    pub(super) fn probe_direction(&self, started: Instant, quiet_since: Option<Instant>) {
+        let sent = (started.elapsed().as_micros() as u64).max(1);
+        let previous = std::mem::replace(&mut self.direction.pending.lock().sent, sent);
+        if previous != 0
+            && let Some(at) = quiet_since
+        {
+            // Mark before sending. A prompt reply must clear the mark.
+            self.estimate.write().pending(at, self.delivery_progress());
+        }
+        let _ = self.conn.send_datagram(frame(PULSE, sent, 0));
+    }
     pub fn sample_direction(&self, data: &[u8], now: u64, changed: &Notify) {
         let mark = data.first() == Some(&MARK);
         if data.len() != if mark { 9 } else { 17 } {
@@ -128,14 +213,20 @@ impl Path {
             && let Ok(remote) = i64::try_from(sent)
         {
             let threshold = (self.estimate.read().rtt.as_micros() as i64 / 14).clamp(3000, 7000);
+            // A prompt path marker can establish the clock offset before
+            // the first stream receipt waits behind a download.
+            if self.conn.webtransport_client() {
+                self.return_offset_us
+                    .fetch_min(now as i64 - remote, Relaxed);
+            }
             let drained = self.direction.pending.lock().inbound.observe(
                 Instant::now(),
                 now as i64 - remote,
                 mark,
                 threshold,
             );
-            if drained {
-                congestion::return_recovered(&self.conn);
+            if drained && let Some(conn) = self.conn.quinn() {
+                congestion::return_recovered(conn);
             }
         }
         if data[0] == PULSE {
@@ -146,9 +237,19 @@ impl Path {
             let mut current = self.direction.pending.lock();
             if current.sent == sent {
                 current.sent = 0;
+                let us = now.saturating_sub(sent).max(100);
+                let rtt = Duration::from_micros(us);
                 let peer = u64::from_be_bytes(data[9..].try_into().unwrap());
-                if let Ok(us) = i64::try_from(peer) {
-                    current.outbound(Instant::now(), us - sent as i64);
+                if let Ok(remote) = i64::try_from(peer) {
+                    current.outbound(Instant::now(), remote - sent as i64, rtt);
+                }
+                drop(current);
+                if let Link::Caddy(channel) = &self.conn {
+                    let first = channel.min_us.fetch_min(us, Relaxed) == u64::MAX;
+                    let mut e = self.estimate.write();
+                    e.unanswered = None;
+                    e.rtt = if first { rtt } else { (e.rtt * 3 + rtt) / 4 };
+                    e.queue = e.rtt.saturating_sub(self.conn.min_rtt()).as_secs_f64();
                 }
                 changed.notify_one();
             }
@@ -222,7 +323,7 @@ impl Paths {
             for (p, slot) in paths.iter().zip(&mut offsets) {
                 if active
                     && !p.estimate.read().silent()
-                    && p.conn.close_reason().is_none()
+                    && p.conn.active()
                     && let Some((t, observed)) = p.direction.pending.lock().offset
                     && now.saturating_duration_since(t) < PERIOD * 4
                 {
@@ -243,9 +344,9 @@ impl Paths {
                 last = serial;
                 if active {
                     for p in paths.iter().filter(|p| p.udp_room(17, true)) {
-                        let sent = (session.started.elapsed().as_micros() as u64).max(1);
-                        p.direction.pending.lock().sent = sent;
-                        let _ = p.conn.send_datagram(frame(PULSE, sent, 0));
+                        if p.conn.quinn().is_some() {
+                            p.probe_direction(session.started, None);
+                        }
                         interval = interval.max(p.estimate.read().rtt * 2);
                     }
                 }
@@ -260,19 +361,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_recent_inbound_floor_excludes_probe_dispatch_delay() {
+        let now = Instant::now();
+        let mut s = Sample::default();
+        let base = Duration::from_millis(32);
+        let offset = -3_000_000;
+        s.inbound.observe(now, offset, false, 3000);
+        assert_eq!(s.return_queue_us(now, offset + 4500, base), 4500);
+        assert_eq!(s.return_queue_us(now, offset - 1000, base), 0);
+        assert_eq!(s.return_queue_us(now + PERIOD * 5, offset + 4500, base), 0);
+    }
+
+    #[test]
     fn a_late_reply_is_distinct_from_a_late_forward_arrival() {
         let now = Instant::now();
+        let base = Duration::from_millis(60);
         for offset in [-5_000_000, 3_000_000] {
             let mut s = Sample::default();
             assert!(!s.forward_clear(now));
-            s.outbound(now, offset);
+            assert_eq!(s.receipt_delay(now, offset), None);
+            assert!(!s.clear_reply(now, base));
+            s.outbound(now, offset, base + Duration::from_millis(2));
+            assert!(s.clear_reply(now, base));
+            assert!(!s.clear_reply(now + PERIOD, base));
             let late = now + Duration::from_millis(150);
-            s.outbound(late, offset + 250);
+            s.outbound(late, offset + 250, base + Duration::from_millis(25));
+            assert!(!s.clear_reply(late, base));
+            assert_eq!(s.forward_delay(late), Some(Duration::from_micros(250)));
             assert!(s.forward_clear(late));
+            let returned = 60_000 - offset;
+            assert_eq!(s.return_queue_us(late, returned + 6500, base), 6500);
+            assert_eq!(s.return_queue_us(late, returned - 1, base), 0);
+            assert_eq!(
+                s.return_queue_us(now + PERIOD * 9, returned + 6500, base),
+                0
+            );
+            let lag = s.receipt_delay(late, offset + 12_000);
+            assert_eq!(lag, Some(Duration::from_millis(12)));
+            assert_eq!(s.receipt_delay(late, offset - 50), Some(Duration::ZERO));
+            assert_eq!(s.receipt_delay(now + PERIOD * 9, offset), None);
             assert!(!s.forward_clear(late + 3 * PERIOD));
-            s.outbound(late + PERIOD, offset + 13_000);
+            assert_eq!(s.forward_delay(late + 3 * PERIOD), None);
+            s.outbound(
+                late + PERIOD,
+                offset + 13_000,
+                base + Duration::from_millis(13),
+            );
             assert!(!s.forward_clear(late + PERIOD));
-            s.outbound(late + 2 * PERIOD, offset - 5_000);
+            s.outbound(late + 2 * PERIOD, offset - 5_000, base);
+            assert!(s.clear_reply(late + 2 * PERIOD, base));
             assert!(s.forward_clear(late + 2 * PERIOD));
         }
     }

@@ -1,10 +1,14 @@
-# BraidPath 1.0
+# BraidPath 1.1.0
 
-[English](README.md) · [运行指南](docs/runtime.md) · [传输设计](docs/architecture.md) · [测试方法](docs/validation.md)
+[Caddy 模块](h3/README.md)给指定站点增加 WebTransport 入口。Caddy 托管网站并为每条路径完成一次 QUIC/TLS 握手。Go 和 Rust 在同一进程中交接数据，直接复制不超过 4 KiB 的帧，共享更大帧的正文。运行 `make -C h3` 后，网关只需部署一个 `caddy` 可执行文件。构建固定了 Caddy 的实验性 WebTransport 接口版本，另含可单独启用的 NaiveProxy 模块。
+
+[Chrome 握手版](chromium/README.md)使用 Chromium 固定版本的 BoringSSL。运行 `braidpath-chromium client --webtransport` 即可，客户端只需一个可执行文件，无需安装或启动浏览器。Quinn 负责 QUIC 传输，HTTP/3 和 WebTransport 在 Rust 进程内运行。
+
+[1.1.0 版本说明](docs/release-1.1.0.md) · [WebTransport 快速开始](docs/webtransport.md) · [English](README.md) · [运行指南](docs/runtime.md) · [传输设计](docs/architecture.md) · [测试方法](docs/validation.md)
 
 BraidPath 把本地应用的 TCP 和 UDP 流量，通过一条或多条加密路径送往指定出口。支持固定目标转发、本地 SOCKS5 / HTTP CONNECT、多个网卡和多个中继。即使走多条路径，一条应用 TCP 连接也只对应出口的一条目标连接。
 
-[下载 BraidPath 1.0.1](https://github.com/LiuTangLei/braidpath/releases/tag/v1.0.1) 或按下文从源码构建。**1.0 与 0.7.x 协议不兼容。** 客户端、出口和所有中继都要使用 1.0 并重新生成凭据。与旧版并行运行时，请使用独立的程序目录、状态目录和端口。
+[上一版 1.0.1](https://github.com/LiuTangLei/braidpath/releases/tag/v1.0.1) 使用原生 QUIC。短时延 WebTransport 路径上的默认 TCP 模式会按实际收包速率调整下载窗口。小请求可以同时走可靠流和数据报，接收端只交付一次。客户端、网关和 Mesh 成员应使用相同的 1.1 构建。并行运行时分别使用独立的程序目录、状态目录和端口。
 
 | 模式 | 适合的业务 | 发送策略 |
 | --- | --- | --- |
@@ -17,7 +21,7 @@ TCP 和 UDP 各自使用独立的 QUIC 连接，仍共享配置的限速。多�
 
 ## 快速启动
 
-构建需要 Rust 1.88 或更新版本和对应平台的 C 编译工具链。
+构建需要 Rust 1.91 或更新版本和对应平台的 C 编译工具链。
 
 ```sh
 cargo build --release --locked

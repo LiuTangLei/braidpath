@@ -1,10 +1,14 @@
-# BraidPath 1.0
+# BraidPath 1.1.0
 
-[中文](README.zh.md) · [Runbook](docs/runtime.md) · [Transport](docs/architecture.md) · [Validation](docs/validation.md)
+The [Caddy module](h3/README.md) adds WebTransport to selected sites. Caddy serves the website and terminates QUIC/TLS once per path. Run `make -C h3` to link the Rust data plane into a single Caddy executable. Go and Rust copy frames up to 4 KiB and share larger payloads without copying them across the language boundary. The build pins Caddy's experimental WebTransport API and includes an independently configurable NaiveProxy handler.
+
+The optional [Chrome handshake client](chromium/README.md) uses the BoringSSL revision pinned by Chromium for WebTransport. Run `braidpath-chromium client --webtransport` as a single executable. Quinn handles QUIC, HTTP/3 and WebTransport stay in Rust, and no browser is installed or launched.
+
+[1.1.0 release notes (中文)](docs/release-1.1.0.md) · [WebTransport quick start](docs/webtransport.md) · [中文](README.zh.md) · [Runbook](docs/runtime.md) · [Transport](docs/architecture.md) · [Validation](docs/validation.md)
 
 BraidPath carries local TCP and UDP applications to a chosen exit over one or more encrypted paths. Use a fixed target, a loopback SOCKS5 / HTTP CONNECT listener, or a mesh of peers that can relay ciphertext to the exit. One application TCP connection uses one target socket even when it traverses several paths.
 
-[Download BraidPath 1.0.1](https://github.com/LiuTangLei/braidpath/releases/tag/v1.0.1) or build from source below. **1.0 is incompatible with 0.7.x.** Use 1.0 on both ends and every relay, generate fresh credentials, and keep separate state directories, binaries and ports when running alongside an existing installation.
+[Version 1.0.1](https://github.com/LiuTangLei/braidpath/releases/tag/v1.0.1) uses native QUIC. Use the same 1.1 build on the client, gateway and any mesh peers. On short WebTransport paths, the default TCP mode adjusts download credit to the measured delivery rate and can send a small request over both a reliable stream and a datagram. The receiver delivers each record once. Keep binaries, state and ports separate when running both versions.
 
 | Mode | Behavior |
 | --- | --- |
@@ -17,7 +21,7 @@ With one direct entrance, spare path slots can keep small exchanges moving while
 
 ## Build
 
-Use Rust 1.88 or newer and a platform C toolchain.
+Use Rust 1.91 or newer and a platform C toolchain.
 
 ```sh
 cargo build --release --locked

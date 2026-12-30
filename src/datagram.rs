@@ -21,20 +21,29 @@ const MAX_MESSAGE: usize = MAX_UDP + 262;
 const FRAGMENTS: usize = MAX_MESSAGE.div_ceil(PART);
 const EXPIRY: Duration = Duration::from_secs(90);
 const MAX_FLOWS: usize = 1024;
+const STAGGER_US: u64 = 1300;
+// Only one spare usually protects a large game message. Leave
+// room for the original packet train on the same physical route.
+const LARGE_BACKUP_US: u64 = 2400;
 
-pub struct Message {
+pub struct Message<B = Bytes> {
     flow: u64,
-    data: Bytes,
+    data: B,
     start: Instant,
     sparse: bool,
 }
 
-impl Message {
+impl<B: AsRef<[u8]>> Message<B> {
     fn deadline(&self, game: bool) -> Instant {
         self.start + Duration::from_millis(if game { 8 } else { 25 })
     }
     fn fragment(&self, id: u64, index: usize, count: usize, code: Option<(u64, u8)>) -> Bytes {
-        let bytes = &self.data[index * PART..((index + 1) * PART).min(self.data.len())];
+        let data = self.data.as_ref();
+        let bytes = if count == 1 {
+            data
+        } else {
+            &data[index * PART..((index + 1) * PART).min(data.len())]
+        };
         let mut frame = if let Some((group, slot)) = code {
             fec::header(group, slot, 0, 20 + bytes.len())
         } else {
@@ -230,12 +239,25 @@ struct Assembly {
     size: usize,
     parts: [Option<Bytes>; FRAGMENTS],
     total: usize,
-    done: bool,
 }
-#[derive(Default)]
+
+// The same 2048 sequence numbers cover whole packets and fragments.
+// A window starting in the middle of a word spans one extra word.
+const HISTORY: u64 = 2048;
+const WORDS: usize = (HISTORY / 64 + 1) as usize;
 struct Messages {
     highest: u64,
-    items: BTreeMap<u64, Assembly>,
+    delivered: [(u64, u64); WORDS],
+    partial: BTreeMap<u64, Assembly>,
+}
+impl Default for Messages {
+    fn default() -> Self {
+        Self {
+            highest: 0,
+            delivered: [(0, 0); WORDS],
+            partial: BTreeMap::new(),
+        }
+    }
 }
 impl Messages {
     fn push(&mut self, mut part: Bytes) -> Option<(u64, Bytes)> {
@@ -248,11 +270,12 @@ impl Messages {
         let count = part.get_u8() as usize;
         let flow = part.get_u64();
         if size > part.len()
-            || size > PART
+            || size > MAX_MESSAGE
+            || (count > 1 && size > PART)
             || count > FRAGMENTS
             || index >= count
             || (index + 1 < count && size != PART)
-            || id < self.highest.saturating_sub(2047)
+            || id < self.highest.saturating_sub(HISTORY - 1)
         {
             return None;
         }
@@ -260,34 +283,49 @@ impl Messages {
         if id > self.highest {
             self.highest = id;
             while self
-                .items
+                .partial
                 .first_key_value()
-                .is_some_and(|(&key, _)| key < id.saturating_sub(2047))
+                .is_some_and(|(&key, _)| key < id.saturating_sub(HISTORY - 1))
             {
-                self.items.pop_first();
+                self.partial.pop_first();
             }
         }
-        let msg = self.items.entry(id).or_insert_with(|| Assembly {
+        // Tag each word with its absolute position so even a large
+        // sequence jump needs no scan or clearing of the whole window.
+        let word = id / 64;
+        let mask = 1u64 << (id % 64);
+        let (tag, bits) = &mut self.delivered[(word % WORDS as u64) as usize];
+        if *tag != word {
+            *tag = word;
+            *bits = 0;
+        } else if *bits & mask != 0 {
+            return None;
+        }
+        if count == 1 {
+            if self.partial.contains_key(&id) {
+                return None;
+            }
+            *bits |= mask;
+            return Some((flow, part));
+        }
+        let msg = self.partial.entry(id).or_insert_with(|| Assembly {
             flow,
             total: count,
             ..Default::default()
         });
-        if msg.done || count != msg.total || flow != msg.flow || msg.parts[index].is_some() {
+        if count != msg.total || flow != msg.flow || msg.parts[index].is_some() {
             return None;
-        }
-        if count == 1 {
-            msg.done = true;
-            return Some((flow, part));
         }
         msg.size += part.len();
         msg.parts[index] = Some(part);
         if msg.size > MAX_MESSAGE || msg.parts[..count].iter().any(Option::is_none) {
             return None;
         }
-        msg.done = true;
+        *bits |= mask;
+        let msg = self.partial.remove(&id)?;
         let mut body = BytesMut::with_capacity(msg.size);
-        for p in &mut msg.parts[..count] {
-            body.extend_from_slice(&p.take().unwrap());
+        for p in msg.parts.into_iter().take(count) {
+            body.extend_from_slice(&p?);
         }
         Some((flow, body.freeze()))
     }
@@ -343,7 +381,7 @@ fn emit(p: &Path, frame: Bytes, original: usize) -> bool {
 // Keep the common one-fragment, unpaced case on the socket task. Only
 // the queue owner mutates erasure blocks or schedules timed protection.
 impl Session {
-    pub fn send_datagram(&self, flow: u64, data: Bytes, start: Instant) -> bool {
+    pub fn send_datagram(&self, flow: u64, data: &[u8], start: Instant) -> bool {
         let len = data.len();
         if len > MAX_MESSAGE {
             return false;
@@ -354,12 +392,14 @@ impl Session {
             start,
             sparse: false,
         };
-        if len <= PART
-            && !self.budget.limited
+        // An uncoded message can exceed the fixed FEC fragment size
+        // when every path we will send it on has enough measured room.
+        if !self.budget.limited
             && let Some(path) = self.paths.datagram(len + 21, self.game, &[])
+            && (len <= PART || path.conn.fits_datagram(len + 21))
         {
             let health = *path.estimate.read();
-            let loss = health.protection_loss(len, self.game);
+            let loss = health.protection_loss(len);
             let busy = if len <= 384 {
                 path.queued_outbound(health)
             } else {
@@ -383,8 +423,17 @@ impl Session {
                 && len <= 384
                 && (shared || alternate.is_none())
                 && self.budget.routes.narrow(&path, start);
+            let backup = if self.game {
+                allow_backup(self, &path, alternate.as_deref(), &msg, busy)
+            } else {
+                !narrow
+            };
             let direct = if self.game {
-                (len <= 384 || copies(loss, busy, len) == 1) && alternate.is_some()
+                !backup
+                    || ((len <= 384 || copies(loss, busy, len) == 1)
+                        && alternate
+                            .as_ref()
+                            .is_some_and(|other| len <= PART || other.conn.fits_datagram(len + 21)))
             } else {
                 narrow || dense || policy(loss).1 == 0 || alternate.is_some()
             };
@@ -401,7 +450,7 @@ impl Session {
                         .find(|p| {
                             p.conn.stable_id() == incoming
                                 && p.route == path.route
-                                && p.conn.close_reason().is_none()
+                                && p.conn.active()
                                 && p.udp_room(len + 21, false)
                                 && {
                                     let e = *p.estimate.read();
@@ -424,6 +473,9 @@ impl Session {
                 // A single congested uplink does not benefit from sending
                 // two full datagrams back to back on different source ports.
                 let original = frame.len();
+                if len > 384 && !self.game {
+                    return emit(&path, frame, original);
+                }
                 let mut output = frame.clone();
                 if !self.game && len <= 384 && (!shared || narrow) {
                     // Copies on one route can be lost together, before the
@@ -438,19 +490,30 @@ impl Session {
                 if !emit(&path, output, original) {
                     return false;
                 }
-                if let Some(alt) = alternate.filter(|_| !narrow) {
+                if let Some(alt) = alternate.filter(|_| backup) {
                     self.interactive_copies([path, alt], frame, &msg, sparse, loss, busy);
                 }
                 return true;
             }
         }
-        self.dgrams.tx.try_send(Outgoing::Message(msg)).is_ok()
+        // Only the paced / coded queue outlives the receive buffer.
+        // Direct sends already own their full wire frame.
+        let Ok(slot) = self.dgrams.tx.try_reserve() else {
+            return false;
+        };
+        slot.send(Outgoing::Message(Message {
+            flow,
+            data: Bytes::copy_from_slice(data),
+            start,
+            sparse: msg.sparse,
+        }));
+        true
     }
     // Multiple sockets on the same route can lose every immediate copy
     // together. Carry recent bodies on one already scheduled backup, never
     // on the first packet and never recursively on the following copies.
-    fn companion(&self, p: &Path, msg: &Message, frame: &Bytes) -> Bytes {
-        let packed = self.dgrams.recent.lock().pack(msg.start, frame.clone(), 2);
+    fn companion(&self, p: &Path, start: Instant, frame: &Bytes) -> Bytes {
+        let packed = self.dgrams.recent.lock().pack(start, frame.clone(), 2);
         if p.udp_room(packed.len(), self.game) {
             packed
         } else {
@@ -462,7 +525,7 @@ impl Session {
         &self,
         [path, alt]: [Arc<Path>; 2],
         frame: Bytes,
-        msg: &Message,
+        msg: &Message<&[u8]>,
         sparse: bool,
         loss: f64,
         busy: bool,
@@ -473,8 +536,25 @@ impl Session {
                 self.count.expired.fetch_add(1, Relaxed);
             }
         };
+        let schedule = |spare, due| {
+            let copy = CopyFrame {
+                due,
+                deadline,
+                route: CopyRoute::Selected(spare),
+                data: frame.clone(),
+            };
+            if self.dgrams.tx.try_send(Outgoing::Spare(copy)).is_err() {
+                self.count.expired.fetch_add(1, Relaxed);
+            }
+        };
+        // Two sockets on the same route can lose a whole burst together.
+        // Stagger the existing large backup after submitting the original.
+        if self.game && path.route == alt.route && msg.data.len() > 384 {
+            schedule(alt, Instant::now() + Duration::from_micros(LARGE_BACKUP_US));
+            return;
+        }
         if path.route == alt.route && !busy && msg.data.len() <= 384 {
-            send(&alt, self.companion(&alt, msg, &frame));
+            send(&alt, self.companion(&alt, msg.start, &frame));
         } else {
             send(&alt, frame.clone());
         }
@@ -483,7 +563,12 @@ impl Session {
         }
         let loss = loss.max(alt.estimate.read().loss);
         let protect = loss >= 0.035;
-        if !self.game && !protect && path.route == alt.route {
+        // On a narrow shared route the first companion already carries
+        // recent history. Add more copies only for observed loss.
+        if !protect
+            && path.route == alt.route
+            && (!self.game || self.budget.routes.narrow(&path, msg.start))
+        {
             return;
         }
         // Use an independent third entrance for isolated exchanges.
@@ -494,17 +579,6 @@ impl Session {
             send(p, frame.clone());
         }
         if (self.game && sparse) || protect {
-            let schedule = |spare, delay| {
-                let copy = CopyFrame {
-                    due: msg.start + Duration::from_micros(delay),
-                    deadline,
-                    route: CopyRoute::Selected(spare),
-                    data: frame.clone(),
-                };
-                if self.dgrams.tx.try_send(Outgoing::Spare(copy)).is_err() {
-                    self.count.expired.fetch_add(1, Relaxed);
-                }
-            };
             // Immediate copies provide route diversity. If the spare
             // takes longer than the stagger just to traverse its extra
             // distance, protect the fastest outbound leg again instead.
@@ -518,15 +592,32 @@ impl Session {
                 send(p, frame.clone());
             }
             let spare = fourth.filter(|p| match p.extra_us().zip(path.extra_us()) {
-                Some((extra, first)) => extra <= first + 1300,
+                Some((extra, first)) => extra <= first + STAGGER_US,
                 None => true,
             });
-            schedule(spare.unwrap_or(path), 1300);
+            schedule(
+                spare.unwrap_or(path),
+                msg.start + Duration::from_micros(STAGGER_US),
+            );
             if (self.game && protect) || loss >= 0.09 {
-                schedule(alt, 2700);
+                schedule(alt, msg.start + Duration::from_micros(2700));
             }
         }
     }
+}
+
+// Copies on one route compete with the original and with active TCP
+// transfers. Keep protection for controls and independent entrances.
+fn allow_backup(
+    s: &Session,
+    path: &Path,
+    other: Option<&Path>,
+    msg: &Message<impl AsRef<[u8]>>,
+    busy: bool,
+) -> bool {
+    msg.data.as_ref().len() <= 384
+        || other.is_some_and(|p| p.route != path.route)
+        || !(busy || s.budget.routes.narrow(path, msg.start))
 }
 
 fn alternative(s: &Session, best: &Path, len: usize, sent: &[&Path]) -> Option<Arc<Path>> {
@@ -542,8 +633,7 @@ fn alternative(s: &Session, best: &Path, len: usize, sent: &[&Path]) -> Option<A
         .filter(|other| {
             if std::ptr::eq(other.as_ref(), best)
                 || sent.iter().any(|p| std::ptr::eq(other.as_ref(), *p))
-                || !other.udp_room(len, s.game)
-                || other.conn.close_reason().is_some()
+                || !other.conn.active()
             {
                 return false;
             }
@@ -554,9 +644,9 @@ fn alternative(s: &Session, best: &Path, len: usize, sent: &[&Path]) -> Option<A
                     || (other.conn.min_rtt() <= rtt + Duration::from_millis(20)
                         && estimate.rtt <= rtt * 2))
         })
-        .map(|p| {
+        .filter_map(|p| {
             let shared = p.route == best.route || sent.iter().any(|other| p.route == other.route);
-            (p, shared, p.udp_arrival(now))
+            Some((p, shared, p.udp_arrival(now, len, s.game)?))
         })
         .min_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)))
         .map(|(p, _, _)| p.clone())
@@ -571,6 +661,14 @@ pub struct CopyFrame {
     deadline: Instant,
     route: CopyRoute,
     data: Bytes,
+}
+impl CopyFrame {
+    // An immediate control or an independent route can overtake a
+    // staggered copy. Keep equal due times in transmission order.
+    fn enqueue(self, queue: &mut VecDeque<Self>) {
+        let i = queue.partition_point(|c| c.due <= self.due);
+        queue.insert(i, self);
+    }
 }
 
 struct Sender<'a> {
@@ -710,7 +808,7 @@ impl Sender<'_> {
                     .unwrap_or_else(|| reserved.clone())
             };
             let health = *p.estimate.read();
-            let loss = health.protection_loss(msg.data.len(), game);
+            let loss = health.protection_loss(msg.data.len());
             if self.enc.used == 0 {
                 (self.k, self.strength) = if game { (12, 0) } else { policy(loss) };
                 if self.strength > 0 {
@@ -729,10 +827,19 @@ impl Sender<'_> {
             }
             self.last = p.conn.stable_id();
             if game {
-                let diverse = alternative(self.s, &p, frame.len(), &[]).is_some();
                 let busy = health.standing_queue(p.conn.min_rtt());
+                let other = alternative(self.s, &p, frame.len(), &[]);
+                if !allow_backup(self.s, &p, other.as_deref(), &msg, busy) {
+                    continue;
+                }
                 let n = copies(loss, busy, msg.data.len());
-                let first = if diverse { 0 } else { 1100 };
+                let (start, first) = match other.as_ref() {
+                    Some(alt) if alt.route == p.route && msg.data.len() > 384 => {
+                        (Instant::now(), LARGE_BACKUP_US)
+                    }
+                    Some(_) => (msg.start, 0),
+                    None => (msg.start, 1100),
+                };
                 let delays = if n == 4 {
                     [first, 2700, 4400, 6000]
                 } else {
@@ -741,21 +848,22 @@ impl Sender<'_> {
                 for (j, delay) in delays[..n].iter().enumerate() {
                     if self.copies[j].len() < 512 {
                         let data = if j == 0
-                            && !diverse
+                            && other.is_none()
                             && !busy
                             && !self.s.budget.limited
                             && msg.data.len() <= 384
                         {
-                            self.s.companion(&p, &msg, &frame)
+                            self.s.companion(&p, msg.start, &frame)
                         } else {
                             frame.clone()
                         };
-                        self.copies[j].push_back(CopyFrame {
-                            due: msg.start + Duration::from_micros(*delay),
+                        CopyFrame {
+                            due: start + Duration::from_micros(*delay),
                             deadline,
                             route: CopyRoute::Choose((j % 2 == 0).then(|| p.clone())),
                             data,
-                        });
+                        }
+                        .enqueue(&mut self.copies[j]);
                     }
                 }
             }
@@ -789,9 +897,7 @@ pub async fn transmit(s: &Session, mut rx: mpsc::Receiver<Outgoing>) {
                 Some(Outgoing::Message(msg)) => sender.send(msg).await,
                 Some(Outgoing::Spare(copy)) => {
                     if sender.copies[4].len() < 512 {
-                        let queue = &mut sender.copies[4];
-                        let i = queue.partition_point(|c| c.due <= copy.due);
-                        queue.insert(i, copy);
+                        copy.enqueue(&mut sender.copies[4]);
                     } else {
                         s.count.expired.fetch_add(1, Relaxed);
                     }
@@ -807,12 +913,19 @@ pub async fn transmit(s: &Session, mut rx: mpsc::Receiver<Outgoing>) {
 // itself. Serialize deduplication and creation of a new UDP mapping across
 // paths, including parity recovered by the independent FEC worker.
 impl Session {
-    pub fn receive_datagram(self: &Arc<Self>, data: Bytes) {
-        if data.first() == Some(&3) && (21..=21 + PART).contains(&data.len()) {
+    pub fn receive_datagram(self: &Arc<Self>, mut data: Bytes) {
+        if data.first() == Some(&3) && (21..=21 + MAX_MESSAGE).contains(&data.len()) {
+            // Keep history bundles and multi-part frames within a symbol.
+            // Larger frames must contain exactly one complete message.
+            if data.len() > 21 + PART
+                && (data[12] != 1
+                    || u16::from_be_bytes([data[1], data[2]]) as usize + 21 != data.len())
+            {
+                return;
+            }
             let mut messages = self.dgrams.messages.lock();
-            unpack(data.slice(1..), |part| {
-                dispatch(self, &mut messages, part, false)
-            });
+            data.advance(1);
+            unpack(data, |part| dispatch(self, &mut messages, part, false));
         } else if data.first() == Some(&1)
             && data.len() <= fec::HEADER + PART + 20
             && self.dgrams.incoming.try_send(data).is_err()
@@ -905,7 +1018,7 @@ async fn serve(s: &Session, flow: u64, first: Bytes, mut rx: mpsc::Receiver<Byte
             n = socket.recv(&mut buf) => {
                 let n = n?;
                 let start = Instant::now();
-                if n > MAX_UDP || !s.send_datagram(flow, Bytes::copy_from_slice(&buf[..n]), start) {
+                if n > MAX_UDP || !s.send_datagram(flow, &buf[..n], start) {
                     s.count.expired.fetch_add(1, Relaxed);
                 }
             }
@@ -1052,6 +1165,25 @@ mod tests {
         recover_missing_burst(true).await
     }
 
+    #[test]
+    fn a_control_copy_can_overtake_a_staggered_fragment() {
+        let now = Instant::now();
+        let mut queue = VecDeque::new();
+        for (id, delay) in [(1, STAGGER_US), (2, STAGGER_US), (3, 0)] {
+            CopyFrame {
+                due: now + Duration::from_micros(delay),
+                deadline: now + Duration::from_millis(8),
+                route: CopyRoute::Choose(None),
+                data: Bytes::from(vec![id]),
+            }
+            .enqueue(&mut queue);
+        }
+        assert_eq!(
+            queue.iter().map(|c| c.data[0]).collect::<Vec<_>>(),
+            [3, 1, 2]
+        );
+    }
+
     #[tokio::test]
     async fn narrow_route_recovers_a_burst_in_the_next_original() -> Result<()> {
         recover_missing_burst(false).await
@@ -1076,7 +1208,14 @@ mod tests {
             let (local, peer) = tokio::try_join!(dialer.dial(addr, "localhost", &uplink), async {
                 Ok(listener.endpoint.accept().await.context("closed")?.await?)
             })?;
-            s.attach(Path::new(local, 0, "same".into(), 1, false))?;
+            s.attach(Path::new(
+                web_transport_quinn::Session::raw(local),
+                0,
+                "same".into(),
+                1,
+                false,
+                0,
+            ))?;
             peers.push(peer);
         }
         if !game {
@@ -1087,7 +1226,7 @@ mod tests {
         }
         let mut received = s.dgrams.subscribe(7)?;
         for n in 1..=3 {
-            assert!(s.send_datagram(7, Bytes::from(vec![n; 128]), Instant::now()));
+            assert!(s.send_datagram(7, &[n; 128], Instant::now()));
         }
         if !game {
             // The two earlier bodies share the third original. There
@@ -1124,6 +1263,129 @@ mod tests {
         s.stop.cancel();
         Ok(())
     }
+    fn record_datagrams(tx: mpsc::UnboundedSender<Bytes>) -> crate::server::caddy::Ingress {
+        use crate::server::caddy::{Event, Ingress};
+        Ingress::new(
+            "127.0.0.1:443".parse().unwrap(),
+            move |event| {
+                if let Event::Datagram(bytes) = event
+                    && bytes.first() == Some(&3)
+                {
+                    return tx.send(bytes).is_ok();
+                }
+                true
+            },
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn whole_game_packet_must_fit_its_backup_too() -> Result<()> {
+        let (tx, mut sent) = mpsc::unbounded_channel();
+        let primary = record_datagrams(tx.clone());
+        let backup = record_datagrams(tx);
+        let s = Session::new(rand::random(), true, None, path::Budget::new(None, vec![]));
+        let data = [42; 1207];
+        let size = (data.len() + 21) as u64;
+        for (id, input) in [(1, &primary), (2, &backup)] {
+            input.packet_stats(10, 0, 38_400, 20_000, size);
+            s.attach(Path::new(
+                input.channel.clone(),
+                0,
+                "test".into(),
+                id,
+                false,
+                0,
+            ))?;
+        }
+        assert!(s.send_datagram(7, &data, Instant::now()));
+        let frame = sent.try_recv()?;
+        assert_eq!(&frame[11..13], &[0, 1]);
+        assert_eq!(&frame[21..], &data);
+        assert_eq!(sent.try_recv()?, frame);
+
+        backup.packet_stats(12, 0, 38_400, 20_000, size - 1);
+        assert!(s.send_datagram(7, &data, Instant::now()));
+        let first = timeout(Duration::from_secs(1), sent.recv())
+            .await?
+            .context("first game fragment")?;
+        assert_eq!(&first[11..13], &[0, 2]);
+        assert_eq!(&sent.try_recv()?[11..13], &[1, 2]);
+        s.stop.cancel();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn whole_message_uses_measured_datagram_room() -> Result<()> {
+        let (tx, mut sent) = mpsc::unbounded_channel();
+        let input = record_datagrams(tx);
+        let s = Session::new(rand::random(), false, None, path::Budget::new(None, vec![]));
+        let p = Path::new(input.channel.clone(), 0, "test".into(), 0, false, 0);
+        let data = Bytes::from(vec![17; 1207]);
+        let len = data.len() + 21;
+        assert!(!p.conn.fits_datagram(len));
+        input.packet_stats(10, 0, 38_400, 20_000, len as u64);
+        assert!(p.conn.fits_datagram(len));
+        s.attach(p)?;
+        let mut rx = s.dgrams.subscribe(7)?;
+        assert!(s.send_datagram(7, &data, Instant::now()));
+        let frame = sent.try_recv()?;
+        assert_eq!(frame.len(), len);
+        assert_eq!(&frame[11..13], &[0, 1]);
+        let mut malformed = BytesMut::from(&frame[..]);
+        malformed[12] = 2;
+        s.receive_datagram(malformed.freeze());
+        assert!(rx.try_recv().is_err());
+        s.receive_datagram(frame.clone());
+        s.receive_datagram(frame);
+        assert_eq!(rx.try_recv()?, data);
+        assert!(rx.try_recv().is_err());
+        input.packet_stats(12, 0, 38_400, 20_000, len as u64 - 1);
+        assert!(s.send_datagram(7, &data, Instant::now()));
+        let first = tokio::time::timeout(Duration::from_secs(1), sent.recv())
+            .await?
+            .context("first fragment")?;
+        let second = sent.try_recv()?;
+        assert_eq!(&first[11..13], &[0, 2]);
+        assert_eq!(&second[11..13], &[1, 2]);
+        s.receive_datagram(second);
+        s.receive_datagram(first);
+        assert_eq!(rx.try_recv()?, data);
+        s.stop.cancel();
+        Ok(())
+    }
+
+    #[test]
+    fn whole_and_split_messages_share_the_same_history() {
+        let packet = |id: u64, index: u8, count: u8| {
+            let mut part = BytesMut::new();
+            part.put_u16(PART as u16);
+            part.put_u64(id);
+            part.put_u8(index);
+            part.put_u8(count);
+            part.put_u64(7);
+            part.put_bytes(index, PART);
+            part.freeze()
+        };
+        let mut r = Messages::default();
+        assert!(r.push(packet(63, 0, 1)).is_some());
+        assert!(r.push(packet(64, 0, 2)).is_none());
+        assert!(r.push(packet(64, 0, 1)).is_none());
+        assert!(r.push(packet(2048, 0, 1)).is_some());
+        assert!(r.push(packet(63, 0, 1)).is_none());
+        assert!(r.push(packet(1, 0, 1)).is_some());
+        assert!(r.push(packet(0, 0, 1)).is_none());
+        assert!(r.push(packet(64, 1, 2)).is_some());
+        assert!(r.push(packet(64, 0, 1)).is_none());
+        assert!(r.push(packet(2112, 0, 1)).is_some());
+        assert!(r.push(packet(2176, 0, 1)).is_some());
+        assert!(r.push(packet(2176, 0, 2)).is_none());
+        assert!(r.partial.is_empty());
+        assert!(r.push(packet(u64::MAX, 0, 1)).is_some());
+        assert!(r.push(packet(u64::MAX - 2047, 0, 1)).is_some());
+        assert!(r.push(packet(u64::MAX, 0, 1)).is_none());
+    }
+
     #[test]
     fn reassembly_out_of_order_exactly_once() {
         let mut r = Messages::default();
@@ -1145,6 +1407,6 @@ mod tests {
             }
         }
         assert_eq!(count, 1);
-        assert!(r.items.get(&1).unwrap().done);
+        assert!(r.partial.is_empty());
     }
 }

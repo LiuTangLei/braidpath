@@ -6,7 +6,7 @@ on:
         description: Artifact family to validate (all is required for a complete bundle)
         type: choice
         default: all
-        options: [all, linux, native, freebsd]
+        options: [all, linux, native, freebsd, h3]
   push:
     tags: ['v*']
     branches: ['codex/build-*']
@@ -25,6 +25,7 @@ jobs:
       cross: ${{ steps.plan.outputs.cross }}
       native: ${{ steps.plan.outputs.native }}
       freebsd: ${{ steps.plan.outputs.freebsd }}
+      h3: ${{ steps.plan.outputs.h3 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -37,7 +38,7 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           if [ "$REF_TYPE" = tag ]; then python3 scripts/release.py check-tag "$REF_NAME"; fi
-          for kind in cross native freebsd; do
+          for kind in cross native freebsd h3; do
             echo "$kind=$(python3 scripts/release.py matrix "$kind")" >> "$GITHUB_OUTPUT"
           done
   linux:
@@ -52,13 +53,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: rustup toolchain install 1.88.0 --profile minimal
+      - run: rustup toolchain install 1.91.0 --profile minimal
       - run: cargo +stable install cross --version 0.2.5 --locked
       - name: Build and smoke test under cross/QEMU
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          cross +1.88.0 build --release --locked --bin braidpath --target "$TARGET"
+          cross +1.91.0 build --release --locked --bin braidpath --target "$TARGET"
           # cross 0.2.5 consumes --version even after --. Invoke its runner
           # directly so the smoke check actually passes the binary's arguments.
           case "$TARGET" in arm*) arch=arm ;; *) arch=${TARGET%%-*} ;; esac
@@ -89,10 +90,10 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          rustup toolchain install 1.88.0 --profile minimal --target "$TARGET"
+          rustup toolchain install 1.91.0 --profile minimal --target "$TARGET"
           if [[ "$TARGET" = *windows* ]]; then export RUSTFLAGS='-C target-feature=+crt-static'; fi
-          cargo +1.88.0 build --release --locked --bin braidpath --target "$TARGET"
-          cargo +1.88.0 run --release --locked --bin braidpath --target "$TARGET" -- --version > binary-version.txt
+          cargo +1.91.0 build --release --locked --bin braidpath --target "$TARGET"
+          cargo +1.91.0 run --release --locked --bin braidpath --target "$TARGET" -- --version > binary-version.txt
           python scripts/release.py check-version < binary-version.txt
           python scripts/release.py package --target "$TARGET"
       - uses: actions/upload-artifact@v4
@@ -123,11 +124,11 @@ jobs:
             fetch -T 60 -o /tmp/rustup-init https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-freebsd/rustup-init
             test "$(sha256 -q /tmp/rustup-init)" = 4d9fef2e40731489f3186c61a0f178d54d79864fe3d34791edf5b17f70074956
             chmod 755 /tmp/rustup-init
-            /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.88.0
+            /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.91.0
           run: |
             set -eu
             export PATH="$HOME/.cargo/bin:$PATH"
-            cargo +1.88.0 build --release --locked --bin braidpath
+            cargo +1.91.0 build --release --locked --bin braidpath
             ./target/release/braidpath --version > binary-version.txt
             python3.12 scripts/release.py check-version < binary-version.txt
             python3.12 scripts/release.py package --target '${{ matrix.target }}' --source target/release/braidpath
@@ -138,9 +139,69 @@ jobs:
           name: ${{ matrix.asset }}
           path: dist/*
           if-no-files-found: error
+  h3:
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'h3'
+    needs: matrix
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.matrix.outputs.h3) }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      CLIENT: ${{ matrix.client }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: h3/go.mod
+          cache-dependency-path: h3/go.sum
+      - name: Prepare the native build tools
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          python3 -m pip install cmake==3.31.10 ninja
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            rustup target add "$(uname -m)-unknown-linux-musl"
+            python3 -m pip install ziglang==0.15.2
+            python3 -c 'import ziglang, pathlib; print(pathlib.Path(ziglang.__file__).parent)' >> "$GITHUB_PATH"
+          else
+            echo "LIBCLANG_PATH=$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib" >> "$GITHUB_ENV"
+          fi
+      - name: Build the handshake client and single-file gateway
+        run: |
+          python3 chromium/build.py --target "$CLIENT"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            bash scripts/build-caddy-linux.sh "$PLATFORM"
+            gateway="target/$PLATFORM/caddy"
+            for binary in "$gateway" "target/chromium/$CLIENT/braidpath-chromium"; do
+              readelf -l -d "$binary" > target/elf.txt
+              if grep -Eq 'INTERP|NEEDED' target/elf.txt; then exit 1; fi
+            done
+          else
+            make -C h3 caddy
+            gateway=target/release/caddy
+          fi
+          echo "CADDY_BIN=$PWD/$gateway" >> "$GITHUB_ENV"
+          echo "BRAIDPATH_BIN=$PWD/target/chromium/$CLIENT/braidpath-chromium" >> "$GITHUB_ENV"
+      - name: Smoke test each native pair before packaging
+        run: |
+          "$BRAIDPATH_BIN" --version | python3 scripts/release.py check-version
+          "$CADDY_BIN" list-modules > target/modules.txt
+          grep -Fx http.handlers.braidpath target/modules.txt
+          grep -Fx http.handlers.forward_proxy target/modules.txt
+          python3 h3/check_chrome.py
+          python3 scripts/release.py package-h3 --platform "$PLATFORM" --gateway "$CADDY_BIN" --client "$BRAIDPATH_BIN"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: h3-${{ matrix.platform }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
   assemble:
     if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all'
-    needs: [verify, linux, native, freebsd]
+    needs: [verify, linux, native, freebsd, h3]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -167,13 +228,21 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: release-bundle
           path: dist
+      - name: Verify the downloaded bundle against the tagged commit
+        run: python3 scripts/release.py verify-bundle dist
       - name: Create reviewable draft (never publish automatically)
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
-        run: gh release create "$RELEASE_TAG" dist/* --verify-tag --draft --title "$RELEASE_TAG" --generate-notes
+        run: |
+          flags=(--draft --verify-tag --title "$RELEASE_TAG" --generate-notes)
+          if [[ "$RELEASE_TAG" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$RELEASE_TAG" dist/* "${flags[@]}"

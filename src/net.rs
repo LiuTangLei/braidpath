@@ -9,7 +9,7 @@ use socket2::{Domain, Socket, Type};
 use std::{
     fs,
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use tokio::net::UdpSocket;
 
@@ -18,6 +18,9 @@ const H3: &[u8] = b"h3";
 pub const INITIAL_RTT: Duration = Duration::from_millis(80);
 pub const ACK_DELAY: Duration = Duration::from_millis(8);
 pub const DATAGRAM_ACK_DELAY: Duration = Duration::from_millis(18);
+pub const RECEIVE_WINDOW: u32 = 32 << 20;
+pub const HANDSHAKE_WINDOW: u32 = 4 * wire::BLOCK as u32;
+pub const OPENING_WINDOW: u32 = 24 * wire::BLOCK as u32;
 
 #[derive(Clone, Default, Debug, PartialEq, Eq, Hash)]
 pub struct Uplink {
@@ -88,9 +91,15 @@ pub enum Traffic {
     Game,
     Web,
 }
-fn transport(traffic: Traffic) -> Arc<TransportConfig> {
+fn transport(traffic: Traffic, webtransport_stream: bool) -> TransportConfig {
     let game = matches!(traffic, Traffic::Game | Traffic::Datagram { game: true });
     let mut t = TransportConfig::default();
+    if webtransport_stream {
+        // A receive batch at the gateway can acknowledge a later packet
+        // before the rest of a burst. Keep Quinn's time-based loss timer
+        // for short flights and tolerate a batch of packet reordering.
+        t.packet_threshold(32);
+    }
     let mut discovery = quinn::MtuDiscoveryConfig::default();
     discovery.upper_bound(MAX_PROBE);
     t.mtu_discovery_config(Some(discovery));
@@ -106,6 +115,16 @@ fn transport(traffic: Traffic) -> Arc<TransportConfig> {
             ACK_DELAY
         },
     ));
+    // Quinn can renew per-stream credit after reading 1/8 of the
+    // window. Let a whole WebTransport record, including its headers,
+    // finish first. Start WebTransport streams with a smaller connection
+    // grant. MAX_DATA already advertised cannot be taken back on a short
+    // link. After admission the client can enlarge it immediately.
+    let stream_window = if webtransport_stream {
+        9 * wire::BLOCK as u32
+    } else {
+        128 << 10
+    };
     t.max_concurrent_bidi_streams(1024u32.into())
         .max_concurrent_uni_streams(
             if matches!(traffic, Traffic::Web) {
@@ -115,8 +134,12 @@ fn transport(traffic: Traffic) -> Arc<TransportConfig> {
             }
             .into(),
         )
-        .stream_receive_window((128u32 << 10).into())
-        .receive_window((32u32 << 20).into())
+        .stream_receive_window(stream_window.into())
+        .receive_window(if webtransport_stream {
+            HANDSHAKE_WINDOW.into()
+        } else {
+            RECEIVE_WINDOW.into()
+        })
         .send_window(16 << 20)
         .initial_rtt(INITIAL_RTT)
         .max_idle_timeout(Some(Duration::from_secs(12).try_into().unwrap()))
@@ -125,13 +148,110 @@ fn transport(traffic: Traffic) -> Arc<TransportConfig> {
         .datagram_receive_buffer_size(Some(2 << 20))
         .datagram_send_buffer_size(if game { 16 << 10 } else { 256 << 10 })
         .congestion_controller_factory(Arc::new(congestion::Adaptive));
-    Arc::new(t)
+    t
 }
-// The server multiplexes every incoming path on one UDP socket. With
-// a small kernel queue a single busy application task can exhaust the
-// available space before the next receive poll. Isolate just the socket
-// and endpoint driver, leaving connection processing on the worker pool.
-struct Receiver(Option<tokio::runtime::Runtime>);
+// A busy application task can exhaust a small kernel queue before
+// the next receive poll. Isolate just the socket and endpoint driver,
+// leaving connection processing on the worker pool.
+#[derive(Debug)]
+pub(crate) struct Receiver(Option<tokio::runtime::Runtime>);
+
+// Some embedded Linux systems handle most receive interrupts on
+// one CPU. Keep that CPU available to the NIC during a file transfer,
+// without widening the current affinity or changing other threads.
+#[cfg(target_os = "linux")]
+fn receive_cpu(stats: &str) -> Option<usize> {
+    let mut rows = stats.lines();
+    let header = rows.next()?;
+    let counts = rows.find_map(|line| line.trim_start().strip_prefix("NET_RX:"))?;
+    let mut peak = (0, 0);
+    let mut total = 0;
+    for (index, value) in counts.split_whitespace().enumerate() {
+        let n = value.parse::<u64>().ok()?;
+        total += n;
+        if n > peak.1 {
+            peak = (index, n);
+        }
+    }
+    if total < 1024 || peak.1 * 3 <= total * 2 {
+        return None;
+    }
+    header
+        .split_whitespace()
+        .nth(peak.0)?
+        .strip_prefix("CPU")?
+        .parse()
+        .ok()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ReceiverKind {
+    Stream,
+    Datagram,
+}
+
+#[cfg(target_os = "linux")]
+fn receiver_cpus(
+    mut cpus: rustix::thread::CpuSet,
+    network: usize,
+    kind: ReceiverKind,
+) -> Option<rustix::thread::CpuSet> {
+    use rustix::thread::CpuSet;
+    if cpus.count() < 4 || network >= CpuSet::MAX_CPU || !cpus.is_set(network) {
+        return None;
+    }
+    cpus.unset(network);
+    // Keep the mixed client's latency-sensitive socket off the bulk
+    // receive worker. Both drivers inherit the process's allowed CPUs.
+    let reserved = (0..CpuSet::MAX_CPU).find(|&i| cpus.is_set(i))?;
+    match kind {
+        ReceiverKind::Stream => cpus.unset(reserved),
+        ReceiverKind::Datagram => {
+            cpus.clear();
+            cpus.set(reserved);
+        }
+    }
+    Some(cpus)
+}
+
+impl Receiver {
+    pub(crate) fn client(_kind: ReceiverKind, enabled: bool) -> Result<Self> {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        #[cfg(target_os = "linux")]
+        builder.on_thread_start(move || {
+            use rustix::thread::{sched_getaffinity, sched_setaffinity};
+            if let Ok(cpus) = sched_getaffinity(None)
+                && let Ok(stats) = std::fs::read_to_string("/proc/softirqs")
+                && let Some(cpu) = receive_cpu(&stats)
+                && let Some(cpus) = receiver_cpus(cpus, cpu, _kind)
+            {
+                let _ = sched_setaffinity(None, &cpus);
+            }
+        });
+        Self::build(enabled, &mut builder)
+    }
+
+    fn new(isolate: bool) -> Result<Self> {
+        Self::build(isolate, &mut tokio::runtime::Builder::new_multi_thread())
+    }
+
+    fn build(isolate: bool, builder: &mut tokio::runtime::Builder) -> Result<Self> {
+        if !isolate {
+            return Ok(Self(None));
+        }
+        let runtime = builder
+            .worker_threads(1)
+            .event_interval(5)
+            .thread_name("braidpath-udp")
+            .enable_all()
+            .build()?;
+        Ok(Self(Some(runtime)))
+    }
+
+    pub(crate) fn enter(&self) -> Option<tokio::runtime::EnterGuard<'_>> {
+        self.0.as_ref().map(tokio::runtime::Runtime::enter)
+    }
+}
 
 impl Drop for Receiver {
     fn drop(&mut self) {
@@ -146,40 +266,49 @@ pub struct Listener {
     _receiver: Receiver,
 }
 
+#[cfg(test)]
 pub fn server(addr: SocketAddr, id: &credentials::Identity) -> Result<Listener> {
-    listen(socket(addr, None)?, id)
+    listen(socket(addr, None)?, server_tls(&id.cert, &id.key)?, false)
 }
 
-fn listen(socket: std::net::UdpSocket, id: &credentials::Identity) -> Result<Listener> {
-    let certs =
-        rustls_pemfile::certs(&mut id.cert.as_bytes()).collect::<std::io::Result<Vec<_>>>()?;
+pub fn server_tls(cert: &str, key: &str) -> Result<rustls::ServerConfig> {
+    let certs = rustls_pemfile::certs(&mut cert.as_bytes()).collect::<std::io::Result<Vec<_>>>()?;
     let key =
-        rustls_pemfile::private_key(&mut id.key.as_bytes())?.context("expected a private key")?;
-    let mut tls = rustls::ServerConfig::builder()
+        rustls_pemfile::private_key(&mut key.as_bytes())?.context("expected a private key")?;
+    Ok(
+        rustls::ServerConfig::builder_with_provider(
+            rustls::crypto::ring::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
-        .with_single_cert(certs, key)?;
+        .with_single_cert(certs, key)?,
+    )
+}
+
+pub fn listen(
+    socket: std::net::UdpSocket,
+    mut tls: rustls::ServerConfig,
+    h3_only: bool,
+) -> Result<Listener> {
     // Stateful tickets are consumed once. No shared or persistent ticket keys.
     tls.session_storage = rustls::server::ServerSessionMemoryCache::new(4096);
     tls.max_early_data_size = u32::MAX;
-    tls.alpn_protocols = vec![ALPN.to_vec(), H3.to_vec()];
+    tls.alpn_protocols = if h3_only {
+        vec![H3.to_vec()]
+    } else {
+        vec![ALPN.to_vec(), H3.to_vec()]
+    };
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-    server.transport_config(transport(Traffic::Stream));
-    let receiver = Receiver(
-        if socket2::SockRef::from(&socket).recv_buffer_size()? < 1 << 20 {
-            Some(
-                tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(1)
-                    .thread_name("braidpath-udp")
-                    .enable_all()
-                    .build()?,
-            )
-        } else {
-            None
-        },
-    );
+    server.transport_config(Arc::new(transport(Traffic::Stream, false)));
+    let receiver = Receiver::new(socket2::SockRef::from(&socket).recv_buffer_size()? < 1 << 20)?;
     let endpoint = {
-        let _scope = receiver.0.as_ref().map(tokio::runtime::Runtime::enter);
-        Endpoint::new(endpoint()?, Some(server), socket, Arc::new(egress::Driver))?
+        let _scope = receiver.enter();
+        Endpoint::new(
+            endpoint()?,
+            Some(server),
+            socket,
+            Arc::new(egress::Driver::default()),
+        )?
     };
     Ok(Listener {
         endpoint,
@@ -187,29 +316,100 @@ fn listen(socket: std::net::UdpSocket, id: &credentials::Identity) -> Result<Lis
     })
 }
 
+pub fn pem_roots(pem: &str) -> Result<rustls::RootCertStore> {
+    let mut roots = rustls::RootCertStore::empty();
+    for item in rustls_pemfile::certs(&mut pem.as_bytes()) {
+        roots.add(item?)?;
+    }
+    ensure!(!roots.is_empty(), "no trusted certificate");
+    Ok(roots)
+}
+
+pub fn trust_roots(ca: Option<&Path>) -> Result<rustls::RootCertStore> {
+    match ca {
+        Some(path) => pem_roots(&fs::read_to_string(path)?),
+        None => Ok(webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect()),
+    }
+}
+
 #[derive(Clone)]
 pub struct Dialer {
+    driver: Arc<egress::Driver>,
     config: quinn::ClientConfig,
+    probe: Option<Arc<quinn::ClientConfig>>,
+    endpoint: quinn::EndpointConfig,
     pub early_data: Arc<wire::EarlyData>,
 }
 impl Dialer {
     pub fn new(trust: &str, traffic: Traffic) -> Result<Self> {
-        let mut roots = rustls::RootCertStore::empty();
-        for item in rustls_pemfile::certs(&mut trust.as_bytes()) {
-            roots.add(item?)?;
-        }
-        ensure!(!roots.is_empty(), "no trusted certificate");
-        let mut tls = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        Self::with_protocol(trust, traffic, traffic == Traffic::Web)
+    }
+    pub fn with_protocol(trust: &str, traffic: Traffic, h3: bool) -> Result<Self> {
+        Self::with_roots(pem_roots(trust)?, traffic, h3)
+    }
+    pub fn with_roots(roots: rustls::RootCertStore, traffic: Traffic, h3: bool) -> Result<Self> {
+        let mut tls = rustls::ClientConfig::builder_with_provider(
+            rustls::crypto::ring::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         tls.enable_early_data = traffic != Traffic::Web;
-        tls.alpn_protocols = vec![if traffic == Traffic::Web { H3 } else { ALPN }.to_vec()];
-        let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-        config.transport_config(transport(traffic));
+        tls.alpn_protocols = vec![if h3 { H3 } else { ALPN }.to_vec()];
+        let webtransport_stream = h3 && traffic == Traffic::Stream;
+        let tuning = Arc::new(transport(traffic, webtransport_stream));
+        let configure = |tls| -> Result<_> {
+            let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
+            config.transport_config(tuning.clone());
+            Ok(config)
+        };
+        let probe = if h3 {
+            let mut fresh = tls.clone();
+            fresh.resumption = rustls::client::Resumption::disabled();
+            Some(Arc::new(configure(fresh)?))
+        } else {
+            None
+        };
+        let config = configure(tls)?;
+        let endpoint = Self::dial_endpoint(webtransport_stream)?;
         Ok(Self {
+            driver: Arc::new(egress::Driver {
+                receiver: webtransport_stream.then(Default::default),
+            }),
             config,
+            probe,
+            endpoint,
             early_data: Arc::default(),
         })
+    }
+    pub fn chrome(profile: &crate::WebTransportProfile, traffic: Traffic) -> Result<Self> {
+        let mut config = quinn::ClientConfig::new(profile.crypto.clone());
+        let streams = traffic == Traffic::Stream;
+        let mut tuning = transport(traffic, streams);
+        let mut endpoint = Self::dial_endpoint(true)?;
+        (profile.configure)(&mut tuning, &mut endpoint, streams)?;
+        let tuning = Arc::new(tuning);
+        config.transport_config(tuning.clone());
+        let mut probe = quinn::ClientConfig::new(profile.probe_crypto.clone());
+        probe.transport_config(tuning);
+        Ok(Self {
+            driver: Arc::new(egress::Driver {
+                receiver: streams.then(Default::default),
+            }),
+            config,
+            probe: Some(Arc::new(probe)),
+            endpoint,
+            early_data: Arc::default(),
+        })
+    }
+    fn dial_endpoint(dedicated: bool) -> Result<quinn::EndpointConfig> {
+        let mut cfg = endpoint()?;
+        // One dial owns its ephemeral port. A return packet needs no
+        // client CID (RFC 9000 §5.1). Never share this socket or listen on it.
+        if dedicated {
+            cfg.cid_generator(|| Box::new(quinn_proto::RandomConnectionIdGenerator::new(0)));
+        }
+        Ok(cfg)
     }
     pub async fn dial(
         &self,
@@ -223,12 +423,29 @@ impl Dialer {
         match self.start(remote, name, uplink)?.into_0rtt() {
             Ok((conn, accepted)) => Ok(Opening {
                 conn,
+                web: None,
                 early: Some((accepted, self.early_data.clone())),
             }),
             Err(c) => Ok(Opening::ready(timeout(Duration::from_secs(4), c).await??)),
         }
     }
+    pub async fn probe(&self, remote: SocketAddr, name: &str, uplink: &Uplink) -> Result<Opening> {
+        let config = self.probe.as_deref().context("no H3 probe configuration")?;
+        let connection = self.start_with(config, remote, name, uplink)?;
+        Ok(Opening::ready(
+            timeout(Duration::from_secs(4), connection).await??,
+        ))
+    }
     fn start(&self, remote: SocketAddr, name: &str, uplink: &Uplink) -> Result<quinn::Connecting> {
+        self.start_with(&self.config, remote, name, uplink)
+    }
+    fn start_with(
+        &self,
+        config: &quinn::ClientConfig,
+        remote: SocketAddr,
+        name: &str,
+        uplink: &Uplink,
+    ) -> Result<quinn::Connecting> {
         let local = uplink
             .ip
             .map(|ip| SocketAddr::new(ip, 0))
@@ -237,35 +454,158 @@ impl Dialer {
             local.is_ipv4() == remote.is_ipv4(),
             "different address families"
         );
-        let endpoint = Endpoint::new(
-            endpoint()?,
-            None,
-            socket(local, uplink.device.as_deref())?,
-            Arc::new(egress::Driver),
-        )?;
-        Ok(endpoint.connect_with(self.config.clone(), remote, name)?)
+        let socket = socket(local, uplink.device.as_deref())?;
+        let endpoint = {
+            // Share a single receive worker across the WebTransport
+            // stream paths. A full bulk flight can exceed a 1 MiB queue.
+            let _scope = if let Some(slot) = &self.driver.receiver {
+                // A low system limit calls for a dedicated reader even
+                // if this socket is allowed a larger burst buffer. Leave
+                // the busiest receive CPU free for network interrupts.
+                let small = socket2::SockRef::from(&socket).recv_buffer_size()? <= 1 << 20;
+                #[cfg(target_os = "linux")]
+                if small {
+                    let _ =
+                        rustix::net::sockopt::set_socket_recv_buffer_size_force(&socket, 2 << 20);
+                }
+                if slot.get().is_none() {
+                    let _ = slot.set(Receiver::client(ReceiverKind::Stream, small)?);
+                }
+                slot.get().and_then(Receiver::enter)
+            } else {
+                None
+            };
+            Endpoint::new(self.endpoint.clone(), None, socket, self.driver.clone())?
+        };
+        Ok(endpoint.connect_with(config.clone(), remote, name)?)
     }
 }
 
-// Only tunnel admission may precede handshake confirmation. Never expose a
-// speculative connection to the stream or datagram senders.
+enum Web {
+    Prepared(
+        web_transport_quinn::PreparedSession,
+        Option<(Arc<wire::EarlyData>, bool)>,
+    ),
+    Qualified(Box<web_transport_quinn::Session>),
+}
+
+// Only HTTP/3 SETTINGS may precede WebTransport handshake confirmation.
 pub struct Opening {
+    web: Option<Web>,
     conn: Connection,
     early: Option<(quinn::ZeroRttAccepted, Arc<wire::EarlyData>)>,
 }
 impl Opening {
+    // Compare both candidates after SETTINGS. Neither the primary
+    // nor the backup sends credentials before it wins the race.
+    pub async fn confirm_web(mut self) -> Result<Self> {
+        self.web = Some(self.prepare_web().await?);
+        Ok(self)
+    }
+
+    async fn prepare_web(&mut self) -> Result<Web> {
+        if let Some(web) = self.web.take() {
+            return Ok(web);
+        }
+        if let Some((accepted, stats)) = self.early.take() {
+            // A timeout can consume a ticket without ever reaching CONNECT.
+            // Count it as an attempt, never as an observed rejection.
+            stats.attempt();
+            let (prepared, result) =
+                web_transport_quinn::Session::resume(self.conn.clone(), accepted).await?;
+            Ok(Web::Prepared(prepared, Some((stats, result))))
+        } else {
+            let prepared = web_transport_quinn::PreparedSession::open(self.conn.clone()).await?;
+            Ok(Web::Prepared(prepared, None))
+        }
+    }
+
+    pub async fn transport(
+        self,
+        name: &str,
+        secret: &str,
+        request: wire::Request,
+    ) -> Result<(web_transport_quinn::Session, wire::Reply)> {
+        let (session, reply, _) = self
+            .transport_with_open(name, secret, request, None)
+            .await?;
+        Ok((session, reply))
+    }
+
+    pub async fn transport_with_open(
+        mut self,
+        name: &str,
+        secret: &str,
+        request: wire::Request,
+        first: Option<bytes::Bytes>,
+    ) -> Result<(
+        web_transport_quinn::Session,
+        wire::Reply,
+        Option<web_transport_quinn::RecvStream>,
+    )> {
+        let url = url::Url::parse(&format!(
+            "https://{name}:{}/transport",
+            self.conn.remote_address().port()
+        ))?;
+        let mut req = web_transport_quinn::proto::ConnectRequest::new(url);
+        let mut auth = http::HeaderValue::from_str(&format!("Bearer {secret}"))?;
+        auth.set_sensitive(true);
+        req.headers.insert(http::header::AUTHORIZATION, auth);
+        req.headers
+            .insert("bp-admission", serde_json::to_string(&request)?.parse()?);
+        let mut stage = "SETTINGS";
+        timeout(Duration::from_secs(6), async {
+            let (session, receipt) = match self.prepare_web().await? {
+                Web::Qualified(session) => {
+                    stage = "attach";
+                    let mut tx = session.open_uni().await?;
+                    tx.write_all(req.headers["bp-admission"].as_bytes()).await?;
+                    tx.finish()?;
+                    (*session, None)
+                }
+                Web::Prepared(prepared, outcome) => {
+                    stage = "CONNECT";
+                    let session = prepared.connect_with_stream(req, first).await?;
+                    if let Some((stats, result)) = outcome {
+                        stats.record(result);
+                    }
+                    session
+                }
+            };
+            stage = "reply stream";
+            let mut rx = session.accept_uni().await?;
+            stage = "reply body";
+            let data = rx.read_to_end(wire::MAX_CONTROL).await?;
+            let reply = serde_json::from_slice(&data)?;
+            ensure!(!matches!(reply, wire::Reply::Denied), "request refused");
+            Ok((session, reply, receipt))
+        })
+        .await
+        .with_context(|| format!("WebTransport {stage} timed out"))?
+    }
+    pub fn qualified(session: web_transport_quinn::Session) -> Self {
+        Self {
+            conn: Connection::clone(&session),
+            early: None,
+            web: Some(Web::Qualified(Box::new(session))),
+        }
+    }
     pub fn live(&self) -> bool {
         self.conn.close_reason().is_none()
     }
     pub fn ready(conn: Connection) -> Self {
-        Self { conn, early: None }
+        Self {
+            conn,
+            early: None,
+            web: None,
+        }
     }
     pub async fn exchange(
         self,
         secret: &str,
         request: wire::Request,
     ) -> Result<(Connection, wire::Reply)> {
-        let Self { conn, early } = self;
+        let Self { conn, early, .. } = self;
         let reply = wire::admit(&conn, secret, request, early).await?;
         Ok((conn, reply))
     }
@@ -287,7 +627,9 @@ pub async fn web(conn: Connection) -> Result<()> {
         stream.send_response(response).await?;
         if ok {
             stream
-                .send_data(Bytes::from_static(b"BraidPath 1.0\n"))
+                .send_data(Bytes::from_static(
+                    concat!("BraidPath ", env!("CARGO_PKG_VERSION"), "\n").as_bytes(),
+                ))
                 .await?;
         }
         stream.finish().await?;
@@ -302,7 +644,16 @@ pub async fn get(entrance: SocketAddr, name: String, ca: PathBuf) -> Result<()> 
     let mut stream = client
         .send_request(http::Request::get(format!("https://{name}/")).body(())?)
         .await?;
-    stream.finish().await?;
+    // A complete response can race the optional frame written by finish.
+    // STOP_SENDING(H3_NO_ERROR) only ends the request side (RFC 9114 §4.1).
+    match stream.finish().await {
+        Ok(())
+        | Err(h3::error::StreamError::RemoteTerminate {
+            code: h3::error::Code::H3_NO_ERROR,
+            ..
+        }) => {}
+        Err(e) => return Err(e.into()),
+    }
     let response = stream.recv_response().await?;
     ensure!(
         response.status().is_success(),
@@ -323,6 +674,47 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn only_dedicated_webtransport_streams_omit_the_client_cid() -> Result<()> {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+        for (traffic, h3, empty) in [
+            (Traffic::Stream, true, true),
+            (Traffic::Stream, false, false),
+            (Traffic::Datagram { game: false }, true, false),
+            (Traffic::Web, true, false),
+        ] {
+            let dial = Dialer::with_protocol(&cert.cert.pem(), traffic, h3)?;
+            let receiver = udp("127.0.0.1:0".parse()?)?;
+            let remote = receiver.local_addr()?;
+            let start = || dial.start(remote, "localhost", &Uplink::default());
+            let _first = start()?;
+            let _second = start()?;
+            assert_eq!(
+                dial.driver
+                    .receiver
+                    .as_ref()
+                    .and_then(|r| r.get())
+                    .is_some(),
+                empty
+            );
+            let mut buf = [0; 2048];
+            let mut ports = std::collections::HashSet::new();
+            timeout(Duration::from_secs(2), async {
+                while ports.len() < 2 {
+                    let (n, from) = receiver.recv_from(&mut buf).await?;
+                    // Initial long header: flags, version, then two length-prefixed IDs.
+                    let dcid = buf[5] as usize;
+                    assert!(dcid >= 8 && n > 6 + dcid);
+                    assert_eq!(buf[6 + dcid] == 0, empty);
+                    ports.insert(from.port());
+                }
+                Ok::<_, std::io::Error>(())
+            })
+            .await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn small_socket_uses_a_separate_driver_and_shuts_down_in_async_context() -> Result<()> {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
         let dialer = Dialer::new(&cert.cert.pem(), Traffic::Stream)?;
@@ -333,7 +725,7 @@ mod tests {
         };
         let socket = socket("127.0.0.1:0".parse()?, None)?;
         socket2::SockRef::from(&socket).set_recv_buffer_size(64 << 10)?;
-        let listener = listen(socket, &id)?;
+        let listener = listen(socket, server_tls(&id.cert, &id.key)?, false)?;
         assert!(listener._receiver.0.is_some());
         let addr = listener.endpoint.local_addr()?;
         let uplink = Uplink::default();
@@ -351,6 +743,140 @@ mod tests {
         drop((server, client, listener));
         Ok(())
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_one_dominant_network_cpu_is_excluded() {
+        let header = " CPU0 CPU1 CPU4 CPU5\n  TIMER: 12 32100 53 78\n NET_RX:";
+        assert_eq!(receive_cpu(&format!("{header} 10 0 4000 400")), Some(4));
+        assert_eq!(receive_cpu(&format!("{header} 2000 1800 1000 400")), None);
+        assert_eq!(receive_cpu(&format!("{header} 12 0 0 0")), None);
+        assert_eq!(receive_cpu(""), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn receivers_use_disjoint_inherited_cpus_only_when_there_is_room() {
+        use rustix::thread::CpuSet;
+        let mut allowed = CpuSet::new();
+        for i in [1, 3, 4, 6] {
+            allowed.set(i);
+        }
+        let datagram = receiver_cpus(allowed, 4, ReceiverKind::Datagram).unwrap();
+        let stream = receiver_cpus(allowed, 4, ReceiverKind::Stream).unwrap();
+        assert_eq!(datagram.count(), 1);
+        assert!(datagram.is_set(1));
+        assert_eq!(stream.count(), 2);
+        assert!(stream.is_set(3) && stream.is_set(6));
+        assert!(receiver_cpus(allowed, 0, ReceiverKind::Stream).is_none());
+        allowed.unset(6);
+        assert!(receiver_cpus(allowed, 4, ReceiverKind::Datagram).is_none());
+    }
+
+    #[tokio::test]
+    async fn stream_receiver_lives_until_the_last_connection_closes() -> Result<()> {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+        let dialer = Dialer::with_protocol(&cert.cert.pem(), Traffic::Stream, true)?;
+        // Exercise the small-queue path even on a host with large buffers.
+        dialer
+            .driver
+            .receiver
+            .as_ref()
+            .unwrap()
+            .set(Receiver::new(true)?)
+            .unwrap();
+        let driver = Arc::downgrade(&dialer.driver);
+        let listener = listen(
+            socket("127.0.0.1:0".parse()?, None)?,
+            server_tls(&cert.cert.pem(), &cert.signing_key.serialize_pem())?,
+            true,
+        )?;
+        let addr = listener.endpoint.local_addr()?;
+        let uplink = Uplink::default();
+        let (client, server) = timeout(Duration::from_secs(5), async {
+            tokio::try_join!(dialer.dial(addr, "localhost", &uplink), async {
+                Ok(listener.endpoint.accept().await.context("closed")?.await?)
+            })
+        })
+        .await??;
+        drop(dialer);
+        server.send_datagram(bytes::Bytes::from_static(b"after dial"))?;
+        let received = timeout(Duration::from_secs(2), client.read_datagram()).await??;
+        assert_eq!(received, &b"after dial"[..]);
+        drop((server, client, listener));
+        timeout(Duration::from_secs(3), async {
+            while driver.strong_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
+    #[tokio::test]
+    async fn first_stream_follows_settings_without_waiting_for_connect_reply() -> Result<()> {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+        let id = credentials::Identity {
+            cert: cert.cert.pem(),
+            key: cert.signing_key.serialize_pem(),
+            token: String::new(),
+        };
+        let dial = Dialer::with_protocol(&id.cert, Traffic::Stream, true)?;
+        let original = server("127.0.0.1:0".parse()?, &id)?;
+        let restarted = server("127.0.0.1:0".parse()?, &id)?;
+        for (listener, attempt) in [(&original, false), (&original, true), (&restarted, true)] {
+            let addr = listener.endpoint.local_addr()?;
+            let client = async {
+                let opening = dial.open(addr, "localhost", &Uplink::default()).await?;
+                assert_eq!(opening.early.is_some(), attempt);
+                let (session, reply, rx) = opening
+                    .transport_with_open(
+                        "localhost",
+                        "test",
+                        wire::Request::Attach {
+                            route: 1,
+                            group: [9; 16],
+                            game: false,
+                            standby: false,
+                        },
+                        Some(Bytes::from_static(b"first")),
+                    )
+                    .await?;
+                assert!(matches!(reply, wire::Reply::Attached { .. }));
+                assert_eq!(rx.context("missing receipt")?.read_to_end(1).await?, [1]);
+                Ok::<_, anyhow::Error>(session)
+            };
+            let peer = async {
+                let conn = listener.endpoint.accept().await.context("no peer")?.await?;
+                let req = web_transport_quinn::Request::accept(conn.clone()).await?;
+                // Withhold the HTTP response until the stream has arrived. The
+                // first request uses stream ID 0, followed by the app stream.
+                let (mut tx, mut rx) = conn.accept_bi().await?;
+                assert!(!rx.is_0rtt());
+                assert_eq!(rx.read_to_end(32).await?, b"\x40\x41\x00first");
+                let session = req.ok().await?;
+                let mut reply = session.open_uni().await?;
+                reply
+                    .write_all(&serde_json::to_vec(&wire::Reply::Attached {
+                        epoch: [2; 16],
+                        queue_packets: 0,
+                    })?)
+                    .await?;
+                reply.finish()?;
+                tx.write_all(&[1]).await?;
+                tx.finish()?;
+                Ok::<_, anyhow::Error>(session)
+            };
+            timeout(Duration::from_secs(4), async {
+                tokio::try_join!(client, peer)
+            })
+            .await??;
+        }
+        assert_eq!(
+            dial.early_data.status(),
+            serde_json::json!({"attempted":2,"accepted":1,"rejected":1})
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn cold_then_early_then_rejected_admission() -> Result<()> {
         for traffic in [
@@ -414,7 +940,14 @@ mod tests {
                     assert_eq!(rx.is_0rtt(), early);
                     let hello: wire::Hello = wire::read(&mut rx, 4096).await?;
                     assert!(matches!(hello.request, wire::Request::Attach { .. }));
-                    wire::send(&mut tx, &wire::Reply::Attached { epoch: [2; 16] }).await?;
+                    wire::send(
+                        &mut tx,
+                        &wire::Reply::Attached {
+                            epoch: [2; 16],
+                            queue_packets: 0,
+                        },
+                    )
+                    .await?;
                     done.await;
                     let mut data = conn.accept_uni().await?;
                     assert_eq!(data.read_to_end(16).await?, b"payload");

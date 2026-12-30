@@ -23,21 +23,62 @@ jobs:
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - run: cargo +stable fmt --all -- --check
       - run: cargo +stable check --all-targets --locked --features quinn/log
-      - run: cargo +stable clippy --all-targets --locked -- -D warnings
+      - run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo +stable test --all-targets --locked
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - run: cargo +stable build --release --locked
       - run: python -m unittest discover -s bench -v
+
+  gateway:
+    runs-on: ubuntu-latest
+    env:
+      BRAIDPATH_BIN: ${{ github.workspace }}/target/debug/braidpath
+      CADDY_BIN: ${{ github.workspace }}/target/release/caddy
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: h3/go.mod
+          cache-dependency-path: h3/go.sum
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --locked
+      - name: Link the Rust data plane into Caddy and test the native boundary
+        run: make -C h3 caddy test
+      - name: Caddy virtual hosts, WebSocket, reverse proxy and live module changes
+        run: python3 -m unittest discover -s h3 -p 'test_gateway.py' -v
+      - name: Reload the site during Git clone, HLS playback and a resumed download
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          python3 h3/check_apps.py
+      - name: Independent HTTP/3 client and authenticated HTTP/2 and HTTP/3 CONNECT
+        run: |
+          python3 -m pip install aioquic==1.10.0 h2==4.4.1
+          python3 h3/check_web.py
+          python3 h3/check_proxy.py
+      - name: ACME issuance, renewal and offline WebTransport restart
+        run: |
+          # Pebble is the test CA. Caddy terminates the only client TLS connection.
+          mkdir -p local/h3lab
+          GOBIN="$PWD/local/h3lab" go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.10.1
+          python3 h3/check.py local/h3lab/pebble
+
   msrv:
     env:
       RUST_TEST_THREADS: 1
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install 1.88.0 --profile minimal
-      - run: cargo +1.88.0 test --all-targets --locked
+      - run: rustup toolchain install 1.91.0 --profile minimal
+      - run: cargo +1.91.0 test --workspace --all-targets --locked
 
   installers:
     strategy:

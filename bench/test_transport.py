@@ -13,7 +13,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
-from lab import IP, Echo, Lab, addr, exact, port, tcp, udp, until
+from lab import IP, Echo, Lab, addr, exact, port, ports, tcp, udp, until
 from measure import Shaper
 
 
@@ -88,8 +88,14 @@ class Transport(unittest.TestCase):
                         self.assertEqual(first.recvfrom(65536), (piece, (IP, entry)))
 
     def test_game_qualifies_additional_sockets_before_admission(self):
+        self.check_game_qualification(False)
+
+    def test_webtransport_game_qualification(self):
+        self.check_game_qualification(True)
+
+    def check_game_qualification(self, wt):
         lab = self.lab
-        lab.single(stats=True)
+        lab.single(stats=True, webtransport=wt)
         link = Shaper(lab, lab.entry, SimpleNamespace(
             delay_ms=5, mbps=50, queue_ms=24, loss=0
         ), 125)
@@ -111,7 +117,7 @@ class Transport(unittest.TestCase):
         lab.launch([
             "client", "--listen", addr(local), "--game-mode", "--paths", "2",
             *lab.trust, "--token-file", lab.token, "--entrance", addr(lab.entry),
-            "--entrance", addr(link.port),
+            "--entrance", addr(link.port), *(["--webtransport"] if wt else []),
         ])
         state = lab.ready(2)
         self.assertEqual(len(candidates), 3)
@@ -283,8 +289,8 @@ class Transport(unittest.TestCase):
 
     def test_active_udp_compares_same_route_then_stops_when_idle(self):
         lab = self.lab
-        lab.single()
-        lab.client()
+        lab.single(webtransport=True)
+        lab.client(extra=["--webtransport"])
         lab.ready()
 
         def measured():
@@ -303,13 +309,13 @@ class Transport(unittest.TestCase):
                 self.fail("no same-route UDP direction samples")
         until(lambda: measured() == 0)
 
-    def test_native_ticket_accept_and_restart(self):
+    def test_webtransport_ticket_accept_and_restart(self):
         lab = self.lab
-        lab.single()
+        lab.single(webtransport=True)
         relay = port(True)
         args = ["relay", "--listen", addr(relay), "--target", addr(lab.entry), "--allow-source", IP]
         proc = lab.start(*args)
-        lab.client([relay], extra=["--paths", "1"])
+        lab.client([relay], extra=["--webtransport", "--paths", "1"])
         lab.ready()
         for result in ("accepted", "rejected"):
             time.sleep(0.2)
@@ -323,6 +329,22 @@ class Transport(unittest.TestCase):
             self.assertTrue(all(link["zero_rtt"][result] for link in state["links"]), state)
             with tcp(lab.fixed) as sock:
                 self.exchange(sock, 4096)
+
+    def test_webtransport_domain_and_admission(self):
+        lab = self.lab
+        lab.single(webtransport=True)
+        entrance = f"localhost:{lab.entry}"
+        flags = ["--webtransport", "--paths", "1"]
+        bad = lab.path / "wrong"
+        bad.write_text("0" * 64)
+        lab.client([entrance], extra=flags, token=bad)
+        until(lambda: all(link["errors"] for link in lab.state()["links"]))
+        self.assertTrue(all(not link["session"] for link in lab.state()["links"]))
+        lab.client([entrance], extra=flags)
+        lab.ready()
+        with tcp(lab.socks) as sock:
+            self.assertEqual(negotiate(sock, 1, lab.tcp_port)[0], 0)
+            self.exchange(sock, 131072)
 
     def test_standalone_dual_path(self):
         lab = self.lab
@@ -530,7 +552,7 @@ class Transport(unittest.TestCase):
 
     def test_mesh_both_modes_and_exit_restart(self):
         lab = self.lab
-        a, b = port(True), port(True)
+        a, b = ports(2, udp=True)
         node_a = [
             "mesh-server",
             "--id",
@@ -579,7 +601,7 @@ class Transport(unittest.TestCase):
         ]
         state = json.loads(lab.cmd("mesh-status", *args))
         self.assertEqual({m["id"] for m in state["nodes"]}, {"a", "b"})
-        default, game, fixed = port(), port(), port()
+        default, game, fixed = ports(3)
         lab.launch(
             [
                 "proxy-client",

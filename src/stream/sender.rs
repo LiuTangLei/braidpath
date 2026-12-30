@@ -3,10 +3,60 @@
 //! remote storage nor delivery to the application socket.
 use super::*;
 use feedback::Report;
+use futures_util::FutureExt;
 use std::time::Instant;
 
+const COPY_DELAY: Duration = Duration::from_millis(2);
+
+// Leave prefix space for the first Caddy stripe. A path
+// may split that read into several stripes. Later slices have no headroom and
+// keep separate header and payload views, without moving any payload bytes.
+#[derive(Clone)]
+struct Payload {
+    bytes: Bytes,
+    prefix: usize,
+}
+
+impl std::ops::Deref for Payload {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes[self.prefix..]
+    }
+}
+
+fn header(mut dst: impl BufMut, kind: u8, id: u64, sequence: u64, len: usize) {
+    dst.put_u8(kind);
+    dst.put_u64(id);
+    dst.put_u64(sequence);
+    dst.put_u32(len as u32);
+}
+
+impl Payload {
+    fn new(mut data: BytesMut, prefix: usize, id: u64, sequence: u64) -> Self {
+        let len = data.len() - prefix;
+        if prefix != 0 {
+            header(&mut data[..prefix], wire::CHUNK, id, sequence, len);
+        }
+        Self {
+            bytes: data.freeze(),
+            prefix,
+        }
+    }
+
+    fn parts(&self, id: u64, sequence: u64, caddy: bool, parity: bool) -> [Bytes; 2] {
+        if caddy && self.prefix != 0 {
+            return [Bytes::new(), self.bytes.clone()];
+        }
+        let kind = if parity { wire::PROTECTED } else { wire::CHUNK };
+        let mut h = BytesMut::with_capacity(repair::HEADER);
+        header(&mut h, kind, id, sequence, self.len());
+        [h.freeze(), self.bytes.slice(self.prefix..)]
+    }
+}
+
 struct Record {
-    data: Bytes,
+    ordered: bool,
+    data: Payload,
     end: u64,
     _credit: OwnedSemaphorePermit,
     path: Arc<Path>,
@@ -20,15 +70,21 @@ struct Record {
 
 impl Drop for Record {
     fn drop(&mut self) {
+        if self.ordered
+            && let Link::Caddy(c) = &self.path.conn
+        {
+            c.ordered_pending.fetch_sub(self.data.len() as u64, Relaxed);
+        }
         self.cancel.cancel();
     }
 }
 
 struct Write<'a> {
+    ordered: bool,
     end: u64,
     sequence: u64,
     flight: Flight<'a>,
-    data: Bytes,
+    data: Payload,
     replacement: bool,
     cancel: CancellationToken,
 }
@@ -36,6 +92,7 @@ struct Write<'a> {
 impl Record {
     fn write<'a>(&self, sequence: u64, flight: Flight<'a>, replacement: bool) -> Write<'a> {
         Write {
+            ordered: self.ordered,
             end: self.end,
             sequence,
             flight,
@@ -62,8 +119,11 @@ impl Record {
         let mut exclude = Vec::with_capacity(1 + self.copies.len());
         exclude.push(self.path.as_ref());
         exclude.extend(self.copies.iter().map(Arc::as_ref));
-        s.paths
-            .choose(self.data.len(), self.data.len() <= 2048, &exclude)
+        s.paths.choose(
+            self.data.len(),
+            self.data.len() <= INTERACTIVE_MAX,
+            &exclude,
+        )
     }
 
     // Different entrances can still share the first or last link.
@@ -72,7 +132,7 @@ impl Record {
     // this record so later writes cannot replenish an older record's budget.
     fn tail_probe(&self, s: &Session, e: path::Estimate, age: Duration) -> Option<Arc<Path>> {
         let n = self.data.len();
-        if n > 384
+        if n > SMALL
             || s.budget.limited
             || self.tail_probes >= 2
             || age < self.round * (1 + u32::from(self.tail_probes)) / 4
@@ -80,9 +140,7 @@ impl Record {
         {
             return None;
         }
-        if (!s.game && e.protection_loss(n, false) < 0.025)
-            || e.standing_queue(self.path.conn.min_rtt())
-        {
+        if (!s.game && e.protection_loss(n) < 0.025) || e.standing_queue(self.path.conn.min_rtt()) {
             return None;
         }
         self.alternate(s).or_else(|| s.paths.choose(n, true, &[]))
@@ -90,6 +148,69 @@ impl Record {
 }
 
 impl Write<'_> {
+    // Space short records across the session by 1 ms, or 20 ms on long
+    // paths carrying bulk data. Each uses QUIC congestion credit. The write
+    // and all of its delivery and memory accounting remain in place.
+    fn send_copy(&self, s: &Session, id: u64, rtt: Duration) {
+        let path = &self.flight.path;
+        let size = COPY_HEADER + self.data.len();
+        if self.replacement || path.queue_packets == 0 || s.game || s.budget.limited {
+            return;
+        }
+        let long = rtt > path::SHORT_RTT;
+        // An urgent write often chose the idle socket while its sibling
+        // is filling the same access queue.
+        let companion = s.paths.busy_companion(path);
+        if long && companion.is_none() && path.flight.load(Relaxed) < BLOCK as u64 {
+            return;
+        }
+        let gap = if long { 20_000 } else { 1000 };
+        let now = s.started.elapsed().as_micros() as u64;
+        let next = s.next_copy_us.load(Relaxed);
+        if now < next
+            || s.next_copy_us
+                .compare_exchange(next, now + gap, Relaxed, Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        let mut packet = BytesMut::with_capacity(size);
+        packet.put_u8(COPY);
+        packet.put_u64(id);
+        packet.put_u64(self.sequence);
+        packet.extend_from_slice(&self.data);
+        let data = packet.freeze();
+        let try_copy = |conn: &Link, data: Bytes| match conn {
+            Link::Direct(conn) => {
+                // Try once under the send lock. Never evict another
+                // datagram or wait behind it to send an optional copy.
+                let _ = conn.send_datagram_wait(data).now_or_never();
+            }
+            Link::Caddy(channel) => {
+                let _ = channel.packet(data);
+            }
+        };
+        if let Some(other) = companion {
+            try_copy(&path.conn, data.clone());
+            if long && matches!(path.conn, Link::Caddy(_)) {
+                // Both sockets share the last hop. Space the second
+                // datagram through a brief overflow without delaying
+                // the reliable stripe or allocating another stream.
+                let cancel = self.cancel.clone();
+                tokio::spawn(async move {
+                    sleep((rtt / 3).min(Duration::from_millis(50))).await;
+                    if !cancel.is_cancelled() {
+                        try_copy(&other.conn, data);
+                    }
+                });
+            } else {
+                try_copy(&other.conn, data);
+            }
+        } else {
+            try_copy(&path.conn, data);
+        }
+    }
+
     async fn run(self, s: &Session, id: u64, paused: &watch::Sender<u64>) -> (u64, Result<()>) {
         let r = tokio::select! {
             biased;
@@ -108,36 +229,70 @@ impl Write<'_> {
         let p = &self.flight.path;
         let n = self.data.len();
         s.budget.acquire(p.group, n).await;
-        let mut tx = p.conn.open_uni().await?;
-        let priority = if n <= 2048 {
-            10
+        let priority = if n <= INTERACTIVE_MAX {
+            Some(10)
         } else if self.replacement {
-            5
+            Some(5)
         } else {
-            -i32::try_from(tx.id().index()).unwrap_or(i32::MAX)
+            None
         };
-        tx.set_priority(priority)?;
         let health = *p.estimate.read();
-        let parity = !self.replacement
+        if (1..=SMALL).contains(&n) {
+            self.send_copy(s, id, health.rtt);
+        }
+        let parity = matches!(p.conn, Link::Direct(_))
+            && !self.replacement
             && n >= repair::MIN
             && !s.game
             && !s.budget.limited
             && health.can_protect_stream(
                 n,
                 p.flight.load(Relaxed).saturating_sub(n as u64),
-                p.conn.min_rtt(),
+                || p.conn.min_rtt(),
             );
-        let mut h = BytesMut::with_capacity(repair::HEADER);
-        h.put_u8(if parity { wire::PROTECTED } else { wire::CHUNK });
-        h.put_u64(id);
-        h.put_u64(self.sequence);
-        h.put_u32(n as u32);
-        tx.write_all_chunks(&mut [h.freeze(), self.data.clone()])
-            .await?;
+        let tx = match &p.conn {
+            Link::Caddy(channel) => {
+                let [head, body] = self.data.parts(id, self.sequence, true, false);
+                use crate::StreamKind;
+                let kind = if self.ordered {
+                    StreamKind::OrderedUni
+                } else if self.flight.short_record {
+                    StreamKind::ShortUni
+                } else {
+                    StreamKind::Uni
+                };
+                channel.send(kind, head, body).await?;
+                None
+            }
+            Link::Direct(conn)
+                if p.queue_packets != 0
+                    && health.rtt <= net::ACK_DELAY
+                    && !parity
+                    && !self.replacement
+                    && n >= 8192 =>
+            {
+                // A busy QUIC driver can hold its connection lock while
+                // building a packet train. Let the next path make progress.
+                let parts = self.data.parts(id, self.sequence, false, false);
+                let conn = (**conn).clone();
+                let path = p.clone();
+                let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                    let tx = conn.start_uni(priority, parts).await?;
+                    path.data.fetch_add(n as u64, Relaxed);
+                    finish(tx).await
+                }));
+                return task.await?;
+            }
+            Link::Direct(conn) => Some(
+                conn.start_uni(priority, self.data.parts(id, self.sequence, false, parity))
+                    .await?,
+            ),
+        };
         p.data.fetch_add(n as u64, Relaxed);
         if self.replacement {
             s.count.rescued.fetch_add(n as u64, Relaxed);
         }
+        let Some(mut tx) = tx else { return Ok(()) };
         if parity {
             // Only protect a still-outstanding tail when the source pauses.
             let end = self.end;
@@ -155,21 +310,25 @@ impl Write<'_> {
                 let mut pieces = [repair::parity(&self.data)];
                 match tx.write_all_chunks(&mut pieces).await {
                     Ok(()) => {}
-                    Err(quinn::WriteError::Stopped(code)) if code == repair::COMPLETE.into() => {}
+                    Err(web_transport_quinn::WriteError::Stopped(repair::COMPLETE)) => {}
                     Err(e) => return Err(e.into()),
                 }
                 p.repairs
                     .fetch_add((credit.num_permits() - pieces[0].len()) as u64, Relaxed);
             }
         }
-        tx.finish()?;
-        // This releases path admission only. The record stays in the
-        // flow ledger until a receiver snapshot confirms storage.
-        if let Some(code) = tx.stopped().await? {
-            ensure!(code == repair::COMPLETE.into(), "peer stopped data");
-        }
-        Ok(())
+        finish(tx).await
     }
+}
+
+async fn finish(mut tx: web_transport_quinn::SendStream) -> Result<()> {
+    tx.finish()?;
+    // This releases path admission only. The record stays in the
+    // flow ledger until a receiver snapshot confirms storage.
+    if let Some(code) = tx.stopped().await? {
+        ensure!(code == repair::COMPLETE, "peer stopped data");
+    }
+    Ok(())
 }
 
 // The cumulative cursor is advanced by writes to the destination. Selective
@@ -177,6 +336,7 @@ impl Write<'_> {
 // at the same sequence as the cursor still needs explicit half-close proof.
 #[derive(Default)]
 struct Ledger {
+    ordered_udp: bool,
     records: BTreeMap<u64, Record>,
     through: u64,
     sent_bytes: u64,
@@ -187,7 +347,13 @@ struct Ledger {
     progress: Option<Instant>,
 }
 impl Ledger {
-    fn apply(&mut self, report: &Report, sent: u64, finished: bool) -> Result<()> {
+    fn apply(
+        &mut self,
+        report: &Report,
+        sent: u64,
+        finished: bool,
+        started: Instant,
+    ) -> Result<()> {
         let cursor = report.through & !FIN;
         ensure!(
             cursor <= sent && report.furthest() <= sent,
@@ -201,6 +367,24 @@ impl Ledger {
                     && self.records.get(&sent).is_some_and(|r| r.data.is_empty())),
             "premature FIN receipt"
         );
+        // A pause at the receiving application is not a delivery gap.
+        // Only a second report for the same cursor can confirm a stall.
+        let mut stalled = self
+            .gap_since
+            .filter(|_| !report.blocked && self.through == cursor)
+            .and_then(|at| {
+                let path = &self.records.get(&cursor)?.path;
+                if path.standby || !matches!(path.conn, Link::Caddy(_)) {
+                    return None;
+                }
+                let base = path.conn.min_rtt();
+                // Leave room for both flights inside the 128-record lead.
+                (base > crate::path::SHORT_RTT
+                    && at.elapsed() >= base / 4
+                    && path.window.load(Relaxed) <= 32 * BLOCK as u64)
+                    .then(|| path.conn.stable_id())
+            });
+        let received = started.elapsed().as_micros() as i64;
         self.records.retain(|&seq, r| {
             if !report.covers(seq, r.data.is_empty()) {
                 return true;
@@ -209,6 +393,32 @@ impl Ledger {
             // One complete record earns service on exactly one route.
             // A raced copy cannot be attributed to either path.
             if r.copies.is_empty() && !r.data.is_empty() {
+                let bulk = r.path.queue_packets > 0 && r.data.len() >= 8192;
+                if bulk
+                    && let Link::Caddy(channel) = &r.path.conn
+                    && r.path.conn.min_rtt() > net::ACK_DELAY
+                {
+                    // A faster companion can itself reorder data. Require
+                    // later progress on the same connection as the gap.
+                    if stalled.is_some_and(|id| seq >= cursor + 3 && id == r.path.conn.stable_id())
+                    {
+                        channel.record_gap();
+                        stalled = None;
+                    }
+                    // The last record in a batch is closest to the
+                    // receiver's snapshot. Ignore the trip back here.
+                    let issued = r.issued.saturating_duration_since(started).as_micros() as i64;
+                    channel
+                        .receipt_offset_us
+                        .fetch_min(report.tick_us as i64 - issued, Relaxed);
+                }
+                // A WebTransport UDP stripe is usually just one packet.
+                // Use the same receipt clock without enabling bulk grants.
+                if bulk || (r.path.queue_packets == 0 && r.path.conn.webtransport_client()) {
+                    r.path
+                        .return_offset_us
+                        .fetch_min(received - report.tick_us as i64, Relaxed);
+                }
                 r.path.received(report.tick_us, r.data.len());
             }
             false
@@ -231,13 +441,26 @@ impl Ledger {
         s: &'a Session,
         sequence: u64,
         flight: Flight<'a>,
-        data: Bytes,
+        data: Payload,
         credit: OwnedSemaphorePermit,
     ) -> Vec<Write<'a>> {
         let n = data.len();
         let issued = flight.release.unwrap_or_else(Instant::now);
         self.sent_bytes += n as u64;
+        // A completed stream write can still be queued in QUIC. Charge only
+        // the original record, until selective receipt or cancellation.
+        let ordered = if self.ordered_udp
+            && !s.game
+            && !s.budget.limited
+            && let Link::Caddy(c) = &flight.path.conn
+        {
+            c.ordered_pending.fetch_add(n as u64, Relaxed);
+            true
+        } else {
+            false
+        };
         let mut record = Record {
+            ordered,
             round: flight
                 .path
                 .estimate
@@ -258,23 +481,18 @@ impl Ledger {
         if n > 0 && parallel(s, n) {
             let first = record.path.clone();
             let health = *first.estimate.read();
-            let routes = if n > 384 {
+            let routes = if n > SMALL {
                 2
             } else if s.game {
                 4
             } else {
                 3
             };
-            if n <= 384
-                && (s.game || health.protection_loss(n, false) >= 0.025)
+            if n <= SMALL
+                && (s.game || health.protection_loss(n) >= 0.025)
                 && !health.standing_queue(first.conn.min_rtt())
             {
-                writes.push(record.copy(
-                    s,
-                    sequence,
-                    first.clone(),
-                    Some(issued + Duration::from_millis(2)),
-                ));
+                writes.push(record.copy(s, sequence, first.clone(), Some(issued + COPY_DELAY)));
                 // On an asymmetric path, the fastest direction can have
                 // a slow reverse leg. Waiting a quarter of that round for
                 // the first retry penalizes a sparse exchange twice.
@@ -310,7 +528,15 @@ impl Ledger {
                 {
                     break;
                 }
-                writes.push(record.copy(s, sequence, other, None));
+                // Sibling QUIC connections share the same access queue.
+                // Keep the first reply immediate, but avoid dropping both
+                // copies in a single burst. A loss probe already does this.
+                let release = (!s.game
+                    && first.route == other.route
+                    && matches!(first.conn, Link::Caddy(_))
+                    && record.copies.is_empty())
+                .then_some(issued + COPY_DELAY);
+                writes.push(record.copy(s, sequence, other, release));
             }
         }
         self.records.insert(sequence, record);
@@ -350,13 +576,14 @@ impl Ledger {
                 "delivery timed out"
             );
             let first = &r.path;
-            let e = *first.estimate.read();
+            let e = first.repair_estimate();
             // Recovery belongs to the flight that created the gap. A
             // stalled path cannot defer repair by inflating its own RTT.
             let rtt = r.round;
             let n = r.data.len();
-            let urgent = n <= 2048;
-            let lost = r.retry || first.conn.close_reason().is_some() || e.no_feedback(2);
+            let urgent = n <= INTERACTIVE_MAX;
+            let failed = r.retry || !first.conn.active();
+            let lost = failed || e.silent();
             if isolated_tail
                 && !lost
                 && let Some(path) = r.tail_probe(s, e, age)
@@ -370,7 +597,7 @@ impl Ledger {
                 && !r.retry
                 && r.copies
                     .iter()
-                    .any(|p| p.conn.close_reason().is_none() && !p.estimate.read().silent())
+                    .any(|p| p.conn.active() && !p.repair_estimate().silent())
             {
                 continue;
             }
@@ -382,6 +609,18 @@ impl Ledger {
                 && self
                     .gap_since
                     .is_some_and(|at| now.duration_since(at) >= rtt / 2);
+            // A single read can combine several ordered UDP records.
+            // A confirmed hole at the delivery cursor can then miss the
+            // small-record repair path and hold every later reply. Allow
+            // one sibling copy for this block only, within the usual
+            // age, feedback, and outstanding-copy checks.
+            let urgent = urgent
+                || (gap
+                    && self.ordered_udp
+                    && sequence == self.through
+                    && self.held_to - sequence >= 4
+                    && n <= 8 * 1024
+                    && (first.conn.webtransport_client() || matches!(first.conn, Link::Caddy(_))));
             let tail = !urgent
                 && !s.game
                 && !s.budget.limited
@@ -393,8 +632,39 @@ impl Ledger {
             if !(lost || gap || tail || isolated) {
                 continue;
             }
-            let Some(alt) = r.alternate(s) else { continue };
-            let other = *alt.estimate.read();
+            let Some(alt) = r.alternate(s) else {
+                continue;
+            };
+            // A batch of ordered packets can all be waiting for the same
+            // receipt. On a shared route, probe only the delivery cursor.
+            // Gaps and failed writes still get an immediate repair.
+            if urgent
+                && n > SMALL
+                && !s.game
+                && sequence > self.through
+                && !lost
+                && !gap
+                && first.route == alt.route
+            {
+                continue;
+            }
+            let other = alt.repair_estimate();
+            // A quiet period before this write can leave the last
+            // path sample marked silent. Give a new bulk record its own
+            // round before copying it onto the same access queue. A
+            // failed write or reported gap can still recover immediately.
+            if lost
+                && !failed
+                && !urgent
+                && !gap
+                && first.queue_packets > 0
+                && alt.route == first.route
+                && (age < rtt
+                    || (alt.flight.load(Relaxed) >= BLOCK as u64
+                        && (!e.no_feedback(4) || other.silent())))
+            {
+                continue;
+            }
             if !lost
                 && !urgent
                 && (alt.standby
@@ -437,12 +707,21 @@ async fn read_chunk<R: AsyncRead + Unpin>(
     reader: &mut R,
     buffer: &mut BytesMut,
     limit: usize,
+    prefix: usize,
 ) -> Result<OwnedSemaphorePermit> {
     if buffer.is_empty() {
-        buffer.reserve(limit);
-        reader.take(limit as u64).read_buf(buffer).await?;
+        // A short read can share its block with the next few records.
+        // Leave at least half a block available for a return to bulk.
+        if buffer.capacity() < prefix + limit.div_ceil(2) {
+            buffer.reserve(prefix + limit);
+        }
+        buffer.resize(prefix, 0);
     }
-    flow.credit(s, buffer.len()).await
+    if buffer.len() == prefix {
+        let room = limit.min(buffer.capacity() - prefix);
+        reader.take(room as u64).read_buf(buffer).await?;
+    }
+    flow.credit(s, buffer.len() - prefix).await
 }
 
 pub(super) async fn send<R: AsyncRead + Unpin>(
@@ -450,6 +729,7 @@ pub(super) async fn send<R: AsyncRead + Unpin>(
     id: u64,
     flow: &Flow,
     mut reader: R,
+    ordered_udp: bool,
 ) -> Result<()> {
     let mut reports = flow.feedback.subscribe();
     let chunk = s
@@ -458,35 +738,88 @@ pub(super) async fn send<R: AsyncRead + Unpin>(
         .min(if s.game { GAME_BLOCK } else { BLOCK });
     let mut sent = 0;
     let paused = watch::channel(0u64).0;
-    let mut ledger = Ledger::default();
+    let mut ledger = Ledger {
+        ordered_udp,
+        ..Ledger::default()
+    };
     let mut blocked_slot = None;
     let mut tick = tokio::time::interval(Duration::from_millis(12));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut idle = None;
     let mut pending = FuturesUnordered::new();
-    let mut buffer = BytesMut::with_capacity(chunk);
+    let (headroom, read_ahead) = {
+        let paths = s.paths.0.read();
+        let gateway = paths.iter().any(|p| matches!(p.conn, Link::Caddy(_)));
+        // A browser may send a range request behind an upload, then
+        // receive the reply behind a download on the same TCP socket.
+        // Keep the next two reads ready without staging MiBs ahead of it.
+        let web_tcp = !ordered_udp && paths.iter().any(|p| p.queue_packets > 0);
+        (
+            if gateway { repair::HEADER } else { 0 },
+            if web_tcp { 2 } else { 32 },
+        )
+    };
+    let mut short_opening = false;
+    let mut buffer = BytesMut::with_capacity(chunk + headroom);
     let mut finished = false;
+    let mut read_error = None;
     // Decouple the application receive window from startup and receipt
     // bursts. Staged bytes are already charged to this session but do not
     // occupy a path, start its timeout or compete in the QUIC send queue.
-    let mut ready = VecDeque::<(Bytes, OwnedSemaphorePermit)>::new();
-    while !finished || !ready.is_empty() || !ledger.records.is_empty() {
+    let mut ready = VecDeque::<(BytesMut, usize, OwnedSemaphorePermit)>::new();
+    let mut turn = None;
+    while !finished || !ready.is_empty() || !ledger.records.is_empty() || ledger.blocked {
         let capacity = s.capacity.notified();
         let dispatch = !ledger.blocked
             && ledger.records.len() < MAX_STRIPES
             && sent - ledger.through < MAX_STRIPES as u64;
         let finishing = finished && ready.len() <= 16;
-        if dispatch
-            && let Some((data, permit)) = ready.front_mut()
-            && let Some(flight) = s.paths.assign(data.len(), finishing, &s.capacity)
-        {
+        // Completing a write wakes its own socket task. Without a queued
+        // turn it can reclaim every released stripe before another bulk
+        // flow gets scheduled. Short writes bypass the bulk queue.
+        let bytes = ready
+            .front()
+            .map_or(0, |(data, prefix, _)| data.len() - prefix);
+        // Split only at dispatch so prefetched reads cannot extend the
+        // allowance. After one block compete for the ordinary bulk turn.
+        let bytes = if short_opening && ledger.sent_bytes < BLOCK as u64 {
+            bytes
+                .min(INTERACTIVE_MAX)
+                .min(BLOCK - ledger.sent_bytes as usize)
+        } else {
+            bytes
+        };
+        let bulk = dispatch && headroom != 0 && bytes > INTERACTIVE_MAX;
+        if bulk && turn.is_none() {
+            turn = s.bulk_turn.try_acquire().ok();
+        }
+        let queued = bulk && turn.is_none();
+        let assigned = (dispatch && !queued && !ready.is_empty()).then(|| {
+            s.paths
+                .assign(bytes, finishing, sent - ledger.through, s.game, &s.capacity)
+        });
+        // Reserve a turn only for shared capacity. A per-flow reorder
+        // limit or a blocked reader must let the other sockets proceed.
+        let wait_capacity = matches!(assigned, Some(Err(path::Wait::Capacity)));
+        let paced = match &assigned {
+            Some(Err(path::Wait::Paced(at))) => Some(tokio::time::Instant::from_std(*at)),
+            _ => None,
+        };
+        if !wait_capacity {
+            turn = None;
+        }
+        if let Some(Ok(flight)) = assigned {
+            let (data, prefix, permit) = ready.front_mut().unwrap();
             let size = flight.len();
-            let (data, credit) = if size == data.len() {
-                ready.pop_front().unwrap()
+            let prefix = std::mem::take(prefix);
+            let (data, credit) = if size + prefix == data.len() {
+                let (data, _, credit) = ready.pop_front().unwrap();
+                (data, credit)
             } else {
-                (data.split_to(size), permit.split(size).unwrap())
+                (data.split_to(prefix + size), permit.split(size).unwrap())
             };
             let sequence = sent;
+            let data = Payload::new(data, prefix, id, sequence);
             sent += u64::from(size != 0);
             if size == 0 {
                 paused.send_replace(ledger.sent_bytes);
@@ -502,26 +835,57 @@ pub(super) async fn send<R: AsyncRead + Unpin>(
         // Staged data has no sequence or peer-side reorder slot yet.
         // Keep half the borrowing pool free for other active transfers.
         let constrained = !s.game && s.unblocked.available_permits() < MAX_FLOWS;
+        // An HTTP/2 origin can close after GOAWAY while the application
+        // is still reading the response. Give an established download
+        // room for a short tail even when its writer pauses. Dispatch
+        // still waits for the receiver and all bytes need memory credit.
+        let prefetch_limit = if ledger.blocked && headroom != 0 && ledger.accepted >= 1 << 20 {
+            8
+        } else if constrained {
+            0
+        } else {
+            read_ahead
+        };
         let prefetch = !s.game
-            && !constrained
             && !s.budget.limited
-            && ready.len() < 32
+            && ready.len() < prefetch_limit
             && s.bulk.available_permits() >= bulk_limit(false) / 2;
         // Once a peer has stopped reading, make new transfers earn their
         // borrowing window with peer receipts. The first block is
         // always available even when the shared pool has no space.
-        let room = !constrained
-            || ledger.sent_bytes - ledger.accepted < 2 * BLOCK as u64 + ledger.accepted / 2;
-        let can_read =
-            !ledger.blocked && !finished && room && ((dispatch && ready.is_empty()) || prefetch);
-        // A header coalesced with a large write must reach the target in
-        // the first flight. The rest can immediately use full-size stripes.
-        let limit = if sent == 0 { chunk.min(1024) } else { chunk };
+        let room = if s.game {
+            ledger.sent_bytes - ledger.accepted < own_limit(true) as u64 + ledger.accepted / 2
+        } else {
+            !constrained
+                || ledger.sent_bytes - ledger.accepted < 2 * BLOCK as u64 + ledger.accepted / 2
+        };
+        let can_read = !finished && room && ((dispatch && ready.is_empty()) || prefetch);
+        // A reused socket can deliver the next response header and body
+        // in one read. Keep its prefix in the first flight too, but don't
+        // split a continuous download just because the reader paused.
+        let resumed = headroom != 0
+            && !s.game
+            && !s.budget.limited
+            && idle.is_none()
+            && ready.is_empty()
+            && ledger.records.is_empty();
+        let limit = if sent == 0 || resumed {
+            chunk.min(1024)
+        } else {
+            chunk
+        };
+        // A scheduled upload has a staged record. Idle flushes apply only
+        // when no record is staged, so these deadlines never compete.
+        let wake = if can_read && ready.is_empty() {
+            idle
+        } else {
+            paced
+        };
         tokio::select! {
             biased;
             status=reports.changed()=> {
                 status?;
-                ledger.apply(&reports.borrow_and_update(),sent,finished)?;
+                ledger.apply(&reports.borrow_and_update(),sent,finished,s.started)?;
                 if ledger.blocked && blocked_slot.is_none() {
                     blocked_slot = Some(s.unblocked.try_acquire()?);
                 } else if !ledger.blocked {
@@ -540,16 +904,459 @@ pub(super) async fn send<R: AsyncRead + Unpin>(
             }
             // Transport ACKs can open a much larger window while the
             // first full stripe is still waiting for its delivery receipt.
-            _ = capacity, if dispatch && !ready.is_empty() => {}
-            credit = read_chunk(s, flow, &mut reader, &mut buffer, limit), if can_read => {
-                finished = buffer.is_empty();
-                ready.push_back((buffer.split().freeze(), credit?));
+            _ = capacity, if wait_capacity => {}
+            grant = s.bulk_turn.acquire(), if queued => turn = Some(grant?),
+            credit = read_chunk(s, flow, &mut reader, &mut buffer, limit, headroom), if can_read => {
+                match credit {
+                    Ok(credit) => {
+                        // A connection may open while idle and only receive its
+                        // response after another download has filled the queues.
+                        // The first read fits this flow's own credit, so any
+                        // shared borrowing here belongs to another flow.
+                        if sent == 0 && headroom != 0 && !s.game && !s.budget.limited {
+                            short_opening = s.bulk.available_permits() < bulk_limit(false)
+                                && s.paths.striped();
+                        }
+                        finished = buffer.len() == headroom;
+                        ready.push_back((buffer.split(), headroom, credit));
+                    }
+                    // Returning here would reset the peer before it wrote
+                    // the preceding bytes. Drain them without queuing a FIN.
+                    Err(e) if e.is::<std::io::Error>() => {
+                        finished = true;
+                        read_error = Some(e);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
-            _ = async { tokio::time::sleep_until(idle.unwrap()).await }, if idle.is_some() && can_read && ready.is_empty() => {
-                paused.send_replace(ledger.sent_bytes);
-                idle = None;
+            _ = async { tokio::time::sleep_until(wake.unwrap()).await }, if wake.is_some() => {
+                if paced.is_none() {
+                    paused.send_replace(ledger.sent_bytes);
+                    idle = None;
+                }
             }
         }
     }
+    if let Some(error) = read_error {
+        return Err(error);
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_the_sibling_copy_of_a_small_reply_waits() -> Result<()> {
+        use crate::server::caddy::Ingress;
+
+        for same_route in [false, true] {
+            let s = Session::new([8; 16], false, None, path::Budget::new(None, vec![]));
+            let ingress = Ingress::new("127.0.0.1:443".parse()?, |_| true, None);
+            let open = |route, spare| {
+                Path::new(ingress.channel.clone(), 0, "test".into(), route, spare, 256)
+            };
+            let first = open(0, false);
+            // Feed a clean path sample so the separate startup probe is inactive.
+            ingress.packet_stats(48, 0, 38_400, 32_000, 1136);
+            let ready = async {
+                while first.estimate.read().protection_loss(130) > 0.0 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::select! {
+                _ = first.measure(&s.budget.routes, &s.paths, s.started) => panic!("measurement stopped"),
+                _ = ready => (),
+                _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("no transport samples"),
+            }
+            let other = open(u64::from(!same_route), same_route);
+            s.paths.0.write().extend([first.clone(), other]);
+            let mut ledger = Ledger::default();
+            let flight = Flight::extra(first, 130, &s.capacity);
+            let data = Payload::new(BytesMut::zeroed(130), 0, 1, 0);
+            let credit = Arc::new(Semaphore::new(1)).try_acquire_owned()?;
+            let writes = ledger.insert(&s, 0, flight, data, credit);
+            assert_eq!(writes.len(), 2);
+            assert_eq!(writes[0].flight.release, None);
+            assert_eq!(
+                writes[1].flight.release,
+                same_route.then_some(ledger.records[&0].issued + COPY_DELAY)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ordered_load_follows_receipts_instead_of_stream_writes() -> Result<()> {
+        use crate::server::caddy::Ingress;
+        let s = Session::new([8; 16], false, None, path::Budget::new(None, vec![]));
+        let gateway = || Ingress::new("127.0.0.1:443".parse().unwrap(), |_| true, None);
+        let a = gateway();
+        let b = gateway();
+        let first = Path::new(a.channel.clone(), 0, "first".into(), 0, false, 256);
+        let other = Path::new(b.channel.clone(), 0, "other".into(), 0, true, 256);
+        s.paths.0.write().extend([first.clone(), other.clone()]);
+        let chosen = || s.paths.choose(1200, true, &[]).unwrap();
+        assert!(Arc::ptr_eq(&chosen(), &first));
+        let now = Instant::now();
+        let mut ledger = Ledger {
+            ordered_udp: true,
+            ..Ledger::default()
+        };
+        for seq in 0..2 {
+            let flight = Flight::extra(first.clone(), 1200, &s.capacity);
+            let data = Payload::new(BytesMut::zeroed(1200), 0, 1, seq);
+            let credit = Arc::new(Semaphore::new(1)).try_acquire_owned()?;
+            let writes = ledger.insert(&s, seq, flight, data, credit);
+            assert!(writes[0].ordered);
+        }
+        assert_eq!(first.flight.load(Relaxed), 0);
+        assert_eq!(a.channel.ordered_pending.load(Relaxed), 2400);
+        assert!(Arc::ptr_eq(&chosen(), &other));
+        drop(
+            ledger
+                .records
+                .get_mut(&0)
+                .unwrap()
+                .copy(&s, 0, other.clone(), None),
+        );
+        assert_eq!(b.channel.ordered_pending.load(Relaxed), 0);
+        let mut report = Report::default();
+        report.through = 1;
+        ledger.apply(&report, 2, false, now)?;
+        assert_eq!(a.channel.ordered_pending.load(Relaxed), 1200);
+        drop(ledger);
+        assert_eq!(a.channel.ordered_pending.load(Relaxed), 0);
+        assert!(Arc::ptr_eq(&chosen(), &first));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_a_confirmed_ordered_udp_head_can_repair_a_coalesced_record() -> Result<()> {
+        use crate::server::caddy::Ingress;
+
+        for (ordered_udp, rate, bytes, expected) in [
+            (true, None, 2404, 1),
+            (true, None, 8192, 1),
+            (true, None, 8193, 0),
+            (false, None, 2404, 0),
+            (true, Some(2_000_000), 2404, 0),
+        ] {
+            let s = Session::new([8; 16], false, None, path::Budget::new(rate, vec![]));
+            let ingress = Ingress::new("127.0.0.1:443".parse()?, |_| true, None);
+            let path = || Path::new(ingress.channel.clone(), 0, "test".into(), 0, false, 256);
+            let first = path();
+            s.paths.0.write().extend([first.clone(), path()]);
+            let mut ledger = Ledger {
+                ordered_udp,
+                ..Ledger::default()
+            };
+            for seq in 0..2 {
+                let flight = Flight::extra(first.clone(), bytes, &s.capacity);
+                let data = Payload::new(BytesMut::zeroed(bytes), 0, 1, seq);
+                let credit = Arc::new(Semaphore::new(1)).try_acquire_owned()?;
+                assert_eq!(ledger.insert(&s, seq, flight, data, credit).len(), 1);
+                let r = ledger.records.get_mut(&seq).unwrap();
+                r.issued = Instant::now() - 2 * r.round;
+            }
+            // Age alone, or a small amount of reordering, is not enough.
+            assert!(ledger.repair(&s, 0)?.is_empty());
+            ledger.gap_since = Some(ledger.records[&0].issued);
+            ledger.held_to = 3;
+            assert!(ledger.repair(&s, 0)?.is_empty());
+            ledger.held_to = 6;
+            let writes = ledger.repair(&s, 0)?;
+            assert_eq!(
+                writes.len(),
+                expected,
+                "udp={ordered_udp} rate={rate:?} bytes={bytes}"
+            );
+            if let Some(write) = writes.first() {
+                assert_eq!(write.sequence, 0);
+                assert!(write.replacement);
+                assert!(!Arc::ptr_eq(&first, &write.flight.path));
+            }
+            assert!(ledger.repair(&s, 0)?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delayed_receipts_only_probe_the_head_on_a_shared_route() -> Result<()> {
+        use crate::server::caddy::Ingress;
+
+        for same_route in [true, false] {
+            let s = Session::new([8; 16], false, None, path::Budget::new(None, vec![]));
+            let ingress = Ingress::new("127.0.0.1:443".parse()?, |_| true, None);
+            let open =
+                |route| Path::new(ingress.channel.clone(), 0, "test".into(), route, false, 256);
+            let first = open(0);
+            s.paths
+                .0
+                .write()
+                .extend([first.clone(), open(u64::from(!same_route))]);
+            let mut ledger = Ledger::default();
+            for seq in 0..3 {
+                let flight = Flight::extra(first.clone(), 1202, &s.capacity);
+                let data = Payload::new(BytesMut::zeroed(1202), 0, 1, seq);
+                let credit = Arc::new(Semaphore::new(1)).try_acquire_owned()?;
+                assert_eq!(ledger.insert(&s, seq, flight, data, credit).len(), 1);
+                let r = ledger.records.get_mut(&seq).unwrap();
+                r.issued = Instant::now() - 2 * r.round;
+            }
+            let probes = ledger.repair(&s, 0)?;
+            assert_eq!(probes.len(), if same_route { 1 } else { 3 });
+            assert_eq!(probes[0].sequence, 0);
+            if same_route {
+                ledger.records.get_mut(&2).unwrap().retry = true;
+                let retries = ledger.repair(&s, 0)?;
+                assert_eq!(retries.len(), 1);
+                assert_eq!(retries[0].sequence, 2);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_silence_cannot_duplicate_a_fresh_bulk_write_on_its_sibling() -> Result<()> {
+        use crate::server::caddy::Ingress;
+
+        let s = Session::new([8; 16], false, None, path::Budget::new(None, vec![]));
+        let ingress = Ingress::new("127.0.0.1:443".parse()?, |_| true, None);
+        let open = |spare| Path::new(ingress.channel.clone(), 0, "test".into(), 0, spare, 256);
+        let first = open(false);
+        s.paths.0.write().extend([first.clone(), open(true)]);
+        // Keep the connection open but withhold a previous probe's reply.
+        first.data.store(8192, Relaxed);
+        let silent = async {
+            while !first.estimate.read().silent() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            _ = first.measure(&s.budget.routes, &s.paths, s.started) => panic!("measurement stopped"),
+            _ = silent => (),
+            _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("missing silence sample"),
+        }
+        for (failed, resumed) in [(false, false), (true, false), (false, true)] {
+            let mut ledger = Ledger::default();
+            let flight = Flight::extra(first.clone(), 8192, &s.capacity);
+            let data = Payload::new(BytesMut::zeroed(8192), 0, 1, 0);
+            let credit = Arc::new(Semaphore::new(1)).try_acquire_owned()?;
+            let original = ledger.insert(&s, 0, flight, data, credit);
+            assert_eq!(original.len(), 1);
+            if failed {
+                ledger.records.get_mut(&0).unwrap().retry = true;
+            } else {
+                assert!(ledger.repair(&s, 0)?.is_empty());
+                let r = ledger.records.get_mut(&0).unwrap();
+                r.issued = Instant::now() - r.round;
+            }
+            if resumed {
+                first.received(1, 1024);
+                assert!(ledger.repair(&s, 0)?.is_empty());
+                continue;
+            }
+            let repair = ledger.repair(&s, 0)?;
+            assert_eq!(repair.len(), 1);
+            assert!(repair[0].flight.path.standby);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn short_reads_share_storage_before_bulk_resumes() -> Result<()> {
+        let s = Session::new([8; 16], false, None, path::Budget::new(None, vec![]));
+        let mut pipe = outgoing(&s)?;
+        pipe.notify_reset = false;
+        for prefix in [0, repair::HEADER] {
+            let mut buffer = BytesMut::with_capacity(BLOCK + prefix);
+            let mut small = &[7; 128][..];
+            let credit = read_chunk(&s, &pipe.flow, &mut small, &mut buffer, 1024, prefix).await?;
+            let held = buffer.split().freeze();
+            assert_eq!(credit.num_permits(), 128);
+            let tail = buffer.as_ptr();
+            let input = vec![42; BLOCK];
+            let mut source = &input[..];
+            let bulk = read_chunk(&s, &pipe.flow, &mut source, &mut buffer, BLOCK, prefix).await?;
+            assert_eq!(buffer.as_ptr(), tail);
+            assert_eq!(bulk.num_permits(), buffer.len() - prefix);
+            let first = buffer.split().freeze();
+            let rest = read_chunk(&s, &pipe.flow, &mut source, &mut buffer, BLOCK, prefix).await?;
+            assert!(source.is_empty());
+            assert_eq!(rest.num_permits() + bulk.num_permits(), BLOCK);
+            assert_eq!([&first[prefix..], &buffer[prefix..]].concat(), input);
+            assert_eq!(&held[prefix..], &[7; 128]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn caddy_starts_a_new_burst_with_one_short_record() -> Result<()> {
+        use crate::server::caddy::{Event, Ingress};
+
+        let s = Session::new([8; 16], false, None, path::Budget::new(None, vec![]));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let ingress = Ingress::new(
+            "127.0.0.1:443".parse()?,
+            move |event| {
+                if let Event::Stream { data, .. } = event {
+                    return tx.send(data).is_ok();
+                }
+                true
+            },
+            None,
+        );
+        let path = Path::new(ingress.channel.clone(), 0, "test".into(), 0, false, 256);
+        path.window.store(BLOCK as u64, Relaxed);
+        s.paths.0.write().push(path);
+        let mut pipe = outgoing(&s)?;
+        pipe.notify_reset = false;
+        let (mut origin, reader) = tokio::io::duplex(BLOCK);
+        let check = async {
+            origin.write_all(&[1; 512]).await?;
+            let first = rx.recv().await.context("first response")?;
+            assert_eq!(&first[repair::HEADER..], &[1; 512]);
+            pipe.flow.feedback.send_modify(|r| r.through = 1);
+            sleep(Duration::from_millis(35)).await;
+            origin.write_all(&[2; 8192]).await?;
+            let head = rx.recv().await.context("response prefix")?;
+            assert_eq!(head.len(), repair::HEADER + 1024);
+            assert_eq!(&head[repair::HEADER..], &[2; 1024]);
+            let body = rx.recv().await.context("response body")?;
+            assert_eq!(&body[repair::HEADER..], &[2; 8192 - 1024]);
+            Ok(())
+        };
+        tokio::select! {
+            biased;
+            result = send(&s, pipe.id, &pipe.flow, reader, false) => bail!("sender ended: {result:?}"),
+            result = timeout(Duration::from_secs(2), check) => result?,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_waiting_webtransport_download_does_not_buffer_the_whole_response() -> Result<()> {
+        use crate::server::caddy::Ingress;
+
+        let s = Session::new([9; 16], false, None, path::Budget::new(None, vec![]));
+        let ingress = Ingress::new("127.0.0.1:443".parse()?, |_| true, None);
+        let p = Path::new(ingress.channel.clone(), 0, "test".into(), 0, false, 256);
+        s.paths.0.write().push(p);
+        let mut pipe = outgoing(&s)?;
+        pipe.notify_reset = false;
+        // The first 1 KiB can leave immediately. Another bulk stream
+        // owns the next turn and the origin already has a full response.
+        let _busy = s.bulk_turn.try_acquire()?;
+        let data = vec![42; 8 * BLOCK];
+        let mut reader = data.as_slice();
+        {
+            let sender = send(&s, pipe.id, &pipe.flow, &mut reader, false);
+            tokio::pin!(sender);
+            assert!(futures_util::poll!(&mut sender).is_pending());
+        }
+        let read = data.len() - reader.len();
+        assert!((BLOCK..=1024 + 2 * BLOCK).contains(&read), "read {read}");
+        assert_eq!(s.bulk.available_permits(), bulk_limit(false));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_busy_multi_route_gateway_only_prioritizes_the_first_block() -> Result<()> {
+        use crate::server::caddy::{Event, Ingress};
+
+        let s = Session::new([9; 16], false, None, path::Budget::new(None, vec![]));
+        let (mut writer, reader) = tokio::io::duplex(2 * BLOCK);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let ingress = Ingress::new(
+            "127.0.0.1:443".parse()?,
+            move |event| {
+                if let Event::Stream { header, data, .. } = event {
+                    let mut packet = header.chain(data);
+                    assert_eq!(packet.get_u8(), wire::CHUNK);
+                    let _id = packet.get_u64();
+                    let seq = packet.get_u64();
+                    let n = packet.get_u32() as usize;
+                    assert_eq!(packet.remaining(), n);
+                    return tx.send((seq, packet.copy_to_bytes(n))).is_ok();
+                }
+                true
+            },
+            None,
+        );
+        for route in 0..2 {
+            let path = Path::new(ingress.channel.clone(), 0, "test".into(), route, false, 256);
+            path.window.store(4 * BLOCK as u64, Relaxed);
+            s.paths.0.write().push(path);
+        }
+        let mut pipe = outgoing(&s)?;
+        pipe.notify_reset = false;
+        let input: Vec<u8> = (0..2 * BLOCK).map(|i| (i % 251) as u8).collect();
+        let check = async {
+            // Start the competing download after the connection is
+            // waiting on its first read.
+            let _other = s.bulk.try_acquire_many(BLOCK as u32)?;
+            writer.write_all(&input).await?;
+            let mut parts = std::collections::BTreeMap::new();
+            let mut size = 0;
+            // A short remainder of the prefetched read can follow the
+            // boundary before the next full-sized read gets dispatched.
+            while size <= BLOCK + INTERACTIVE_MAX {
+                let (sequence, data) = rx.recv().await.context("missing stripe")?;
+                if let std::collections::btree_map::Entry::Vacant(slot) = parts.entry(sequence) {
+                    size += data.len();
+                    slot.insert(data);
+                }
+            }
+            let mut offset = 0;
+            for (seq, (id, part)) in parts.into_iter().enumerate() {
+                assert_eq!(id, seq as u64);
+                assert_eq!(&part[..], &input[offset..offset + part.len()]);
+                if part.len() > INTERACTIVE_MAX {
+                    assert!((BLOCK..=BLOCK + INTERACTIVE_MAX).contains(&offset));
+                    return Ok(());
+                }
+                offset += part.len();
+            }
+            bail!("no bulk record after the opening")
+        };
+        tokio::select! {
+            biased;
+            result = send(&s, pipe.id, &pipe.flow, reader, false) => bail!("sender ended: {result:?}"),
+            result = timeout(Duration::from_secs(2), check) => result?,
+        }
+    }
+
+    #[test]
+    fn frame_headroom_preserves_split_offsets_and_empty_fin() {
+        let mut source = BytesMut::zeroed(repair::HEADER);
+        source.extend_from_slice(b"helloworld");
+        let first = source[repair::HEADER..].as_ptr();
+        let second = source[repair::HEADER + 5..].as_ptr();
+        let head = Payload::new(source.split_to(repair::HEADER + 5), repair::HEADER, 7, 2);
+        let tail = Payload::new(source, 0, 7, 3);
+        let fin = Payload::new(BytesMut::zeroed(repair::HEADER), repair::HEADER, 7, 4);
+        assert_eq!(head.as_ptr(), first);
+        assert_eq!(tail.as_ptr(), second);
+        assert!(fin.is_empty());
+        for (seq, payload, expected) in [
+            (2, head, &b"hello"[..]),
+            (3, tail, &b"world"[..]),
+            (4, fin, &b""[..]),
+        ] {
+            let [a, b] = payload.parts(7, seq, true, false);
+            assert_eq!(a.is_empty(), seq != 3);
+            let mut wire = a.chain(b);
+            assert_eq!(wire.get_u8(), wire::CHUNK);
+            assert_eq!(wire.get_u64(), 7);
+            assert_eq!(wire.get_u64(), seq);
+            assert_eq!(wire.get_u32() as usize, expected.len());
+            assert_eq!(wire.remaining(), expected.len());
+            assert_eq!(wire.chunk(), expected);
+            // Direct QUIC can choose FEC independently on every attempt.
+            let [h, body] = payload.parts(7, seq, false, true);
+            assert_eq!(h[0], wire::PROTECTED);
+            assert_eq!(body.as_ref(), expected);
+        }
+    }
 }
