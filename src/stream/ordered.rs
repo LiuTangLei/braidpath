@@ -1,22 +1,27 @@
 //! Optional parity for bursts of equal-sized ordered SOCKS datagrams.
-//! Alternate records go into separate rows so that two adjacent losses
-//! leave at most one hole in either row. The streams remain authoritative.
+//! Each burst of three records occupies different rows. A single repair
+//! per four records still suffices. Reliable streams remain authoritative.
 use super::*;
 
-pub(crate) const PARITY: u8 = 12;
+// A distinct type prevents a parity packet with a different stride
+// from being applied to the wrong records during a rolling upgrade.
+pub(crate) const PARITY: u8 = 13;
+const STRIDE: u64 = 3;
 const ROW: u64 = 4;
-const GROUP: u64 = 2 * ROW;
+const GROUP: u64 = STRIDE * ROW;
+const SPAN: u64 = GROUP - STRIDE;
+const HISTORY: u64 = 3;
 const MAX: usize = 1350;
 const CHECK: u8 = 1 << ROW;
 
 fn end(seq: u64) -> u64 {
-    seq | (GROUP - 2)
+    seq + (ROW - 1 - seq % GROUP / STRIDE) * STRIDE
 }
 
-// Leave one record between the row and its parity. Sending both
+// Leave two records between the row and its parity. Sending both
 // together lets one packet burst erase them. Never postpone the FIN.
 pub(super) fn due(next: u64) -> Option<u64> {
-    let last = next.checked_sub(2)?;
+    let last = next.checked_sub(STRIDE)?;
     (last == end(last)).then_some(last)
 }
 
@@ -95,7 +100,7 @@ pub(super) fn protect<'a>(
     packet.put_u64(sequence);
     packet.extend_from_slice(data);
     for i in 1..ROW {
-        let Some(part) = previous(sequence - 2 * i).filter(|p| p.len() == data.len()) else {
+        let Some(part) = previous(sequence - STRIDE * i).filter(|p| p.len() == data.len()) else {
             return;
         };
         xor(&mut packet[COPY_HEADER..], part);
@@ -114,10 +119,10 @@ struct Row {
     sum: Vec<u8>,
 }
 
-// Four groups per ordered flow. Keep only a running XOR, never a slice
+// Three groups per ordered flow. Keep only a running XOR, never a slice
 // into a potentially much larger QUIC batch or pinned gateway buffer.
 #[derive(Default)]
-pub(super) struct Decoder([Row; 8]);
+pub(super) struct Decoder([Row; (HISTORY * STRIDE) as usize]);
 
 impl Decoder {
     fn push(&mut self, sequence: u64, data: &[u8], parity: bool) -> Option<(u64, Bytes)> {
@@ -125,8 +130,8 @@ impl Decoder {
             return None;
         }
         let last = end(sequence);
-        let pos = sequence % GROUP / 2;
-        let slot = (sequence / GROUP % 4) * 2 + sequence % 2;
+        let pos = sequence % GROUP / STRIDE;
+        let slot = sequence / GROUP % HISTORY * STRIDE + sequence % STRIDE;
         let row = &mut self.0[slot as usize];
         if last < row.last || (parity && last != sequence) {
             return None;
@@ -154,7 +159,7 @@ impl Decoder {
             return None;
         }
         row.seen |= missing;
-        let seq = last - (GROUP - 2) + 2 * u64::from(missing.trailing_zeros());
+        let seq = last - SPAN + STRIDE * u64::from(missing.trailing_zeros());
         Some((seq, Bytes::from(std::mem::take(&mut row.sum))))
     }
 }
@@ -249,7 +254,7 @@ mod tests {
             None,
         );
         let path = Path::new(gateway.channel.clone(), 0, "udp".into(), 0, false, 0);
-        let blocks: Vec<_> = (0u8..8).map(|i| vec![i * i + 1; 1202]).collect();
+        let blocks: Vec<_> = (0u8..GROUP as u8).map(|i| vec![i * i + 1; 1202]).collect();
         let send = |seq| {
             protect(&s, pipe.id, seq, &path, &blocks[seq as usize], |n| {
                 Some(&blocks[n as usize])
@@ -257,16 +262,18 @@ mod tests {
         };
         // Measured room and loss are both required.
         gateway.packet_stats(500, 0, 12800, 12000, 1219);
-        send(6);
+        send(9);
         path.estimate.write().loss = 0.01;
         gateway.packet_stats(500, 5, 12800, 12000, 1218);
-        send(7);
+        send(11);
         assert!(rx.is_empty());
         gateway.packet_stats(500, 5, 12800, 12000, 1219);
-        send(6);
-        send(7);
+        for seq in 9..12 {
+            send(seq);
+        }
         let a = rx.try_recv()?;
         let b = rx.try_recv()?;
+        let c = rx.try_recv()?;
         receive(&s, a.clone());
         assert!(pipe.flow.ordered.get().is_none());
         pipe.flow.ordered.get_or_init(Default::default);
@@ -291,14 +298,16 @@ mod tests {
                 None,
             )
         };
-        for seq in [0, 1, 6, 1, 4, 7, 5] {
+        for seq in [0, 1, 6, 1, 7, 8, 9, 2, 10, 11] {
             original(seq).await?;
         }
         assert_eq!(s.count.ordered_recovered.load(Relaxed), 1);
         receive(&s, a.clone());
         receive(&s, a);
         assert_eq!(s.count.ordered_recovered.load(Relaxed), 2);
-        for seq in [3, 2] {
+        receive(&s, c);
+        assert_eq!(s.count.ordered_recovered.load(Relaxed), 3);
+        for seq in [5, 3, 4] {
             original(seq).await?;
         }
         let mut result = Vec::new();
@@ -314,15 +323,40 @@ mod tests {
     }
 
     #[test]
+    fn three_missing_records_can_straddle_groups_and_slot_reuse() {
+        let mut decoder = Decoder::default();
+        let mut recovered = Vec::new();
+        // Only the first two groups have no holes. Later groups
+        // reuse those slots. The gap crosses the last group boundary.
+        let first = HISTORY * GROUP - 1;
+        for sequence in 0..(HISTORY + 1) * GROUP {
+            if !(first..first + STRIDE).contains(&sequence) {
+                let _ = decoder.push(sequence, &[sequence as u8; 400], false);
+            }
+            if end(sequence) == sequence {
+                let check = (0..ROW).fold(0, |v, n| v ^ (sequence - n * STRIDE) as u8);
+                if let Some((seq, data)) = decoder.push(sequence, &[check; 400], true) {
+                    assert_eq!(data.as_ref(), &[seq as u8; 400]);
+                    recovered.push(seq);
+                }
+            }
+        }
+        assert_eq!(recovered, [first, first + 1, first + 2]);
+    }
+
+    #[test]
     fn parity_is_spaced_and_unequal_records_do_not_mix() {
-        assert_eq!((0..18).filter_map(due).collect::<Vec<_>>(), [6, 7, 14, 15]);
+        assert_eq!(
+            (0..27).filter_map(due).collect::<Vec<_>>(),
+            [9, 10, 11, 21, 22, 23]
+        );
         let mut decoder = Decoder::default();
         for (seq, n, parity) in [
             (0, 400, false),
-            (2, 399, false),
-            (4, 400, false),
+            (3, 399, false),
             (6, 400, false),
-            (6, 400, true),
+            (9, 400, false),
+            (9, 400, true),
         ] {
             assert!(decoder.push(seq, &[0; 400][..n], parity).is_none());
         }
@@ -335,19 +369,19 @@ mod tests {
         for (seq, len, parity) in [
             (0, 400, false),
             (0, 400, false),
-            (2, 400, false),
-            (4, 399, false),
-            (6, 400, true),
-            (38, 400, true),
-            (4, 400, false),
-            (32, 400, false),
-            (34, 400, false),
+            (3, 400, false),
+            (6, 399, false),
+            (9, 400, true),
+            (45, 400, true),
+            (6, 400, false),
+            (36, 400, false),
+            (39, 400, false),
         ] {
             let data = if parity { &[0; 400] } else { &body };
             assert!(decoder.push(seq, &data[..len], parity).is_none());
         }
-        let (seq, recovered) = decoder.push(38, &body, false).unwrap();
-        assert_eq!(seq, 36);
+        let (seq, recovered) = decoder.push(45, &body, false).unwrap();
+        assert_eq!(seq, 42);
         assert_eq!(&*recovered, &body);
     }
 }
