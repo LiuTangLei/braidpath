@@ -764,6 +764,15 @@ impl Window {
                         >= (2 * crate::wire::BLOCK) as f64
             })
     }
+    fn solo_backlog(&self, now: Instant) -> bool {
+        self.feedback
+            .get()
+            .is_some_and(|f| !f.downloading.load(Relaxed) && f.pending.load(Relaxed) >= self.cwnd)
+            && !self
+                .service
+                .get()
+                .is_some_and(|s| Service::recent(*s.realtime.lock(), now))
+    }
     // On a long upload, spaced ACKs can reflect our opening pace.
     // A full train delivered near the propagation floor supplies an
     // independent bound. Reserve one whole pacing interval for timing
@@ -780,16 +789,7 @@ impl Window {
             || self.probe_acked < 8 * self.mtu
             || self.train.last != now
             || self.train.delivered < 8 * self.mtu
-        {
-            return None;
-        }
-        let f = self.feedback.get()?;
-        if f.downloading.load(Relaxed)
-            || f.pending.load(Relaxed) < self.cwnd
-            || self
-                .service
-                .get()
-                .is_some_and(|s| Service::recent(*s.realtime.lock(), now))
+            || !self.solo_backlog(now)
         {
             return None;
         }
@@ -1261,6 +1261,24 @@ impl Window {
                 let pipe = rate * self.min_rtt.as_secs_f64();
                 let room = (pipe / self.cwnd as f64 - 1.).clamp(1. / 16., 7. / 8.);
                 gain.min((bytes as f64 * room) as u64)
+            } else {
+                gain
+            };
+            // A narrow upload can be limited by its own opening pace.
+            // Refill only below the service confirmed by separate trains.
+            let gain = if long_upload
+                && fresh
+                && !compressed
+                && !duplex
+                && !loss
+                && self.train.observations >= 2
+                && self.train.rate < SHARED_QUEUE_RATE
+                && (self.cwnd as f64) * 1.125 < self.train.rate * self.min_rtt.as_secs_f64()
+                && self.standing < threshold / 3
+                && queue < threshold
+                && self.solo_backlog(now)
+            {
+                gain.max(bytes / 8)
             } else {
                 gain
             };
@@ -4931,6 +4949,54 @@ mod tests {
         assert!(run(10, 0, 0, false, false) < flight * 2);
         assert!(run(10, 0, flight, true, false) < flight * 2);
         assert!(run(10, 0, flight, false, true) < flight * 2);
+    }
+
+    #[test]
+    fn long_startup_refills_only_an_uncontested_busy_upload() {
+        let start = Instant::now();
+        let base = Duration::from_millis(100);
+        let now = start + base;
+        let mut w = Window::new(start, 1200);
+        w.base = base;
+        w.min_rtt = base;
+        w.latest = base + Duration::from_millis(4);
+        w.ack_min = w.latest;
+        w.cwnd = 196_608;
+        w.burst_packets = 4;
+        w.batch = 16 * w.mtu;
+        w.delivered_rate = 1_760_000.;
+        w.train.last = now;
+        w.train.sampled = now;
+        w.train.observations = 4;
+        w.train.rate = 2_450_000.;
+        let f = Feedback {
+            queue_packets: 256,
+            ..Feedback::default()
+        };
+        f.pending.store(2 * w.cwnd, Relaxed);
+        assert!(w.feedback.set(f).is_ok());
+        let service = Arc::new(Service::default());
+        assert!(w.service.set(service.clone()).is_ok());
+        let growth = |mut v: Window| {
+            v.startup_ack(now, v.cwnd);
+            v.cwnd - w.cwnd
+        };
+        let probe = w.batch / 8;
+        assert_eq!(growth(w.clone()), probe);
+        let mut queue = w.clone();
+        queue.standing = Duration::from_millis(4);
+        assert!(growth(queue) < probe);
+        let mut loss = w.clone();
+        loss.lost = w.mtu;
+        assert!(growth(loss) < probe);
+        let mut slow = w.clone();
+        slow.train.rate = 2_000_000.;
+        assert!(growth(slow) < probe);
+        *service.realtime.lock() = Some(now);
+        assert!(growth(w.clone()) < probe);
+        *service.realtime.lock() = None;
+        w.feedback.get().unwrap().downloading.store(true, Relaxed);
+        assert!(growth(w.clone()) < probe);
     }
 
     #[test]
