@@ -1324,12 +1324,11 @@ fn with_tail(available: usize, target: usize) -> usize {
     }
 }
 
-// On a single path the application waits for each whole stripe. Aim for
-// one ACK interval of service per stripe. Striped transfers instead need
-// enough bytes per sequence slot to keep every active path in flight.
-fn stripe_size(available: usize, window: u64, single_rate: Option<f64>) -> usize {
+// The application waits for each whole stripe. Aim for one ACK interval
+// when the path has a rate bound. Otherwise fill the available slots.
+fn stripe_size(available: usize, window: u64, rate_bound: Option<f64>) -> usize {
     let mut quantum = window as usize / 2;
-    if let Some(rate) = single_rate {
+    if let Some(rate) = rate_bound {
         // Amortize record headers on a slow route while keeping at
         // least four independent records in a sufficiently large flight.
         let interval = (rate * crate::net::ACK_DELAY.as_secs_f64()) as usize;
@@ -1670,6 +1669,21 @@ impl Paths {
                 } else {
                     credit(window, e, striped)
                 };
+                // An upload receipt measures a full round and at least
+                // one block. A slow entrance may have a much larger
+                // transport window than it can actually deliver.
+                let delivered = p.service.load(Relaxed) as f64;
+                let long_upload = striped
+                    && !share
+                    && p.queue_packets > 0
+                    && p.conn.quinn().is_some()
+                    && e.rtt > MEASURE_INTERVAL;
+                let slow_leg =
+                    long_upload && delivered > 0. && delivered <= startup::MAX_RATE as f64;
+                if slow_leg && e.queue >= net::ACK_DELAY.as_secs_f64() {
+                    let pipe = (delivered * e.rtt.as_secs_f64()) as u64;
+                    limit = limit.min(pipe * 5 / 4 + downlink::PACED_BLOCK as u64);
+                }
                 // On measured long paths, a cut can leave most of a
                 // flight inside quic-go. Keep one record ready on the
                 // affected sender while its companion can still progress.
@@ -1739,7 +1753,6 @@ impl Paths {
                 // During startup the live window can grow several times before
                 // the next periodic delivery sample. Use its ACK clock now.
                 let pace = window as f64 / e.rtt.as_secs_f64();
-                let delivered = p.service.load(Relaxed) as f64;
                 e.rate = if delivered > 0. {
                     delivered.clamp(pace * 0.5, pace * 1.25)
                 } else {
@@ -1758,10 +1771,15 @@ impl Paths {
                     } {
                     bytes
                 } else {
+                    // A whole record on a slower leg can hold up later
+                    // data from every entrance. Before the first full
+                    // receipt only adjust stripe size, not admission.
+                    let opening_leg =
+                        long_upload && delivered == 0. && e.rate <= startup::MAX_RATE as f64;
                     stripe_size(
                         bytes,
                         if distant { window / 4 } else { window },
-                        (!striped).then_some(e.rate),
+                        (!striped || slow_leg || opening_leg).then_some(e.rate),
                     )
                 };
                 // Limit the first block to quarter-block stripes to let the
