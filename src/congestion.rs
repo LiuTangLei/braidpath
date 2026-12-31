@@ -1055,7 +1055,12 @@ impl Window {
                     // A narrow uplink must carry download ACKs too.
                     // Leave room for them until the new flight returns.
                     let pipe = (self.train.rate * self.min_rtt.as_secs_f64()) as u64;
-                    if constrained && duplex && self.train.observations < 3 {
+                    if short && self.medium_upload() && self.train.observations < 3 {
+                        // Early ACK compression can suggest several times
+                        // the real rate. Limit a first step to one doubling
+                        // until three independent trains have arrived.
+                        limit.min(pipe + 4 * self.mtu).min(self.cwnd * 2)
+                    } else if constrained && duplex && self.train.observations < 3 {
                         limit.min(pipe * 3 / 4 + 4 * self.mtu)
                     } else {
                         limit.min(pipe + 4 * self.mtu)
@@ -1063,7 +1068,7 @@ impl Window {
                 } else if prompt
                     && self.long_gateway_path()
                     && !self.datagrams.load(Relaxed)
-                    && (self.min_rtt <= crate::path::SHORT_RTT
+                    && (short
                         || self
                             .feedback
                             .get()
@@ -4596,7 +4601,19 @@ mod tests {
         let initial = w.cwnd;
         let mut single = w.clone();
         single.startup_ack(now, initial);
-        assert!(single.cwnd > initial * 2);
+        assert_eq!(single.cwnd, 2 * initial);
+        // A compressed first train may precede the first download
+        // notification. Don't spend its full estimate immediately.
+        let mut measured = w.clone();
+        measured.train.rate = 10_000_000.;
+        measured.train.sampled = now;
+        measured.train.observations = 2;
+        let mut confirmed = measured.clone();
+        measured.startup_ack(now, initial);
+        assert_eq!(measured.cwnd, 2 * initial);
+        confirmed.train.observations = 3;
+        confirmed.startup_ack(now, initial);
+        assert!(confirmed.cwnd > 2 * initial);
         let mut short = w.clone();
         short.base = Duration::from_millis(12);
         short.min_rtt = short.base;
