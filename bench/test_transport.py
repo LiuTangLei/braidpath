@@ -49,7 +49,7 @@ class Transport(unittest.TestCase):
                 client.sendto(marker, (IP, entry))
                 try:
                     data, peer = target.recvfrom(1024)
-                except socket.timeout:
+                except TimeoutError:
                     return None
                 return peer if data == marker else None
 
@@ -218,9 +218,9 @@ class Transport(unittest.TestCase):
                 # sending the single datagram whose route we assert below.
                 since = None
 
-                def settled():
+                def settled(up=legs[i], down=legs[j]):
                     nonlocal since
-                    current = leaders(legs[i], legs[j])
+                    current = leaders(up, down)
                     if current is None:
                         since = None
                     elif since is None:
@@ -233,9 +233,9 @@ class Transport(unittest.TestCase):
                 sock.sendto(body, (IP, local))
                 self.assertEqual(sock.recv(4096), body)
 
-                def sent():
-                    after = leaders(legs[i], legs[j])
-                    return after and all(a > b for a, b in zip(after, before))
+                def sent(up=legs[i], down=legs[j], initial=before):
+                    after = leaders(up, down)
+                    return after and all(a > b for a, b in zip(after, initial))
 
                 until(sent)
 
@@ -978,6 +978,21 @@ class Transport(unittest.TestCase):
             lab.ready()
             sock.sendto(b"new generation", (IP, lab.forward))
             self.assertEqual(sock.recv(1024), b"new generation")
+
+    def test_first_fixed_udp_request_while_webtransport_is_connecting(self):
+        lab = self.lab
+        lab.single(webtransport=True)
+        route = Shaper(lab, lab.entry, SimpleNamespace(
+            delay_ms=85, mbps=50, queue_ms=24, loss=0
+        ), 11)
+        lab.client([route.port], extra=["--webtransport", "--paths", "1"])
+        state = until(lab.state)
+        link = next(link for link in state["links"] if link["traffic"] == "udp")
+        self.assertIsNone(link["session"])
+        with udp() as sock:
+            packet = os.urandom(48)
+            sock.sendto(packet, (IP, lab.forward))
+            self.assertEqual(sock.recv(512), packet)
 
     def test_server_speaks_first_and_empty_udp_opens(self):
         class Greeting(socketserver.BaseRequestHandler):

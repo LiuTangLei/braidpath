@@ -1163,6 +1163,12 @@ async fn accept(
 }
 
 async fn fixed_udp(socket: tokio::net::UdpSocket, link: Arc<Link>) -> Result<()> {
+    // The listener is already bound while the first route authenticates.
+    // Leave early requests in its bounded socket buffer for at most one
+    // second. Never wait here on a reconnect or for game traffic.
+    if !link.game {
+        let _ = timeout(Duration::from_secs(1), link.get()).await;
+    }
     let socket = Arc::new(socket);
     let mut flows = HashMap::new();
     let mut jobs = JoinSet::new();
