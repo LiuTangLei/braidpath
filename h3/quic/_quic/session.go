@@ -13,7 +13,7 @@ import (
 func (c *Conn) NoteBraidPathSite() {
 	base := c.rttStats.MinRTT()
 	if base > 3*time.Millisecond && base <= 16*time.Millisecond {
-		c.connStats.BraidPathSiteEnd.Store(int64(monotime.Now().Add(4 * base)))
+		c.connStats.BraidPathSiteEnd.Store(int64(monotime.Now().Add(2 * base)))
 	}
 }
 

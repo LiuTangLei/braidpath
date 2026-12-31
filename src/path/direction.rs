@@ -56,7 +56,7 @@ impl Sample {
         // On medium routes even the first probe can contain several
         // milliseconds of dispatch delay. Compare timestamps travelling
         // in the same direction while that baseline is still fresh.
-        if base > SHORT_RTT
+        if base > net::ACK_DELAY
             && base <= MEASURE_INTERVAL
             && let Some((at, floor)) = self.inbound.floor
             && now.saturating_duration_since(at) <= PERIOD * 4

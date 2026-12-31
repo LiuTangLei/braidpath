@@ -25,7 +25,7 @@ func TestSharedWebsiteRequiresActiveBulkOnTheSameRoute(t *testing.T) {
 		t.Fatal("tunnel missed simultaneous site demand")
 	}
 	now := monotime.Now()
-	if !traffic.websiteWrite(r, now) || activeWrite(d.tunnel.Load(), now.Add(65*time.Millisecond)) || activeWrite(d.website.Load(), now.Add(65*time.Millisecond)) {
+	if !traffic.websiteWrite(r, now) || activeWrite(d.tunnel.Load(), now.Add(17*time.Millisecond)) || activeWrite(d.website.Load(), now.Add(17*time.Millisecond)) {
 		t.Fatal("unbounded or missing demand")
 	}
 	name, peer, listener := r, r, r

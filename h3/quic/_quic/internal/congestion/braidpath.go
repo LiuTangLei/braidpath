@@ -139,9 +139,13 @@ func (c *renoSender) startupIncrement(flight protocol.ByteCount) protocol.ByteCo
 	if c.connStats.BraidPathSessions.Load() == 0 {
 		// Avoid a final doubling on a busy shared site. Leave small
 		// responses and the first flights of a large transfer alone.
-		if flight >= 128*mtu && c.siteTransfer(monotime.Now()) &&
-			(flight >= 256*mtu || min(c.rttStats.LatestRTT(), c.rttStats.SmoothedRTT()) > c.rttStats.MinRTT()+2*time.Millisecond) {
-			return mtu / 4
+		if flight >= 128*mtu && c.siteTransfer(monotime.Now()) {
+			if flight >= 256*mtu {
+				return mtu / 4
+			}
+			if min(c.rttStats.LatestRTT(), c.rttStats.SmoothedRTT()) > c.rttStats.MinRTT()*5/4 {
+				return mtu / 2
+			}
 		}
 		return mtu
 	}
@@ -156,7 +160,9 @@ func (c *renoSender) startupIncrement(flight protocol.ByteCount) protocol.ByteCo
 	// doubles the window. Pause that growth once the current window
 	// can already sustain the requested rate.
 	paceWithSlack := c.bulk.limit
-	if mediumRTT(base) && delay < base/4 && c.largestSentAtLastCutback == protocol.InvalidPacketNumber {
+	clearLong := base > 50*time.Millisecond && c.bulk.limit > fastDelivery &&
+		c.bulk.saturated == 0 && delay <= min(base/64, time.Millisecond)
+	if (clearLong || (mediumRTT(base) && delay < base/4)) && c.largestSentAtLastCutback == protocol.InvalidPacketNumber {
 		// A busy sender still needs credit for the ACKs that arrive
 		// together after one delayed renewal. Only expand the window,
 		// never the pacing rate.
@@ -491,10 +497,24 @@ func (c *renoSender) acksPerIncrement() uint64 {
 		return packets
 	}
 	delay := max(c.rttStats.LatestRTT(), c.rttStats.SmoothedRTT()) - base
+	// A busy upload can delay return ACKs. Discount at most a quarter
+	// of the minimum RTT, only away from an ongoing website transfer.
+	now := monotime.Now()
+	if base > 8*time.Millisecond && base <= 16*time.Millisecond &&
+		now >= monotime.Time(c.connStats.BraidPathSiteEnd.Load()) {
+		delay -= min(c.returnDelay(), base/4)
+		// Restore a small window quickly after the competing transfer
+		// leaves. A loss or an ECN cut still uses normal recovery.
+		if delay < min(base/8, 1500*time.Microsecond) && c.bulkActive(now) &&
+			c.largestSentAtLastCutback == protocol.InvalidPacketNumber &&
+			c.congestionWindow <= 384<<10 && packets >= 32 {
+			return 2
+		}
+	}
 	// While a website is also backlogged, give its Reno window room
 	// to recover. A full tunnel flight with rising delay probes at the
 	// ordinary rate instead of reclaiming a recent cut in one round.
-	if delay > min(base/8, time.Millisecond) && c.siteTransfer(monotime.Now()) {
+	if delay > min(base/8, time.Millisecond) && c.siteTransfer(now) {
 		return packets
 	}
 	// A large propagation step can end slow start before the opening
@@ -1248,13 +1268,19 @@ func (c *renoSender) OnDelivery(now monotime.Time, bytes protocol.ByteCount) {
 			drain := bandwidth(float64(service) * float64(excess) / float64(2*base))
 			b.limit = min(b.limit, max(prev*15/16, service-drain))
 		}
-	case !duplex && b.saturated == 0 && c.inSlowStart() && prev > fastDelivery &&
+	case !duplex && b.saturated == 0 && prev > fastDelivery &&
+		(c.inSlowStart() || delivery >= prev*15/16) &&
 		c.largestSentAtLastCutback == protocol.InvalidPacketNumber &&
 		c.congestionWindow >= 512<<10 && span >= base && prompt && delivery >= prev*7/8 &&
 		max(c.rttStats.LatestRTT(), rtt)-base <= min(base/48, 2*time.Millisecond):
 		// A clear full round at the opening pace measures our own limit.
-		// Probe no faster than ordinary pacing until service is known.
+		// Use the higher gain only below two MiB, after a nearly full
+		// delivery interval with both RTT samples within one millisecond.
 		b.limit = max(prev, min(delivery, prev)*5/4)
+		if delivery >= prev*15/16 && c.congestionWindow < 2<<20 &&
+			max(rtt, c.rttStats.LatestRTT()) <= base+time.Millisecond {
+			b.limit = min(delivery, prev) * 11 / 8
+		}
 	case !duplex && prev != 0 && queue < min(base/8, 12*time.Millisecond):
 		b.limit = b.probe(prev, delivery, queue)
 	case duplex && queue < min(base/20, 5*time.Millisecond):
@@ -1403,8 +1429,11 @@ func (c *renoSender) shortBulk(now monotime.Time, base time.Duration, bytes prot
 	// A regular website has no tunnel-specific refill after a cut.
 	// Leave small windows to Reno, including after loss or ECN.
 	site := c.connStats.BraidPathSessions.Load() == 0
+	sharing := !site && now < monotime.Time(c.connStats.BraidPathSiteEnd.Load())
 	if site {
 		floor = 128 * c.maxDatagramSize
+	} else if base > 8*time.Millisecond && sharing {
+		floor = 48 * c.maxDatagramSize
 	}
 	if c.inRecovery() || c.congestionWindow < floor {
 		*b = bulkDelivery{}
@@ -1422,8 +1451,17 @@ func (c *renoSender) shortBulk(now monotime.Time, base time.Duration, bytes prot
 	if base > 8*time.Millisecond {
 		// A pair of full flights can keep a queue even after slow start.
 		period, delay = 2*base, base/4
-		if !site {
+		if site {
+			// Reno can only recover one packet a round. Leave shallow
+			// queues to the tunnel, which can refill after the overlap.
+			delay = 5 * base / 16
+		} else {
 			delay = min(delay, 2*time.Millisecond)
+			if sharing {
+				delay = min(delay, base/8)
+			} else {
+				delay += min(c.returnDelay(), base/4)
+			}
 		}
 		// When the standing queue exceeds the propagation delay,
 		// sampling every two base RTTs can miss a full flight forever.
@@ -1438,7 +1476,7 @@ func (c *renoSender) shortBulk(now monotime.Time, base time.Duration, bytes prot
 	if b.low <= base+delay {
 		reserve = 0
 	} else if b.bytes >= c.congestionWindow {
-		if base > 8*time.Millisecond && reserve == 0 {
+		if base > 8*time.Millisecond && reserve == 0 && !sharing {
 			// Another transfer can keep the same queue full after
 			// each reduction. Bound the total delay-based cut by this
 			// sender's first unqueued flight, measured on both clocks.

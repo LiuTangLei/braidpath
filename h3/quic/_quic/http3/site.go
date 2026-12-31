@@ -71,7 +71,7 @@ func (t *siteTraffic) leave(r siteRoute) {
 // Exchange only a short-lived indication of overlapping writes. The
 // connections keep independent congestion windows and flow control.
 func activeWrite(last int64, now monotime.Time) bool {
-	return last != 0 && now.Sub(monotime.Time(last)) <= 64*time.Millisecond
+	return last != 0 && now.Sub(monotime.Time(last)) <= 16*time.Millisecond
 }
 
 func (d *siteDemand) tunnelWrite() bool {

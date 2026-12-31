@@ -1661,7 +1661,7 @@ func TestClearOpeningPaceNeedsFullDelivery(t *testing.T) {
 	const base = 78 * time.Millisecond
 	const bytes = 800 << 10
 	pace := bandwidthFromDelta(bytes, base)
-	for _, test := range []string{"clean", "partial", "late", "measured", "upload", "loss"} {
+	for _, test := range []string{"clean", "postStartup", "large", "partial", "late", "measured", "upload", "loss"} {
 		t.Run(test, func(t *testing.T) {
 			var stats utils.ConnectionStats
 			var rtt utils.RTTStats
@@ -1675,6 +1675,10 @@ func TestClearOpeningPaceNeedsFullDelivery(t *testing.T) {
 			c.bulk = bulkDelivery{start: now, epoch: now, limit: pace, low: base, previousLow: base, initialWindow: bytes}
 			n := protocol.ByteCount(bytes)
 			switch test {
+			case "postStartup":
+				c.slowStartThreshold = bytes
+			case "large":
+				c.congestionWindow = 2 << 20
 			case "partial":
 				n /= 2
 			case "late":
@@ -1689,7 +1693,9 @@ func TestClearOpeningPaceNeedsFullDelivery(t *testing.T) {
 			}
 			c.OnDelivery(now.Add(base/2), n/2)
 			c.OnDelivery(now.Add(base), n/2)
-			if (c.bulk.limit == pace*5/4) != (test == "clean") {
+			strong := test == "clean" || test == "postStartup"
+			if (strong && c.bulk.limit != pace*11/8) || (!strong && c.bulk.limit > pace*5/4) ||
+				(test == "large" && c.bulk.limit != pace*5/4) {
 				t.Fatalf("unexpected probe gain %.3f", float64(c.bulk.limit)/float64(pace))
 			}
 		})
@@ -2006,6 +2012,45 @@ func TestShortBulkStartup(t *testing.T) {
 
 // High-rate short links need several busy flights to distinguish a
 // standing queue from a late ACK and must stop adjusting at detach.
+func TestShortBulkOnlyDiscountsLimitedReturnDelayAwayFromTheWebsite(t *testing.T) {
+	const base = 12 * time.Millisecond
+	const window = 256 << 10
+	for _, test := range []string{"return", "clear", "deep", "site"} {
+		t.Run(test, func(t *testing.T) {
+			var stats utils.ConnectionStats
+			var rtt utils.RTTStats
+			now := monotime.Now()
+			rtt.UpdateRTT(base, 0)
+			c := NewRenoSender(&rtt, &stats, 1200, nil)
+			c.congestionWindow = window
+			stats.BraidPathSessions.Store(1)
+			stats.BraidPathPaceEnd.Store(int64(now.Add(time.Second)))
+			delay := 3 * time.Millisecond
+			if test != "clear" {
+				stats.BraidPathReturnUS.Store(3000)
+			}
+			if test == "deep" {
+				stats.BraidPathReturnUS.Store(10000)
+				delay = 6 * time.Millisecond
+			}
+			if test == "site" {
+				stats.BraidPathSiteEnd.Store(int64(now.Add(time.Second)))
+			}
+			for range 64 {
+				rtt.UpdateRTT(base+delay, 0)
+			}
+			c.OnDelivery(now, 1200)
+			c.OnDelivery(now.Add(2*base), window)
+			if (c.congestionWindow == window) != (test == "return") {
+				t.Fatalf("unexpected window %d", c.congestionWindow)
+			}
+			if (c.acksPerIncrement() == 2) != (test == "return") {
+				t.Fatalf("unexpected refill %d", c.acksPerIncrement())
+			}
+		})
+	}
+}
+
 func TestShortBulkNeedsSustainedQueue(t *testing.T) {
 	t.Run("local", func(t *testing.T) {
 		checkShortBulkQueue(t, 2*time.Millisecond, 6*time.Millisecond)

@@ -1010,7 +1010,7 @@ impl Path {
                         && companions(&paths.0.read())
                             .and_then(slow_sender)
                             .is_some_and(|c| c.uploading()));
-                if base > SHORT_RTT {
+                if base > net::ACK_DELAY {
                     let offset = self.return_offset_us.swap(i64::MAX, Relaxed);
                     let delay = self.return_queue_us(now, offset, base);
                     channel.return_queue_us.store(delay, Relaxed);
