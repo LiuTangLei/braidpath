@@ -1,8 +1,10 @@
-# BraidPath 1.1.2
+# BraidPath
 
 [Download](https://github.com/LiuTangLei/braidpath/releases/tag/v1.1.2) · [Release notes](docs/release-1.1.2.md) · [中文](README.zh.md) · [Runbook](docs/runtime.md) · [WebTransport](docs/webtransport.md) · [Transport](docs/architecture.md) · [Validation](docs/validation.md)
 
 BraidPath carries local TCP and UDP applications to a chosen exit over one or more encrypted paths. Use a fixed target, a loopback SOCKS5 / HTTP CONNECT listener, or a mesh of peers that can relay ciphertext to the exit. One application TCP connection uses one target socket even when it traverses several paths.
+
+The current stable version is [1.1.2](docs/release-1.1.2.md). This branch contains the [1.1.3 source candidate](docs/release-1.1.3.md). The commands below install the stable version.
 
 ## Install and test
 

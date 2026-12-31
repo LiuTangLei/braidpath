@@ -4,6 +4,15 @@
 
 ## 安装
 
+**已下载候选版组件时**，使用同版本的安装脚本和原始压缩包，不要解包后单独复制可执行文件。以下命令以 Linux arm64 网关为例，先核对来自可信来源的 SHA-256，再指定独立目录。客户端用同样的方法选择 `--component chromium` 和对应压缩包。
+
+```sh
+bp="$HOME/.local/braidpath-1.1.3-preview"
+sh install.sh --component caddy --local ./braidpath-caddy-1.1.3-linux-arm64.tar.gz --prefix "$bp"
+```
+
+**使用稳定版时**，以下命令固定下载安装 1.1.2。
+
 在 Linux amd64、Linux arm64 或 macOS arm64 的空目录下载 [install.sh](https://github.com/LiuTangLei/braidpath/releases/download/v1.1.2/install.sh)，对照 [SHA256SUMS](https://github.com/LiuTangLei/braidpath/releases/download/v1.1.2/SHA256SUMS) 核对脚本。在对应机器上选装。使用普通版客户端时跳过第二条安装命令，客户端与网关使用同一发行版。
 
 ```sh

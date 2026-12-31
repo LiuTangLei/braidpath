@@ -1,8 +1,10 @@
-# BraidPath 1.1.2
+# BraidPath
 
 [下载](https://github.com/LiuTangLei/braidpath/releases/tag/v1.1.2) · [版本说明](docs/release-1.1.2.md) · [English](README.md) · [运行指南](docs/runtime.md) · [WebTransport](docs/webtransport.md) · [传输设计](docs/architecture.md) · [测试方法](docs/validation.md)
 
 BraidPath 把本地应用的 TCP 和 UDP 流量，通过一条或多条加密路径送往指定出口。支持固定目标转发、本地 SOCKS5 / HTTP CONNECT、多个网卡和多个中继。即使走多条路径，一条应用 TCP 连接也只对应出口的一条目标连接。
+
+当前稳定版为 [1.1.2](docs/release-1.1.2.md)。本分支的 [1.1.3 候选版](docs/release-1.1.3.md)可从源码独立试用。下面的安装命令使用稳定版。
 
 ## 安装与自检
 
