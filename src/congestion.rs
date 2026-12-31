@@ -1294,6 +1294,9 @@ impl Window {
         if self.loss_observed < 48 * self.mtu {
             return false;
         }
+        self.finish_loss_sample()
+    }
+    fn finish_loss_sample(&mut self) -> bool {
         let fraction = self.loss_missing as f64 / self.loss_observed as f64;
         self.loss_observed = 0;
         self.loss_missing = 0;
@@ -2550,7 +2553,7 @@ impl Controller for Window {
         {
             return;
         }
-        let Some(service) = self.service.get() else {
+        let Some(service) = self.service.get().cloned() else {
             return;
         };
         // MTU discovery can send several full-size probes while the
@@ -2579,6 +2582,23 @@ impl Controller for Window {
         } else {
             self.burst_packets = (self.burst_packets + (bytes / self.mtu).clamp(1, 4) as u8).min(4);
         }
+        // A download can spend many rounds acknowledging control traffic
+        // without filling the loss sampler. Account for that interval at
+        // the start of the first real upload. A full packet loss or fresh
+        // congestion still precludes a probe, as does a noisy sample.
+        let small_loss = self.loss_missing != 0
+            && self.loss_missing < self.mtu / 2
+            && self.loss_observed >= 8 * self.mtu;
+        if self.burst_packets == 4
+            && !datagram
+            && self.min_rtt > crate::path::MEASURE_INTERVAL
+            && self.long_gateway_path()
+            && self.discovery == Discovery::Initial
+            && self.lost == 0
+            && small_loss
+        {
+            self.finish_loss_sample();
+        }
         if self.burst_packets == 4
             && self.lost == 0
             && (self.loss_missing == 0
@@ -2589,7 +2609,7 @@ impl Controller for Window {
             && self.standing < Duration::from_millis(5)
         {
             let credit = service.credit(now, self.base);
-            let target = if self.loss_missing == 0 {
+            let target = if self.loss_missing == 0 && !small_loss {
                 credit.unwrap_or(0).min(128 * self.mtu)
             } else {
                 0
@@ -2652,7 +2672,7 @@ impl Controller for Window {
                 // Isolated losses from sparse control traffic are not
                 // evidence for a large probe. Permit at most one extra
                 // initial window until the first data ACKs arrive.
-                let packets = if quiet && self.loss_missing == 0 {
+                let packets = if quiet && self.loss_missing == 0 && !small_loss {
                     96
                 } else if datagram
                     && self.min_rtt > crate::path::MEASURE_INTERVAL
@@ -3878,6 +3898,45 @@ mod tests {
         w.on_sent(now + w.base * 2, 9600, 17);
         assert_eq!(w.window(), first);
     }
+    #[test]
+    fn a_long_download_accounts_for_control_loss_before_data_discovery() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1200);
+        w.base = Duration::from_millis(100);
+        w.latest = w.base;
+        w.min_rtt = w.base;
+        w.loss_observed = 20 * w.mtu;
+        w.loss_missing = 240;
+        assert!(w.service.set(Arc::default()).is_ok());
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    pending: Arc::new(AtomicU64::new(32 << 10)),
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        let mut fresh = w.clone();
+        fresh.lost = 80;
+        let mut full = w.clone();
+        full.loss_missing = w.mtu;
+        let mut short = w.clone();
+        short.min_rtt = Duration::from_millis(12);
+        let mut noisy = w.clone();
+        noisy.loss_missing = 500;
+        noisy.loss_observed = 8 * w.mtu;
+        for mut other in [fresh, full, short, noisy] {
+            other.on_sent(now, 4800, 1);
+            assert_eq!(other.cwnd, other.initial_window());
+        }
+        w.on_sent(now, 4800, 1);
+        assert!(w.cwnd > w.initial_window() && w.cwnd <= 16 * w.mtu);
+        assert!(w.loss_fraction > 0.003 && w.loss_fraction < 0.004);
+        assert_eq!(w.loss_missing, 0);
+        assert_eq!(w.loss_observed, 0);
+    }
+
     #[test]
     fn busy_gateway_upload_stays_paced_after_the_train_expires() {
         let train = Instant::now();
