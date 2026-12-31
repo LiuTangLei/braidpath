@@ -5,6 +5,7 @@ import (
 
 	"github.com/quic-go/quic-go/internal/monotime"
 	"github.com/quic-go/quic-go/internal/protocol"
+	"github.com/quic-go/quic-go/internal/utils"
 )
 
 // Only a tight train of QUIC acknowledgments after admission can
@@ -699,6 +700,7 @@ type bulkDelivery struct {
 	saturated        bandwidth
 	busyRate         bandwidth // medium-path delivery under a standing queue
 	sharedQueue      bool      // last busy sample overlapped a website response
+	sitePace         bandwidth // temporarily space a leading website's packets
 	prompt           protocol.ByteCount
 	reverse          time.Duration // measured upload delay in the last sample
 }
@@ -1146,12 +1148,19 @@ func (c *renoSender) mediumPace(base, delay time.Duration, previous, delivery ba
 // opening window from sending every renewal in one burst.
 func (c *renoSender) OnDelivery(now monotime.Time, bytes protocol.ByteCount) {
 	base := c.rttStats.MinRTT()
+	leader := utils.NoLeader
 	if until := c.connStats.BraidPathSiteEnd.Load(); until != 0 {
 		if now >= monotime.Time(until) {
 			c.connStats.BraidPathSiteEnd.CompareAndSwap(until, 0)
-		} else if c.connStats.BraidPathSessions.Load() == 0 {
-			c.shortBulk(now, base, bytes)
-			return
+		} else {
+			website := c.connStats.BraidPathSessions.Load() == 0
+			if share := c.connStats.BraidPathDelivery.Load(); share != nil {
+				leader = share.Observe(now, base, website, int64(bytes))
+			}
+			if website {
+				c.shortBulk(now, base, bytes, leader)
+				return
+			}
 		}
 	}
 	if c.connStats.BraidPathPaceEnd.Load() == 0 {
@@ -1167,7 +1176,7 @@ func (c *renoSender) OnDelivery(now monotime.Time, bytes protocol.ByteCount) {
 	shared := base > 3*time.Millisecond && base <= 8*time.Millisecond &&
 		c.siteTransfer(now)
 	if (local || short || shared) && c.bulkActive(now) {
-		c.shortBulk(now, base, bytes)
+		c.shortBulk(now, base, bytes, leader)
 		return
 	}
 	if mediumRTT(base) {
@@ -1529,7 +1538,7 @@ func (c *renoSender) shortReturnDelay(base time.Duration) time.Duration {
 // Two established senders on one short path can hold several flights
 // at the shared bottleneck. Track the lowest smoothed sample, so a
 // single late ACK or a short scheduler pause cannot shrink the window.
-func (c *renoSender) shortBulk(now monotime.Time, base time.Duration, bytes protocol.ByteCount) {
+func (c *renoSender) shortBulk(now monotime.Time, base time.Duration, bytes protocol.ByteCount, leader utils.SiteLeader) {
 	b := &c.bulk
 	floor := 96 * c.maxDatagramSize
 	if base > 8*time.Millisecond {
@@ -1538,7 +1547,7 @@ func (c *renoSender) shortBulk(now monotime.Time, base time.Duration, bytes prot
 	// A regular website has no tunnel-specific refill after a cut.
 	// Leave small windows to Reno, including after loss or ECN.
 	site := c.connStats.BraidPathSessions.Load() == 0
-	sharing := !site && now < monotime.Time(c.connStats.BraidPathSiteEnd.Load())
+	sharing := !site && leader != utils.WebsiteAhead && now < monotime.Time(c.connStats.BraidPathSiteEnd.Load())
 	if site {
 		floor = 128 * c.maxDatagramSize
 	} else if base > 8*time.Millisecond && sharing {
@@ -1572,6 +1581,9 @@ func (c *renoSender) shortBulk(now monotime.Time, base time.Duration, bytes prot
 			// Reno can only recover one packet a round. Leave shallow
 			// queues to the tunnel, which can refill after the overlap.
 			delay = 5 * base / 16
+			if leader == utils.TunnelAhead {
+				delay = base / 2
+			}
 		} else {
 			delay = min(delay, 2*time.Millisecond)
 			if sharing {
@@ -1590,8 +1602,15 @@ func (c *renoSender) shortBulk(now monotime.Time, base time.Duration, bytes prot
 		return
 	}
 	reserve := b.initialWindow
+	var pace bandwidth
 	if b.low <= base+delay {
 		reserve = 0
+		// A shallow queue can come from either sender. Pace the
+		// leading website for one sample without making it recover
+		// a permanent window cut at only one packet per RTT.
+		if site && leader == utils.WebsiteAhead && b.low > base+min(base/8, 2*time.Millisecond) && b.bytes >= c.congestionWindow {
+			pace = max(c.bandwidthEstimate()*7/8, bandwidthFromDelta(b.bytes, span)*15/16)
+		}
 	} else if b.bytes >= c.congestionWindow {
 		if base > 8*time.Millisecond && reserve == 0 && !sharing {
 			// Another transfer can keep the same queue full after
@@ -1609,7 +1628,7 @@ func (c *renoSender) shortBulk(now monotime.Time, base time.Duration, bytes prot
 		c.congestionWindow = max(floor, min(reserve, c.congestionWindow), next)
 		c.slowStartThreshold = min(c.slowStartThreshold, c.congestionWindow)
 	}
-	*b = bulkDelivery{start: now, low: rtt, initialWindow: reserve}
+	*b = bulkDelivery{start: now, low: rtt, initialWindow: reserve, sitePace: pace}
 }
 
 // ECN signals congestion directly. Keep the full Reno response and

@@ -5,14 +5,16 @@ import (
 
 	"github.com/quic-go/quic-go/internal/monotime"
 	"github.com/quic-go/quic-go/internal/protocol"
+	"github.com/quic-go/quic-go/internal/utils"
 	"github.com/quic-go/quic-go/internal/wire"
 )
 
 // NoteBraidPathSite records overlapping HTTP/3 and tunnel writes on a
 // busy gateway route. This never admits a session or changes the ACK policy.
-func (c *Conn) NoteBraidPathSite() {
+func (c *Conn) NoteBraidPathSite(delivery *utils.SiteDelivery) {
 	base := c.rttStats.MinRTT()
 	if base > 3*time.Millisecond && base <= 50*time.Millisecond {
+		c.connStats.BraidPathDelivery.Store(delivery)
 		c.connStats.BraidPathSiteEnd.Store(int64(monotime.Now().Add(2 * base)))
 	}
 }

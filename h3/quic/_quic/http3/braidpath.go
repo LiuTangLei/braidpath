@@ -31,7 +31,7 @@ func (w *responseWriter) BeginBraidPath(report func(sent, lost, cwnd, rttUS, dat
 		write := beginRecord
 		beginRecord = func(id quic.StreamID, bulk, shortRecord, ordered bool) func() {
 			if bulk && !ordered && demand.tunnelWrite() {
-				conn.NoteBraidPathSite()
+				conn.NoteBraidPathSite(&demand.delivery)
 			}
 			return write(id, bulk, shortRecord, ordered)
 		}

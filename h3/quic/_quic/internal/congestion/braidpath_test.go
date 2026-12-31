@@ -3004,6 +3004,53 @@ func TestPromptOpeningRetainsItsPaceUntilBulkDelivery(t *testing.T) {
 	}
 }
 
+func TestSharedSiteUsesOnlyRecentAcknowledgedService(t *testing.T) {
+	const base = 12 * time.Millisecond
+	const window = 400 << 10
+	now := monotime.Now()
+	for _, tc := range []struct {
+		tunnel int64
+		delay  time.Duration
+		idle   bool
+		pace   bool
+	}{
+		{window / 2, 2 * time.Millisecond, false, true},
+		{window / 2, time.Millisecond, false, false},
+		{window, 2 * time.Millisecond, false, false},
+		{2 * window, 5 * time.Millisecond, false, false},
+		{1024, 2 * time.Millisecond, false, false},
+		{window / 2, 2 * time.Millisecond, true, false},
+	} {
+		var d utils.SiteDelivery
+		var stats utils.ConnectionStats
+		var rtt utils.RTTStats
+		rtt.UpdateRTT(base, 0)
+		for range 64 {
+			rtt.UpdateRTT(base+tc.delay, 0)
+		}
+		c := NewRenoSender(&rtt, &stats, 1200, nil)
+		c.congestionWindow = window
+		stats.BraidPathDelivery.Store(&d)
+		stats.BraidPathSiteEnd.Store(int64(now.Add(16 * base)))
+		d.Observe(now, base, false, tc.tunnel)
+		c.OnDelivery(now, window)
+		at := now.Add(3 * base)
+		if tc.idle {
+			at = now.Add(8 * base)
+		}
+		d.Observe(at, base, false, tc.tunnel)
+		c.OnDelivery(at, 1200)
+		c.OnDelivery(at.Add(2*base), window)
+		if c.congestionWindow != window || (c.pacingRate() < c.bandwidthEstimate()*5/4) != tc.pace {
+			t.Fatalf("service %+v: window=%d pace=%d", tc, c.congestionWindow, c.pacingRate())
+		}
+		stats.BraidPathSiteEnd.Store(0)
+		if c.pacingRate() != 2*c.bandwidthEstimate() {
+			t.Fatal("website pace outlived shared traffic")
+		}
+	}
+}
+
 func TestSharedSiteOnlyRespondsToSustainedDelay(t *testing.T) {
 	const base = 12 * time.Millisecond
 	const window = 400 << 10

@@ -36,9 +36,12 @@ func TestBraidPathSiteTiming(t *testing.T) {
 	for _, ms := range []time.Duration{3, 12, 24, 48, 50, 73} {
 		c := testBulkServer(t)
 		c.rttStats.UpdateRTT(ms*time.Millisecond, 0)
-		c.NoteBraidPathSite()
+		var share utils.SiteDelivery
+		c.NoteBraidPathSite(&share)
 		if marked := c.connStats.BraidPathSiteEnd.Load() != 0; marked != (ms > 3 && ms <= 50) {
 			t.Fatalf("website at %d ms: marked=%v", ms, marked)
+		} else if marked != (c.connStats.BraidPathDelivery.Load() == &share) {
+			t.Fatal("unexpected shared delivery sample")
 		}
 		if c.connStats.BraidPathSessions.Load() != 0 || c.connStats.BraidPathPaceEnd.Load() != 0 {
 			t.Fatal("website gained tunnel state")

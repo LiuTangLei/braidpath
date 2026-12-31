@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go/internal/monotime"
+	"github.com/quic-go/quic-go/internal/utils"
 )
 
 // Only authenticated sessions create entries. Each HTTP/3 server keeps
@@ -23,6 +24,7 @@ type siteDemand struct {
 	sessions int
 	tunnel   atomic.Int64
 	website  atomic.Int64
+	delivery utils.SiteDelivery
 }
 
 type siteTraffic struct {
@@ -68,7 +70,7 @@ func (t *siteTraffic) leave(r siteRoute) {
 	}
 }
 
-// Exchange only a short-lived indication of overlapping writes. The
+// Measure delivery only on recent overlapping writes. The
 // connections keep independent congestion windows and flow control.
 func activeWrite(last int64, now monotime.Time) bool {
 	return last != 0 && now.Sub(monotime.Time(last)) <= 16*time.Millisecond
@@ -80,15 +82,18 @@ func (d *siteDemand) tunnelWrite() bool {
 	return activeWrite(d.website.Load(), now)
 }
 
-func (t *siteTraffic) websiteWrite(r siteRoute, now monotime.Time) bool {
+func (t *siteTraffic) websiteWrite(r siteRoute, now monotime.Time) *siteDemand {
 	t.mu.RLock()
 	d := t.active[r]
 	t.mu.RUnlock()
 	if d == nil {
-		return false
+		return nil
 	}
 	d.website.Store(int64(now))
-	return activeWrite(d.tunnel.Load(), now)
+	if activeWrite(d.tunnel.Load(), now) {
+		return d
+	}
+	return nil
 }
 
 func (w *responseWriter) noteSiteTransfer() {
@@ -102,7 +107,9 @@ func (w *responseWriter) noteSiteTransfer() {
 	if !active {
 		return
 	}
-	if route, ok := w.conn.siteRoute(); ok && traffic.websiteWrite(route, monotime.Now()) {
-		w.conn.conn.NoteBraidPathSite()
+	if route, ok := w.conn.siteRoute(); ok {
+		if d := traffic.websiteWrite(route, monotime.Now()); d != nil {
+			w.conn.conn.NoteBraidPathSite(&d.delivery)
+		}
 	}
 }

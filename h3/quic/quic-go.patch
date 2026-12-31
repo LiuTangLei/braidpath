@@ -82,9 +82,10 @@
 +const MaxPacketBufferSize = 1744
 --- a/internal/utils/connstats.go
 +++ b/internal/utils/connstats.go
-@@ -7,0 +8,9 @@
+@@ -7,0 +8,10 @@
 +	BraidPathOrderedEnd atomic.Int64
 +	BraidPathSiteEnd atomic.Int64
++	BraidPathDelivery atomic.Pointer[SiteDelivery]
 +	BraidPathReturnUS atomic.Uint64
 +	BraidPathShortOpening atomic.Bool
 +	BraidPathSessions atomic.Int32
@@ -185,8 +186,11 @@
 @@ -278 +290 @@
 -	return slowStartLimited || availableBytes <= maxBurstPackets*c.maxDatagramSize
 +	return slowStartLimited || availableBytes <= maxBurstPackets*c.maxDatagramSize || c.batchLimited(availableBytes)
-@@ -292 +304,7 @@
+@@ -292 +304,10 @@
 -	if c.inSlowStart() {
++	if c.bulk.sitePace != 0 && c.connStats.BraidPathSessions.Load() == 0 && c.siteTransfer(monotime.Now()) && !c.inRecovery() {
++		return min(c.bulk.sitePace, c.bandwidthEstimate()*5/4)
++	}
 +	if c.bulk.limit != 0 && c.bulkActive(monotime.Now()) {
 +		return min(c.bulk.limit, c.bandwidthEstimate()*5/4)
 +	}
