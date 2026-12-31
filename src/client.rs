@@ -577,7 +577,9 @@ impl Link {
         Ok((self.dial.open(host, &r.name, &r.uplink).await?, Some(conn)))
     }
 
-    async fn route(&self, r: &Route, selection: Selection) -> Result<()> {
+    // An attached route ends with a diagnostic for status. Only errors
+    // before attachment count as failed admissions for the retry timer.
+    async fn route(&self, r: &Route, selection: Selection) -> Result<&'static str> {
         use crate::path::link::Link as Transport;
         let route = r.route_id();
         let (opening, lease) = self.connect(r, selection).await?;
@@ -746,18 +748,18 @@ impl Link {
                         // A dead path cannot acknowledge a WebTransport close
                         // capsule. Unblock the readers and retire its group now.
                         quinn::Connection::close(conn, 0u32.into(), b"path silent");
-                        bail!("path silent");
+                        return Ok("path silent");
                     } else {
                         let _ = conn.send_datagram(bytes::Bytes::from_static(&[0]));
                     }
                 }
             }
         }
-        Ok(())
+        Ok("disconnected")
     }
 
     async fn maintain(self: Arc<Self>) {
-        let mut tasks = HashMap::<Route, JoinHandle<Result<()>>>::new();
+        let mut tasks = HashMap::<Route, JoinHandle<Result<&'static str>>>::new();
         let mut retry = HashMap::<Route, (Instant, Duration)>::new();
         let mut interactive = self.game;
         loop {
@@ -820,9 +822,9 @@ impl Link {
                 .collect();
             for r in retired {
                 let result = tasks.remove(&r).unwrap().await;
-                let reconnect = self.setup.webtransport() && matches!(&result, Ok(Ok(())));
+                let reconnect = self.setup.webtransport() && matches!(&result, Ok(Ok(_)));
                 let message = match result {
-                    Ok(Ok(())) => "disconnected".into(),
+                    Ok(Ok(reason)) => reason.into(),
                     Ok(Err(e)) => e.to_string(),
                     Err(e) => e.to_string(),
                 };
@@ -842,9 +844,9 @@ impl Link {
                 } else {
                     now
                 };
-                // The route poll has already noticed the end of a live
-                // WebTransport session. Redial in this pass. Back off
-                // after failed admissions and closely spaced reconnects.
+                // A silent, authenticated path already waited for probes.
+                // Redial it like a closed WebTransport session in this pass.
+                // Failed admissions and closely spaced restarts still wait.
                 let next = if reconnect && previous.is_none() {
                     retry
                         .get(&r)

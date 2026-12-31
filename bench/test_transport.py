@@ -325,6 +325,34 @@ class Transport(unittest.TestCase):
                 self.fail("no same-route UDP direction samples")
         until(lambda: measured() == 0)
 
+    def test_silent_webtransport_path_rejoins_the_same_tcp_stream(self):
+        lab = self.lab
+        lab.single(webtransport=True)
+        route = Shaper(lab, lab.entry, SimpleNamespace(
+            delay_ms=4, mbps=50, queue_ms=24, loss=0
+        ), 9)
+        lab.client([lab.entry, route.port], extra=["--webtransport", "--paths", "2"])
+        lab.ready(2)
+
+        def tcp_link():
+            return next(link for link in lab.state()["links"] if link["traffic"] == "tcp")
+
+        with tcp(lab.fixed) as stream:
+            self.exchange(stream, 256 * 1024)
+            for lane in route.channels:
+                lane.enabled = False
+            until(lambda: "path silent" in tcp_link()["errors"].values())
+            self.assertEqual(len(tcp_link()["session"]["paths"]), 1)
+            self.exchange(stream, 8193)
+            for lane in route.channels:
+                lane.enabled = True
+            lab.ready(2)
+            self.assertFalse(tcp_link()["errors"])
+            self.exchange(stream, (1 << 20) + 31)
+            stream.shutdown(socket.SHUT_WR)
+            self.assertEqual(exact(stream, 3), b"END")
+            self.assertEqual(stream.recv(1), b"")
+
     def test_webtransport_ticket_accept_and_restart(self):
         lab = self.lab
         lab.single(webtransport=True)

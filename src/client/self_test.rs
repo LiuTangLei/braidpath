@@ -117,8 +117,8 @@ pub(crate) async fn run(tls: Option<WebTransportTls>) -> Result<()> {
     tokio::select! {
         result = check => return result,
         result = server::serve(listener, services, token, None, Some(NAME.into()), cli::Stats::default()) => result.context("local exit")?,
-        result = tcp.route(&route, Selection::Single) => result.context("opening TCP path")?,
-        result = udp.route(&route, Selection::Single) => result.context("opening UDP path")?,
+        result = tcp.route(&route, Selection::Single) => bail!("TCP path stopped during self-test ({})", result.context("opening TCP path")?),
+        result = udp.route(&route, Selection::Single) => bail!("UDP path stopped during self-test ({})", result.context("opening UDP path")?),
         result = accept(tcp_entry, tcp.clone(), None, Arc::new(Semaphore::new(1))) => result.context("TCP listener")?,
         result = fixed_udp(udp_entry, udp.clone()) => result.context("UDP listener")?,
     }
