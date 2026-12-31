@@ -670,8 +670,10 @@ impl Window {
     // The native pacer sends up to ten datagrams together. Distinguish
     // that serialization time from a persistent queue only while a bulk
     // stream is filling the flight on its own.
-    fn native_batch(&self, now: Instant, backlog: u64) -> bool {
-        self.min_rtt > crate::net::ACK_DELAY
+    fn native_batch(&self, now: Instant, backlog: u64, delayed_return: bool) -> bool {
+        // Within one ACK interval, require a fresh measurement on
+        // the same connection before allowing a full pacer batch.
+        (self.min_rtt > crate::net::ACK_DELAY || delayed_return)
             && self.min_rtt <= crate::path::MEASURE_INTERVAL
             && self.busy_stream(now, backlog)
     }
@@ -1243,7 +1245,7 @@ impl Window {
                 if self.cwnd < 40 * self.mtu
                     && queue < threshold
                     && raw <= self.min_rtt.saturating_add(Duration::from_millis(1))
-                    && self.native_batch(now, self.cwnd)
+                    && self.native_batch(now, self.cwnd, false)
                 {
                     bytes / 2
                 } else {
@@ -1712,7 +1714,8 @@ impl Window {
         let mut queue =
             mean_delay + blend * filter * (1. - pressure) * (low_delay - mean_delay) - batch;
         self.standing = Duration::from_secs_f64(queue);
-        queue -= self.return_allowance(now, queue, narrow);
+        let reverse = self.return_allowance(now, queue, narrow);
+        queue -= reverse;
         let rtt = base + queue;
         // The QUIC pacer can release a train of ten packets at once. At
         // modest rates its serialization delay is visible even on an empty
@@ -1826,8 +1829,10 @@ impl Window {
         {
             self.delivered_rate = (previous_rate * 0.98).max(rate);
         }
-        let full_batch =
-            active && stable && bulk >= 8 * self.mtu && self.native_batch(now, self.cwnd / 2);
+        let full_batch = active
+            && stable
+            && bulk >= 8 * self.mtu
+            && self.native_batch(now, self.cwnd / 2, reverse > 0.);
         let serialization = if full_batch {
             (10. * mtu / self.delivered_rate + 0.0005)
                 .min(base * 0.28)
@@ -4963,6 +4968,24 @@ mod tests {
         let mut congested = w.clone();
         congested.lost = w.mtu;
         assert_eq!(round(congested.clone(), busy), round(congested, 0));
+
+        // A 64 KiB flight on a 6 ms link can contain a full pacer
+        // train in addition to the measured return queue.
+        let mut small = w.clone();
+        small.min_rtt = Duration::from_millis(6);
+        small.base = small.min_rtt;
+        small.mean = Duration::from_micros(8400);
+        small.round_min = small.mean;
+        small.latest = small.mean;
+        small.cwnd = 48 * small.mtu;
+        small.acked = small.cwnd;
+        small.peak = small.cwnd;
+        small.delivered_rate = small.cwnd as f64 / small.mean.as_secs_f64();
+        small.train.rate = small.delivered_rate;
+        small.return_floor = Some((t, 900));
+        assert!(round(small.clone(), 0) < small.cwnd);
+        assert!(round(small.clone(), busy) >= small.cwnd);
+
         *service.realtime.lock() = Some(t);
         assert_eq!(round(w.clone(), busy), round(w, 0));
     }
