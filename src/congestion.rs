@@ -673,7 +673,11 @@ impl Window {
     fn native_batch(&self, now: Instant, backlog: u64) -> bool {
         self.min_rtt > crate::net::ACK_DELAY
             && self.min_rtt <= crate::path::MEASURE_INTERVAL
-            && self.lost + self.loss_missing == 0
+            && self.busy_stream(now, backlog)
+    }
+
+    fn busy_stream(&self, now: Instant, backlog: u64) -> bool {
+        self.lost + self.loss_missing == 0
             && self.loss_fraction < 0.01
             && !self.datagrams.load(Relaxed)
             && self
@@ -1536,13 +1540,13 @@ impl Window {
 
     // The quickest receipt in each round compares two session clocks.
     // Subtract the recent floor to cancel their unknown offset. Ignore
-    // missing samples and the first millisecond of dispatch jitter.
+    // missing samples and leave headroom for dispatch jitter.
     fn return_allowance(&mut self, now: Instant, queue: f64, narrow: bool) -> f64 {
         let Some(f) = self.feedback.get() else {
             return 0.;
         };
         let ordered = f.ordered_payload.is_some();
-        let short = f.queue_packets > 0 && self.min_rtt <= crate::path::SHORT_RTT;
+        let short = self.min_rtt <= crate::path::SHORT_RTT;
         if self.min_rtt <= crate::path::VERY_SHORT_RTT
             || (!short
                 && !ordered
@@ -1554,9 +1558,16 @@ impl Window {
         if offset == i64::MAX {
             return 0.;
         }
+        let stream = !ordered && f.queue_packets == 0;
+        const DISPATCH_US: i64 = 500;
         let floor = self.return_floor.get_or_insert((now, offset));
         if offset < floor.1 || now.saturating_duration_since(floor.0) > Duration::from_secs(4) {
             *floor = (now, offset);
+        } else if stream && offset.saturating_sub(floor.1) <= DISPATCH_US {
+            // A prompt mark confirms this baseline to within the jitter
+            // we discard below. Do not replace it mid-transfer with a
+            // queued sample. A sustained change still expires it.
+            floor.0 = now;
         }
         // Only the increase above the fastest return is a delay sample.
         // Keep at least part of the queue and react to all loss signals.
@@ -1564,6 +1575,22 @@ impl Window {
             return 0.;
         }
         let reverse = offset.saturating_sub(floor.1) as f64 * 1e-6;
+        if stream {
+            // Measure the return trip on this connection. A stream report
+            // can travel on a different path, so only use direction marks.
+            let base = self.min_rtt.as_secs_f64();
+            if queue < base / 2.
+                && self.delivered_rate > SHARED_QUEUE_RATE
+                && f.download_rate.load(Relaxed) as f64 > SHARED_QUEUE_RATE
+                && self.acked - self.small_acked >= (16 * self.mtu).max(self.cwnd / 2)
+                && self.busy_stream(now, self.cwnd / 2)
+            {
+                return (reverse - DISPATCH_US as f64 * 1e-6)
+                    .clamp(0., base / 3.)
+                    .min(queue * 0.75);
+            }
+            return 0.;
+        }
         if ordered || short {
             // A full download can hold an entire flight of upload ACKs.
             // Ordered UDP already has its own connection and delivery clock.
@@ -4870,6 +4897,76 @@ mod tests {
         w.startup_ack(t + w.base, w.cwnd);
         assert!(w.cwnd < first + 1000);
     }
+    #[test]
+    fn prompt_marks_refresh_the_clock_floor_but_queued_marks_expire() {
+        let t = Instant::now();
+        let mut w = Window::new(t, 1400);
+        w.min_rtt = Duration::from_millis(7);
+        let f = Feedback::default();
+        let offset = f.return_offset_us.clone();
+        assert!(w.feedback.set(f).is_ok());
+        for (sec, sample, expected) in [
+            (0, -10000, -10000),
+            (3, -9950, -10000),
+            (5, -8000, -10000),
+            (8, -7500, -7500),
+        ] {
+            offset.store(sample, Relaxed);
+            w.return_allowance(t + Duration::from_secs(sec), 0.002, false);
+            assert_eq!(w.return_floor.unwrap().1, expected);
+        }
+    }
+
+    #[test]
+    fn a_bulk_upload_can_delay_the_servers_download_acks() {
+        let t = Instant::now();
+        let mut w = Window::new(t, 1400);
+        w.base = Duration::from_millis(8);
+        w.min_rtt = w.base;
+        w.mean = Duration::from_millis(10);
+        w.round_min = w.mean;
+        w.latest = w.mean;
+        w.startup = false;
+        w.cwnd = 128 * w.mtu;
+        w.acked = w.cwnd;
+        w.peak = w.cwnd;
+        w.delivered_rate = w.cwnd as f64 / w.mean.as_secs_f64();
+        w.train.observations = 4;
+        w.train.rate = w.delivered_rate;
+        let f = Feedback::default();
+        f.pending.store(w.cwnd, Relaxed);
+        assert!(w.feedback.set(f).is_ok());
+        let service = Arc::new(Service::default());
+        assert!(w.service.set(service.clone()).is_ok());
+        w.return_floor = Some((t, 300));
+        let round = |mut path: Window, incoming| {
+            path.feedback
+                .get()
+                .unwrap()
+                .return_offset_us
+                .store(2300, Relaxed);
+            path.feedback
+                .get()
+                .unwrap()
+                .download_rate
+                .store(incoming, Relaxed);
+            path.finish_round(t + path.mean);
+            path.cwnd
+        };
+        let busy = 18_000_000;
+        let single = round(w.clone(), 0);
+        assert!(round(w.clone(), busy) > single);
+        assert_eq!(round(w.clone(), 1_000_000), single);
+        let mut unmeasured = w.clone();
+        unmeasured.return_floor = None;
+        assert_eq!(round(unmeasured, busy), single);
+        let mut congested = w.clone();
+        congested.lost = w.mtu;
+        assert_eq!(round(congested.clone(), busy), round(congested, 0));
+        *service.realtime.lock() = Some(t);
+        assert_eq!(round(w.clone(), busy), round(w, 0));
+    }
+
     #[test]
     fn native_batch_slack_requires_a_busy_stream_and_no_shared_traffic() {
         let t = Instant::now();

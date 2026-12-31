@@ -424,7 +424,11 @@ impl Ledger {
                 }
                 // A WebTransport UDP stripe is usually just one packet.
                 // Use the same receipt clock without enabling bulk grants.
-                if bulk || (r.path.queue_packets == 0 && r.path.conn.webtransport_client()) {
+                if bulk
+                    || (self.ordered_udp
+                        && r.path.queue_packets == 0
+                        && r.path.conn.webtransport_client())
+                {
                     r.path
                         .return_offset_us
                         .fetch_min(received - report.tick_us as i64, Relaxed);

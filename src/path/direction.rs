@@ -114,8 +114,8 @@ impl Inbound {
     }
 }
 
-// A receiver sends a bounded train of timestamps as real unidirectional
-// streams arrive. Do not wait for a reply, or block delivery on a probe.
+// Send timestamps as unidirectional streams arrive. Stop after the
+// opening train unless a short path carries bulk data both ways.
 #[derive(Default)]
 pub struct Marks {
     next_us: u64,
@@ -123,18 +123,39 @@ pub struct Marks {
 }
 impl Marks {
     pub fn send(&mut self, path: &Path, started: Instant) {
-        if self.count >= 12 {
+        if self.count >= 12 && path.queue_packets != 0 {
             return;
         }
         let now = started.elapsed().as_micros() as u64;
-        if now < self.next_us || !path.udp_room(9, true) {
+        if now < self.next_us {
+            return;
+        }
+        // A loaded RTT overstates the interval between successive ACK
+        // rounds as queues drain. Keep sampling the quickest return in
+        // each round while both sides still carry bulk stream data.
+        let gap = if self.count < 12 {
+            (path.estimate.read().rtt.as_micros() as u64 / 2).max(8000)
+        } else {
+            if path.flight.load(Relaxed) < (wire::BLOCK / 2) as u64
+                || path.download_rate.load(Relaxed) <= startup::MAX_RATE
+            {
+                return;
+            }
+            let base = path.conn.min_rtt();
+            if base <= VERY_SHORT_RTT || base > SHORT_RTT {
+                self.next_us = now + 8000;
+                return;
+            }
+            (base.as_micros() as u64 / 2).max(4000)
+        };
+        self.next_us = now + gap;
+        if !path.udp_room(9, true) {
             return;
         }
         let mut data = [MARK; 9];
         data[1..].copy_from_slice(&now.to_be_bytes());
         let _ = path.conn.send_datagram(Bytes::copy_from_slice(&data));
-        self.next_us = now + (path.estimate.read().rtt.as_micros() as u64 / 2).max(8000);
-        self.count += 1;
+        self.count = self.count.saturating_add(1);
     }
 }
 
@@ -215,7 +236,7 @@ impl Path {
             let threshold = (self.estimate.read().rtt.as_micros() as i64 / 14).clamp(3000, 7000);
             // A prompt path marker can establish the clock offset before
             // the first stream receipt waits behind a download.
-            if self.conn.webtransport_client() {
+            if self.conn.quinn().is_some() {
                 self.return_offset_us
                     .fetch_min(now as i64 - remote, Relaxed);
             }

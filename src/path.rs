@@ -1155,6 +1155,13 @@ impl Path {
                 }
                 let rate = (bulk.unwrap_or_default() as f64 / interval_secs) as u64;
                 self.record_download(paths, stripe || bulk.is_some(), rate);
+            } else {
+                // Count the reverse stream on this connection only.
+                // The next quiet sample clears the observation.
+                self.download_rate.store(
+                    (bulk.unwrap_or_default() as f64 / interval_secs) as u64,
+                    Relaxed,
+                );
             }
             self.report(&mut meter, wire_bytes, now.duration_since(time), paths);
             if let Some(rx) = bulk {
