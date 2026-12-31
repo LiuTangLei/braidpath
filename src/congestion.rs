@@ -258,6 +258,7 @@ pub fn snapshot(controller: Box<dyn Controller>) -> Option<serde_json::Value> {
         "wire_rate":w.socket_rate*8,
         "return_recovered": w.reverse_drain.get().is_some(),
         "recovery_probes": w.recovery_probes,
+        "restart_bytes": w.restart_bytes,
         "startup_retested": w.discovery == Discovery::Retested,
         "mtu": w.mtu,
         "warm_bytes": w.warm_bytes,
@@ -493,6 +494,7 @@ struct Window {
     last_probe: Instant,
     probe_acked: u64,
     recovery_probes: u64,
+    restart_bytes: u64,
     clear_rounds: u8,
     calibration_released: bool,
     return_floor: Option<(Instant, i64)>,
@@ -544,6 +546,7 @@ impl Window {
             last_probe: now,
             probe_acked: 0,
             recovery_probes: 0,
+            restart_bytes: 0,
             clear_rounds: 0,
             calibration_released: false,
             return_floor: None,
@@ -813,6 +816,30 @@ impl Window {
             return;
         }
         let flight = (in_flight + bytes).max(self.peak);
+        // A reduced flight can fit in one delayed ACK. The smoothed
+        // RTT can still reflect the outage. Check the fresh batch and
+        // restore at most the initial window on actual delivery.
+        if self.discovery == Discovery::Revoked
+            && self.cwnd < self.initial_window()
+            && bytes >= 2 * self.mtu
+            && flight * 2 >= self.cwnd
+            && self.lost + self.loss_missing == 0
+            && self.loss_fraction < 0.01
+            && self.min_rtt > crate::net::ACK_DELAY
+            && self.min_rtt != Duration::MAX
+            && raw <= now.saturating_duration_since(self.last_cut)
+            && raw <= self.min_rtt + 2 * crate::net::ACK_DELAY
+            && !self.datagrams.load(Relaxed)
+            && self
+                .feedback
+                .get()
+                .is_some_and(|f| f.pending.load(Relaxed) >= 8192)
+        {
+            let refill = bytes.min(self.initial_window() - self.cwnd);
+            self.restart_bytes += refill;
+            self.cwnd += refill;
+            return;
+        }
         // After a delayed handshake the pacer itself can prevent the
         // first application flight from filling. A prompt data ACK may
         // still replenish the opening window, up to a single record.
@@ -3051,6 +3078,49 @@ mod tests {
         assert!(run(aged, 0, 0) < bound);
         pending.store(0, Relaxed);
         assert!(run(w, 0, 0) < bound);
+    }
+
+    #[test]
+    fn a_persistent_cut_can_refill_the_initial_window_on_fresh_bulk_acks() {
+        let now = Instant::now();
+        let base = Duration::from_millis(108);
+        for queue_packets in [0, 256] {
+            let mut w = Window::new(now, 1400);
+            w.base = base;
+            w.min_rtt = base;
+            w.latest = base + Duration::from_millis(27);
+            w.on_congestion_event(now, now, true, 64_000);
+            let pending = Arc::new(AtomicU64::new(64 << 10));
+            assert!(
+                w.feedback
+                    .set(Feedback {
+                        queue_packets,
+                        pending: pending.clone(),
+                        ..Feedback::default()
+                    })
+                    .is_ok()
+            );
+            let sample = |mut x: Window, extra| {
+                x.ack_min = base + Duration::from_millis(extra);
+                x.batch = 3 * x.mtu;
+                x.startup_ack(now + 2 * base, 2 * x.mtu);
+                x.cwnd
+            };
+            let full = w.cwnd + 3 * w.mtu;
+            assert_eq!(sample(w.clone(), 12), full);
+            assert!(sample(w.clone(), 24) < full);
+            let mut partial = w.clone();
+            partial.cwnd = partial.initial_window() - partial.mtu;
+            assert_eq!(sample(partial, 12), w.initial_window());
+            let mut stale = w.clone();
+            stale.last_cut = now + base;
+            assert!(sample(stale, 12) < full);
+            let mut lossy = w.clone();
+            lossy.lost = w.mtu;
+            assert!(sample(lossy, 12) < full);
+            pending.store(0, Relaxed);
+            assert!(sample(w, 12) < full);
+        }
     }
 
     #[test]
