@@ -2795,3 +2795,53 @@ func TestSharedSiteBoundsTunnelRefillOnlyWhileQueued(t *testing.T) {
 		t.Fatal("stale website activity")
 	}
 }
+
+func TestOrderedRefillNeedsClearACKsAfterLoss(t *testing.T) {
+	const mtu = 1200
+	const base = 32 * time.Millisecond
+	for _, test := range []string{"active", "idle", "bulk", "queue", "ecn", "many", "expired", "full"} {
+		var r utils.RTTStats
+		var stats utils.ConnectionStats
+		r.UpdateRTT(base, 0)
+		stats.BraidPathSessions.Store(1)
+		stats.BraidPathOrderedEnd.Store(int64(monotime.Now().Add(time.Second)))
+		c := NewRenoSender(&r, &stats, mtu, nil)
+		c.congestionWindow = 20 * mtu
+		c.largestSentPacketNumber = 32
+		c.OnPacketLost(25)
+		if c.congestionWindow != 14*mtu {
+			t.Fatal("ordered write changed loss response")
+		}
+		c.OnPacketAcked(29, c.congestionWindow)
+		if c.acksPerIncrement() == 3 || c.congestionWindow != 14*mtu {
+			t.Fatal("premature refill during recovery")
+		}
+		switch test {
+		case "idle":
+			stats.BraidPathOrderedEnd.Store(0)
+		case "bulk":
+			c.congestionWindow = 32 * mtu
+			c.undoState.congestionWindow = 44 * mtu
+		case "queue":
+			r.UpdateRTT(base+6*time.Millisecond, 0)
+		case "ecn":
+			c.OnCongestionEvent(26)
+		case "many":
+			for pn := protocol.PacketNumber(26); pn <= 28; pn++ {
+				c.OnPacketLost(pn)
+			}
+		case "expired":
+			c.lossEnd = monotime.Now().Add(-time.Second)
+		case "full":
+			c.congestionWindow = c.undoState.congestionWindow
+		}
+		before := c.congestionWindow
+		c.largestSentPacketNumber = 48
+		for pn := protocol.PacketNumber(33); pn <= 35; pn++ {
+			c.OnPacketAcked(pn, before)
+		}
+		if (c.congestionWindow == before+mtu) != (test == "active") {
+			t.Fatalf("%s: window %d to %d", test, before, c.congestionWindow)
+		}
+	}
+}

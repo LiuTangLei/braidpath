@@ -488,3 +488,26 @@ func TestBraidPathGSOTurn(t *testing.T) {
 		t.Fatal("last session did not restore the ordinary send turn")
 	}
 }
+
+func TestOnlyAdmittedSmallOrderedWritesMarkFlight(t *testing.T) {
+	c := testBulkServer(t)
+	c.rttStats.UpdateRTT(30*time.Millisecond, 0)
+	begin := c.NewBraidPathWriter()
+	begin(3, false, false, true)
+	if c.connStats.BraidPathOrderedEnd.Load() != 0 {
+		t.Fatal("marked before admission")
+	}
+	c.changeBraidPathSessions(1)
+	begin(3, false, false, false)
+	if c.connStats.BraidPathOrderedEnd.Load() != 0 {
+		t.Fatal("regular write marked an ordered flight")
+	}
+	begin(3, false, false, true)
+	if c.connStats.BraidPathOrderedEnd.Load() == 0 || c.connStats.BraidPathPaceEnd.Load() != 0 {
+		t.Fatal("ordered and bulk activity not distinguished")
+	}
+	c.changeBraidPathSessions(-1)
+	if c.connStats.BraidPathOrderedEnd.Load() != 0 {
+		t.Fatal("mark survived end of session")
+	}
+}

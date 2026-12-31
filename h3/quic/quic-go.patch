@@ -82,7 +82,8 @@
 +const MaxPacketBufferSize = 1744
 --- a/internal/utils/connstats.go
 +++ b/internal/utils/connstats.go
-@@ -7,0 +8,8 @@
+@@ -7,0 +8,9 @@
++	BraidPathOrderedEnd atomic.Int64
 +	BraidPathSiteEnd atomic.Int64
 +	BraidPathReturnUS atomic.Uint64
 +	BraidPathShortOpening atomic.Bool

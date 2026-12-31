@@ -489,7 +489,7 @@ func (c *renoSender) clearRefill(base time.Duration) bool {
 // queue stops accelerated growth. Recovery still holds the window.
 func (c *renoSender) acksPerIncrement() uint64 {
 	packets := uint64(c.congestionWindow / c.maxDatagramSize)
-	if packets < 12 || c.connStats.BraidPathSessions.Load() == 0 {
+	if packets < 6 || c.connStats.BraidPathSessions.Load() == 0 {
 		return packets
 	}
 	base := c.rttStats.MinRTT()
@@ -497,9 +497,22 @@ func (c *renoSender) acksPerIncrement() uint64 {
 		return packets
 	}
 	delay := max(c.rttStats.LatestRTT(), c.rttStats.SmoothedRTT()) - base
+	// Recover only a recently lost, small ordered flight. Require
+	// actual ACKs, the end of recovery and a shallow queue. Neither
+	// a new application write nor an ECN mark authorizes a refill.
+	now := monotime.Now()
+	if packets < 32 && mediumRTT(base) && now < c.lossEnd &&
+		now < monotime.Time(c.connStats.BraidPathOrderedEnd.Load()) && !c.inRecovery() &&
+		c.undoState.IsActive() && c.undoState.numCongestionEvents <= 3 &&
+		c.congestionWindow < c.undoState.congestionWindow &&
+		delay <= min(base/6, 5*time.Millisecond) {
+		return 3
+	}
+	if packets < 12 {
+		return packets
+	}
 	// A busy upload can delay return ACKs. Discount at most a quarter
 	// of the minimum RTT, only away from an ongoing website transfer.
-	now := monotime.Now()
 	if base > 8*time.Millisecond && base <= 16*time.Millisecond &&
 		now >= monotime.Time(c.connStats.BraidPathSiteEnd.Load()) {
 		delay -= min(c.returnDelay(), base/4)
@@ -1532,7 +1545,7 @@ func (c *renoSender) OnPacketLost(pn protocol.PacketNumber) {
 		factor = 0.85
 	}
 	c.lossEnd = 0
-	if c.bulkActive(now) {
+	if c.bulkActive(now) || now < monotime.Time(c.connStats.BraidPathOrderedEnd.Load()) {
 		// Do not retain a loss hint beyond 800 ms on a long path.
 		c.lossEnd = now.Add(16 * min(base, 50*time.Millisecond))
 	}

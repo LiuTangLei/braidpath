@@ -26,6 +26,9 @@ func (c *Conn) NewBraidPathWriter() func(StreamID, bool, bool, bool) func() {
 			// Coalescing changes the record size, not its delivery order.
 			// Finish small records at the same priority without starting the bulk pacer.
 			if ordered && c.connStats.BraidPathSessions.Load() > 0 {
+				if base := c.rttStats.MinRTT(); base > 16*time.Millisecond && base <= 50*time.Millisecond {
+					c.connStats.BraidPathOrderedEnd.Store(int64(monotime.Now().Add(2 * base)))
+				}
 				c.setBraidPathPriority(id, defaultUrgency)
 			}
 			return nil
@@ -182,6 +185,7 @@ func (c *Conn) changeBraidPathSessions(delta int32) {
 	defer m.mutex.Unlock()
 	n := c.connStats.BraidPathSessions.Add(delta)
 	if n == 0 {
+		c.connStats.BraidPathOrderedEnd.Store(0)
 		c.connStats.BraidPathShortOpening.Store(false)
 		c.connStats.BraidPathBulkEnd.Store(0)
 		c.connStats.BraidPathPaceEnd.Store(0)
