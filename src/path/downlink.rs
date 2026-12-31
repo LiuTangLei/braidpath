@@ -304,6 +304,19 @@ impl ReceiveWindow {
                 net::OPENING_WINDOW
             };
             next = next.max(((2. * recent) as u32).min(budget));
+        } else if base > VERY_SHORT_RTT
+            && base <= net::ACK_DELAY
+            && blocked
+            && !narrow
+            && !self.opening()
+            && queue <= base / 6
+            && self.current != 0
+            && flight >= f64::from(self.current) * 0.6
+        {
+            // When another transfer leaves, MAX_DATA can limit a busy
+            // sender for every round between samples. Cover one more
+            // flight at the current rate, never at an old peak.
+            next = next.max(((2. * flight) as u32).min(initial));
         }
         // Withdrawing a full flight at once can leave the peer blocked
         // until the next sample. Retire at most one renewal at a time on
@@ -1179,6 +1192,35 @@ mod tests {
         assert!((960_000..=initial_grant(base)).contains(&renewed));
         assert!(grant(Some(6), false) < renewed);
         assert!(grant(None, true) < renewed);
+    }
+
+    #[test]
+    fn a_busy_short_receiver_reclaims_a_renewal_only_after_the_queue_drains() {
+        let base = Duration::from_millis(6);
+        let grant = |current, queued, upload| {
+            let mut window = ReceiveWindow {
+                current,
+                received: 8 << 20,
+                ..Default::default()
+            };
+            window.sample(feedback(base, queued), 1_500_000, 0.05, upload);
+            window.current
+        };
+        for upload in [false, true] {
+            let free = grant(244_000, Some(1), upload);
+            assert_eq!(free, 360_000, "repeatedly blocked on a free link");
+            assert!(grant(244_000, Some(2), upload) < free);
+            assert!(grant(244_000, None, upload) < free);
+            assert!(grant(420_000, Some(1), upload) < free);
+        }
+        let mut longer = ReceiveWindow {
+            current: 480_000,
+            received: 8 << 20,
+            ..Default::default()
+        };
+        let busy = feedback(2 * base, Some(1));
+        longer.sample(busy, 1_500_000, 0.05, true);
+        assert!(longer.current < 720_000);
     }
 
     #[test]
