@@ -7,6 +7,9 @@ $errors = $null
 [Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors) | Out-Null
 if ($errors.Count) { throw ($errors | Out-String) }
 . $script -Architecture arm64
+$rejected = $false
+try { & $script -SelfTest -PrintTarget } catch { $rejected = $_.Exception.Message -like 'Install options*' }
+if (-not $rejected) { throw 'Self-test accepted outside an installation' }
 if ((Get-BraidPathArchitecture '386') -ne '386') { throw 'architecture override failed' }
 $manifest = ('a' * 64) + '  braidpath-windows-arm64.exe'
 if ((Get-BraidPathChecksum $manifest 'braidpath-windows-arm64.exe') -ne ('a' * 64)) { throw 'checksum parse failed' }
@@ -84,6 +87,7 @@ using System;
 public class InstallerFixture {
     public static int Main(string[] args) {
         if (args.Length == 1 && args[0] == "--version") Console.WriteLine("braidpath 1.1.1");
+        else if (args.Length == 1 && args[0] == "self-test") return 43;
         else if (args.Length == 1 && args[0] == "--exit") return 42;
         else foreach (string arg in args) Console.WriteLine(arg);
         return 0;
@@ -122,6 +126,12 @@ public class InstallerFixture {
     $before = (Get-FileHash (Join-Path $destination 'braidpath.exe')).Hash
     $receiptPath = Join-Path $destination 'installed.json'
     $original = Get-Content -LiteralPath $receiptPath -Raw
+    $savedConfig = (Get-FileHash $configPath).Hash
+    Run-Installer @('-Local', $fixture, '-SelfTest') $false
+    if ((Get-FileHash $configPath).Hash -ne $savedConfig -or (Get-Content -LiteralPath $receiptPath -Raw) -cne $original) {
+        throw 'Self-test failure changed configuration or receipt'
+    }
+    if (Get-ChildItem -LiteralPath $destination -Filter '.braidpath-*.exe') { throw 'Failed self-test left a staged file' }
     $previous = $original | ConvertFrom-Json
     foreach ($value in 'braidpath 0.7.7', 'braidpath 1.0.1') {
         $previous.version = $value

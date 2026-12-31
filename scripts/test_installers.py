@@ -242,6 +242,35 @@ esac
         self.assertIn('1.1.x executable', result.stderr)
         self.assertFalse((self.prefix/'bin/braidpath').exists())
 
+    def test_self_test_runs_before_replacement_and_preserves_the_installation(self):
+        self.run_install('--local', self.binary)
+        files = [self.prefix / p for p in (
+            'bin/braidpath', 'etc/braidpath/args', 'libexec/braidpath-run', 'lib/braidpath/installed',
+        )]
+        before = [p.read_bytes() for p in files]
+        self.binary.write_text(
+            '#!/bin/sh\ncase "$1" in\n'
+            '  --version) echo "braidpath 1.1.3";;\n'
+            '  self-test) echo "fixture self-test"; exit 42;;\n'
+            '  *) exit 1;;\nesac\n'
+        )
+        result = self.run_install('--local', self.binary, '--self-test', success=False)
+        self.assertIn('fixture self-test', result.stdout)
+        self.assertNotIn('Installed braidpath', result.stdout)
+        self.assertEqual([p.read_bytes() for p in files], before)
+        self.assertEqual(list((self.prefix / 'bin').iterdir()), [files[0]])
+        self.binary.write_text(self.binary.read_text().replace('exit 42', 'exit 0'))
+        result = self.run_install('--self-test', '--local', self.binary)
+        self.assertLess(result.stdout.index('fixture self-test'), result.stdout.index('Installed braidpath'))
+        self.assertNotIn('Local test:', result.stdout)
+        self.assertEqual(files[0].read_bytes(), self.binary.read_bytes())
+        self.assertEqual(files[1].read_bytes(), before[1])
+
+    def test_self_test_is_only_an_install_option_for_clients(self):
+        for option in (['--remove'], ['--check'], ['--print-target'], ['--component', 'caddy']):
+            self.run_install('--self-test', *option, '--dry-run', success=False)
+        self.assertFalse(self.prefix.exists())
+
     def test_checksum_failure_preserves_installed_binary(self):
         self.run_install('--local',self.binary)
         before=(self.prefix/'bin/braidpath').read_bytes()

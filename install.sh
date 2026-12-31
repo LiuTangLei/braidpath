@@ -14,6 +14,7 @@ prefix=
 component=braidpath
 service=
 dry_run=0
+self_test=0
 work=
 staged=
 run_stage=
@@ -42,6 +43,7 @@ Usage: sh install.sh [options]
   --prefix DIR          Install into DIR/bin (user default: $HOME/.local/bin)
   --arch ARCH           amd64, arm64, 386, armv7 or armv6
   --service MODE        none (default), auto, systemd, openrc, procd, rc, launchd
+  --self-test           Test braidpath or chromium on loopback before replacement
   --check               Show installed and latest stable version; change nothing
   --remove              Remove installed program/service; retain all config/keys
   --dry-run             Print the plan without downloads or system changes
@@ -69,12 +71,17 @@ while [ "$#" -gt 0 ]; do
             [ "$operation" = install ] || fail 'Choose only one operation'
             operation=${1#--}; shift;;
         --dry-run) dry_run=1; shift;;
+        --self-test) self_test=1; shift;;
         -h|--help) usage; exit 0;;
         *) fail "Unknown option: $1";;
     esac
 done
 [ -z "$version" ] || [ -z "$local_file" ] || fail '--version and --local are mutually exclusive'
 [ -z "$expected_hash" ] || [ -n "$local_file" ] || fail '--sha256 requires --local'
+if [ "$self_test" = 1 ]; then
+    [ "$operation" = install ] || fail '--self-test requires an install or upgrade'
+    [ "$component" != caddy ] || fail '--self-test is available for braidpath and chromium'
+fi
 if [ "$operation" = print-target ]; then
     [ -z "$local_file" ] || fail '--print-target cannot be used with --local'
 elif [ "$operation" != install ]; then
@@ -208,6 +215,7 @@ if [ "$service" != none ]; then
     case "$prefix$config$state$unit" in *[!a-zA-Z0-9_./-]*) fail 'Service paths must use letters, digits, _, ., / or -; use --service none for other paths';; esac
 fi
 if [ "$dry_run" = 1 ]; then
+    if [ "$self_test" = 1 ]; then say 'Test on loopback before installing'; fi
     say "operation=$operation asset=$asset version=${version:-latest} binary=$binary service=$service"
     if [ "$component" = braidpath ]; then say "config=$config/args state=$state"
     elif [ "$component" = caddy ]; then say "example=$config/Caddyfile"
@@ -351,6 +359,10 @@ else
     case "$reported" in 'braidpath 1.1.'[0-9]*) ;; *) fail 'Expected a BraidPath 1.1.x executable';; esac
     [ -z "$version" ] || [ "$reported" = "braidpath ${version#v}" ] || fail 'Binary version does not match release tag'
     binary_version="$program ${reported#braidpath }"
+    if [ "$self_test" = 1 ]; then
+        say "Testing $binary_version on loopback before installation..."
+        "$staged" self-test || fail 'Self-test failed. The installed program and configuration are unchanged.'
+    fi
 fi
 
 quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
@@ -363,7 +375,7 @@ finish_install() {
     say "Installed $binary_version at $binary"
     case "$binary_version" in
         'braidpath-caddy '*|*' 1.1.0') ;;
-        *) say "Local test: $(quote "$binary") self-test";;
+        *) if [ "$self_test" = 0 ]; then say "Local test: $(quote "$binary") self-test"; fi;;
     esac
     if [ "$(command -v "$program" || true)" != "$binary" ]; then
         say "Use in this shell: export PATH=$(quote "$prefix/bin"):\$PATH"

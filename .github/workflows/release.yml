@@ -100,17 +100,17 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           prefix="$RUNNER_TEMP/BraidPath smoke"
-          sh install.sh --prefix "$prefix" --local "dist/${{ matrix.asset }}"
-          "$prefix/bin/braidpath" self-test
+          sh install.sh --prefix "$prefix" --local "dist/${{ matrix.asset }}" --self-test
+          "$prefix/bin/braidpath" --version | python3 scripts/release.py check-version
           sh install.sh --prefix "$prefix" --remove
       - name: Install, test encrypted forwarding and remove on Windows
         if: runner.os == 'Windows'
         shell: powershell
         run: |
           $dir = Join-Path $env:RUNNER_TEMP 'BraidPath smoke'
-          ./install.ps1 -InstallDir $dir -Local 'dist/${{ matrix.asset }}' -AddToPath
-          braidpath.exe self-test
-          if ($LASTEXITCODE -ne 0) { throw 'Self-test failed' }
+          ./install.ps1 -InstallDir $dir -Local 'dist/${{ matrix.asset }}' -AddToPath -SelfTest
+          braidpath.exe --version | python scripts/release.py check-version
+          if ($LASTEXITCODE -ne 0) { throw 'Installed version check failed' }
           ./install.ps1 -InstallDir $dir -Remove
           if ((Test-Path (Join-Path $dir 'braidpath.exe')) -or ($env:Path -split ';' -contains $dir)) { throw 'Incomplete removal' }
       - uses: actions/upload-artifact@v4

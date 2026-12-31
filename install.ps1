@@ -6,10 +6,11 @@ Install or update BraidPath for the current user. No administrator rights requir
 .DESCRIPTION
 Select the native Windows executable, verify the release checksum and install it.
 No startup task or PATH change unless requested. Upgrades keep args.json and keys.
+Use -SelfTest to check encrypted loopback forwarding before replacing the binary.
 .EXAMPLE
 .\install.ps1 -Version v1.1.2 -AddToPath
 .EXAMPLE
-.\install.ps1 -Local .\braidpath-windows-amd64.exe -Sha256 $hash
+.\install.ps1 -Local .\braidpath-windows-amd64.exe -Sha256 $hash -SelfTest
 .EXAMPLE
 .\install.ps1 -Check
 .EXAMPLE
@@ -24,6 +25,7 @@ param(
     [ValidateSet('amd64', 'arm64', '386')][string]$Architecture,
     [switch]$StartupTask,
     [switch]$AddToPath,
+    [switch]$SelfTest,
     [switch]$Check,
     [switch]$Remove,
     [switch]$DryRun,
@@ -122,7 +124,7 @@ function Invoke-BraidPathInstaller {
     if ($Version -and $Local) { throw '-Version and -Local are mutually exclusive' }
     if ($Sha256 -and (-not $Local -or $Sha256 -notmatch '^[a-fA-F0-9]{64}$')) { throw '-Sha256 requires -Local and 64 hexadecimal characters' }
     if (([int][bool]$Check + [int][bool]$Remove + [int][bool]$PrintTarget) -gt 1) { throw 'Choose only one operation' }
-    if (($Check -or $Remove -or $PrintTarget) -and ($Version -or $Local -or $Sha256 -or $StartupTask -or $AddToPath)) { throw 'Install options cannot be used with this operation' }
+    if (($Check -or $Remove -or $PrintTarget) -and ($Version -or $Local -or $Sha256 -or $StartupTask -or $AddToPath -or $SelfTest)) { throw 'Install options cannot be used with this operation' }
     if ($Version) { Assert-BraidPathVersion $Version }
     $arch = Get-BraidPathArchitecture $Architecture
     $asset = "braidpath-windows-$arch.exe"
@@ -138,7 +140,7 @@ function Invoke-BraidPathInstaller {
     $receipt = Join-Path $directory 'installed.json'
     if ($DryRun) {
         $source = if ($Local) { $Local } elseif ($Version) { $Version } else { 'latest' }
-        Write-Output "asset=$asset source=$source install=$directory startupTask=$StartupTask addToPath=$AddToPath remove=$Remove check=$Check"
+        Write-Output "asset=$asset source=$source install=$directory startupTask=$StartupTask addToPath=$AddToPath remove=$Remove check=$Check selfTest=$SelfTest"
         return
     }
     if ($Remove -and -not (Test-Path -LiteralPath $receipt)) { throw "No managed installation in $directory" }
@@ -213,6 +215,11 @@ function Invoke-BraidPathInstaller {
         # Do not silently stop an active user session during an upgrade.
         $running = @(Get-Process -Name braidpath -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $binary })
         if ($running.Count) { throw 'BraidPath is running from this directory. Stop it before upgrading.' }
+        if ($SelfTest) {
+            Write-Output "Testing $reported on loopback before installation..."
+            & $stage self-test
+            if ($LASTEXITCODE -ne 0) { throw 'Self-test failed. The installed program and configuration are unchanged.' }
+        }
         $fresh = -not (Test-Path -LiteralPath $config)
         if ($fresh) {
             $arguments = @('mesh-server', '--dir', (Join-Path $directory 'state\node'), '--id', 'node-1', '--listen', '127.0.0.1:4433', '--advertise', '127.0.0.1:4433', '--relay-ports', '44400-44463', '--proxy')
@@ -253,7 +260,7 @@ function Invoke-BraidPathInstaller {
         }
         Write-Output "Installed $reported ($asset) at $binary"
         $quoted = $directory.Replace("'", "''")
-        if ($reported -ne 'braidpath 1.1.0') { Write-Output "Local test: & '$quoted\braidpath.exe' self-test" }
+        if (-not $SelfTest -and $reported -ne 'braidpath 1.1.0') { Write-Output "Local test: & '$quoted\braidpath.exe' self-test" }
         if ($taskName) { Write-Output 'Startup task registered for the next login.' }
         if ($fresh) {
             Write-Output "Local example: $config (127.0.0.1:4433). No service was started."
