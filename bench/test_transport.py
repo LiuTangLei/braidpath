@@ -349,6 +349,28 @@ class Transport(unittest.TestCase):
                 self.fail("no same-route UDP direction samples")
         until(lambda: measured() == 0)
 
+    def test_paired_webtransport_dials_share_the_initial_race(self):
+        lab = self.lab
+        lab.single(webtransport=True)
+        # H3 settings take longer than the extra dial timer. The primary
+        # and companion already race over two separate sockets per link.
+        route = Shaper(lab, lab.entry, SimpleNamespace(
+            delay_ms=105, mbps=50, queue_ms=24, loss=0
+        ), 10)
+        upstream = route.channels[0]
+        enqueue = upstream.enqueue
+        sockets = set()
+
+        def record(now, packet, to, sock):
+            sockets.add(sock)
+            enqueue(now, packet, to, sock)
+
+        upstream.enqueue = record
+        lab.client([route.port], extra=["--webtransport", "--paths", "2"])
+        state = lab.ready(2)
+        self.assertEqual({link["traffic"] for link in state["links"]}, {"tcp", "udp"})
+        self.assertEqual(len(sockets), 4)
+
     def test_silent_webtransport_path_rejoins_the_same_tcp_stream(self):
         lab = self.lab
         lab.single(webtransport=True)

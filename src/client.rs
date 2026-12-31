@@ -876,8 +876,20 @@ impl Link {
                 // A temporary handshake does not occupy an authenticated
                 // path slot. Bound concurrent dials even when every slot is
                 // filled by a different entrance.
-                let race =
-                    !self.setup.budget.limited && self.setup.paths > 1 && candidates.len() <= 4;
+                // Both new paths to the same WebTransport entrance already
+                // race independent UDP sockets. Don't start two more while
+                // their control streams are still in flight. Keep probing a
+                // lone dial on retry, and qualify game routes separately.
+                let paired = !self.game
+                    && self.setup.webtransport()
+                    && tasks.is_empty()
+                    && retry.is_empty()
+                    && candidates.len() == 2
+                    && candidates[0].route_id() == candidates[1].route_id();
+                let race = !paired
+                    && !self.setup.budget.limited
+                    && self.setup.paths > 1
+                    && candidates.len() <= 4;
                 tasks.retain(|r, t| {
                     if candidates.contains(&r) {
                         true
