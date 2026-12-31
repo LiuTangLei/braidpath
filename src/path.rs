@@ -210,10 +210,12 @@ impl Estimate {
     }
     pub fn no_feedback(&self, rounds: u32) -> bool {
         self.unanswered.is_some_and(|(since, round, _)| {
-            since.elapsed() > Duration::from_millis(100).max(round * rounds)
+            // A receiver-reported gap can use one observation interval.
+            // General loss detection still waits at least two.
+            since.elapsed() > (MEASURE_INTERVAL * rounds.min(2)).max(round * rounds)
         })
     }
-    fn pending(&mut self, since: Instant, delivered: u64) {
+    pub(crate) fn pending(&mut self, since: Instant, delivered: u64) {
         self.unanswered.get_or_insert((since, self.rtt, delivered));
     }
 

@@ -611,14 +611,23 @@ impl Ledger {
             {
                 continue;
             }
-            let gap = !s.game
+            let reported = !s.game
                 && !s.budget.limited
                 && sequence < self.held_to
-                && sequence.saturating_sub(self.through) < 4
                 && age >= rtt
                 && self
                     .gap_since
                     .is_some_and(|at| now.duration_since(at) >= rtt / 2);
+            // Newer data arrived on another leg but this one has not
+            // acknowledged a byte for a full round. Move the missing
+            // flight while the independent primary still has room.
+            let interrupted = reported
+                && !lost
+                && !urgent
+                && !self.ordered_udp
+                && age >= rtt + rtt / 2
+                && e.no_feedback(1);
+            let gap = reported && (interrupted || sequence.saturating_sub(self.through) < 4);
             // A single read can combine several ordered UDP records.
             // A confirmed hole at the delivery cursor can then miss the
             // small-record repair path and hold every later reply. Allow
@@ -692,7 +701,7 @@ impl Ledger {
             // Only speculative gap repair borrows against path loss.
             // Failure recovery and short exchanges must remain live even
             // when the path has stopped reporting outcomes altogether.
-            if gap && !lost && !urgent && !tail && !first.spend_gap_credit(n) {
+            if gap && !lost && !interrupted && !urgent && !tail && !first.spend_gap_credit(n) {
                 continue;
             }
             if gap {
@@ -1154,6 +1163,51 @@ mod tests {
                 let retries = ledger.repair(&s, 0)?;
                 assert_eq!(retries.len(), 1);
                 assert_eq!(retries[0].sequence, 2);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reported_gap_can_switch_a_silent_flight_to_an_independent_route() -> Result<()> {
+        use crate::server::caddy::Ingress;
+
+        for (same_route, resumed, expected) in
+            [(true, false, 0), (false, true, 0), (false, false, 1)]
+        {
+            let s = Session::new([8; 16], false, None, path::Budget::new(None, vec![]));
+            let ingress = Ingress::new("127.0.0.1:443".parse()?, |_| true, None);
+            let open =
+                |route| Path::new(ingress.channel.clone(), 0, "test".into(), route, false, 256);
+            let first = open(0);
+            let second = open(u64::from(!same_route));
+            second.window.store(256 << 10, Relaxed);
+            s.paths.0.write().extend([first.clone(), second.clone()]);
+            let round = Duration::from_millis(200);
+            first.estimate.write().rtt = round;
+            let mut ledger = Ledger::default();
+            let flight = Flight::extra(first.clone(), 16 << 10, &s.capacity);
+            let data = Payload::new(BytesMut::zeroed(16 << 10), 0, 1, 4);
+            let credit = Arc::new(Semaphore::new(1)).try_acquire_owned()?;
+            let original = ledger.insert(&s, 4, flight, data, credit);
+            assert_eq!(original.len(), 1);
+            // The first speculative stripe is already spent on another flow.
+            assert!(first.spend_gap_credit(BLOCK));
+            let now = Instant::now();
+            ledger.records.get_mut(&4).unwrap().issued = now - round * 2;
+            ledger.held_to = 6;
+            ledger.gap_since = Some(now - round);
+            assert!(ledger.repair(&s, 0)?.is_empty());
+            first.estimate.write().pending(now - round - round / 2, 0);
+            assert!(!first.repair_estimate().silent());
+            if resumed {
+                first.received(1, 1024);
+            }
+            let repairs = ledger.repair(&s, 0)?;
+            assert_eq!(repairs.len(), expected);
+            if let Some(repair) = repairs.first() {
+                assert!(Arc::ptr_eq(&repair.flight.path, &second));
+                assert!(ledger.repair(&s, 0)?.is_empty());
             }
         }
         Ok(())
