@@ -83,7 +83,7 @@ try {
 using System;
 public class InstallerFixture {
     public static int Main(string[] args) {
-        if (args.Length == 1 && args[0] == "--version") Console.WriteLine("braidpath 1.1.0");
+        if (args.Length == 1 && args[0] == "--version") Console.WriteLine("braidpath 1.1.1");
         else if (args.Length == 1 && args[0] == "--exit") return 42;
         else foreach (string arg in args) Console.WriteLine(arg);
         return 0;
@@ -104,6 +104,11 @@ public class InstallerFixture {
     Run-Installer @('-Local', $fixture, '-Sha256', (Get-FileHash $fixture).Hash)
     $configPath = Join-Path $destination 'args.json'
     $generated = Get-Content $configPath -Raw | ConvertFrom-Json
+    foreach ($name in '--listen', '--advertise') {
+        $index = [Array]::IndexOf($generated, $name)
+        if ($index -lt 0 -or $generated[$index + 1] -ne '127.0.0.1:4433') { throw "Expected loopback $name" }
+    }
+    if ($generated -notcontains '--proxy') { throw 'No local example service' }
     $portIndex = [Array]::IndexOf($generated, '--relay-ports')
     if ($portIndex -lt 0 -or $generated[$portIndex + 1] -ne '44400-44463') { throw 'Missing bounded relay ports' }
     $arguments = @('echo', '', 'with spaces', 'a"b', 'C:\path with spaces\', 'slash\"quote', '$(Write-Error SHOULD_NOT_EVALUATE)')
@@ -136,7 +141,10 @@ public class InstallerFixture {
         $heldLock.Dispose()
         Remove-Item -LiteralPath (Join-Path $destination 'install.lock')
     }
+    $previous.version = 'braidpath 1.1.0'
+    $previous | ConvertTo-Json | Set-Content -LiteralPath $receiptPath -Encoding UTF8
     Run-Installer @('-Local', $fixture)
+    if ((Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json).version -ne 'braidpath 1.1.1') { throw 'Upgrade did not update receipt' }
     if ((Get-Content $configPath -Raw | ConvertFrom-Json) -join '|' -ne ($arguments -join '|')) { throw 'Upgrade replaced configuration' }
     $state = Join-Path $destination 'state'
     [IO.Directory]::CreateDirectory($state) | Out-Null

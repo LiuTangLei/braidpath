@@ -1,4 +1,6 @@
-# Caddy 与 BraidPath · 1.1.0
+# Caddy 与 BraidPath · 1.1.1
+
+[安装预编译网关和本机试用](../docs/webtransport.md) · [接入已有站点](#给现有站点添加入口)
 
 在已有的 Caddy 站点中启用 `braidpath`，即可让网站与 BraidPath 共用域名、端口和证书。每条客户端路径只在 Caddy 终止一次 QUIC/TLS。Caddy 负责自动 HTTPS、HTTP/1.1、HTTP/2、HTTP/3、反向代理和网站路由。Rust 数据面编译成静态库并链接进 Caddy，在同一进程中处理已认证的 WebTransport 流和数据报。网关只需部署一个 `caddy` 可执行文件。无需另开一个 TLS 端口，也无需把网站私钥配置给 BraidPath。经过代理访问 HTTPS 目标时，浏览器与目标站之间的 TLS 仍由应用维护。
 

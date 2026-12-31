@@ -1,14 +1,54 @@
-# BraidPath 1.1.0
+# BraidPath 1.1.1
+
+[下载](https://github.com/LiuTangLei/braidpath/releases/tag/v1.1.1) · [版本说明](docs/release-1.1.1.md) · [English](README.md) · [运行指南](docs/runtime.md) · [WebTransport](docs/webtransport.md) · [传输设计](docs/architecture.md) · [测试方法](docs/validation.md)
+
+BraidPath 把本地应用的 TCP 和 UDP 流量，通过一条或多条加密路径送往指定出口。支持固定目标转发、本地 SOCKS5 / HTTP CONNECT、多个网卡和多个中继。即使走多条路径，一条应用 TCP 连接也只对应出口的一条目标连接。
+
+## 安装与自检
+
+第一次用，先装普通版。它包含客户端、独立服务端和 Mesh，能直接连接 WebTransport 网关。以下命令在空的下载目录中执行，自动选平台并校验程序，无需编译或管理员权限。新装不注册自启动，也不修改系统代理。升级时请用原安装目录。
+
+**Linux、macOS、FreeBSD**
+
+```sh
+bp="$HOME/.local/braidpath-1.1"
+curl -fsSL https://github.com/LiuTangLei/braidpath/releases/download/v1.1.1/install.sh -o install.sh &&
+  (sha256sum install.sh || shasum -a 256 install.sh || sha256 -q install.sh) 2>/dev/null |
+    grep "^854b6b6191a6bef4882b433183c0c1c8e0589e202c22eb536f25fcab00cb1388" &&
+  sh install.sh --version v1.1.1 --prefix "$bp" &&
+  "$bp/bin/braidpath" self-test
+```
+
+**Windows PowerShell**
+
+```powershell
+$bp = "$env:LOCALAPPDATA\BraidPath-1.1"
+Invoke-WebRequest -UseBasicParsing https://github.com/LiuTangLei/braidpath/releases/download/v1.1.1/install.ps1 -OutFile install.ps1 -ErrorAction Stop
+if ((Get-FileHash .\install.ps1).Hash -ne '246bd0b96c671a26e7f5af825c3a49f08167606f659e9f382618fed14bed114e') { throw 'Check install.ps1' }
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Version v1.1.1 -InstallDir $bp
+if ($LASTEXITCODE -eq 0) { & "$bp\braidpath.exe" self-test }
+```
+
+看到 WebTransport、TCP 和 UDP 三行 `OK` 即表示本机隧道已完成双向收发。自检使用临时凭据和随机回环端口，完成即退出。想试用代理，依次在两个终端执行新装时打印的 `Start` 和 `In another terminal` 命令，再把应用代理设为 `127.0.0.1:11080`。
+
+[核对脚本与离线安装](docs/runtime.md#构建与安装) · [从 1.1.0 升级与卸载](docs/runtime.md#从-110-升级与卸载) · [从 1.0.1 迁移](docs/runtime.md#从-101-迁移与回退)
+
+## 可选组件
+
+Linux amd64、Linux arm64 和 macOS arm64 上，在前面的 Unix 终端里按需选择。第一条安装网关 `braidpath-caddy`，保留系统里的 `caddy`。第二条安装握手版客户端 `braidpath-chromium`。两者可共存，客户端和网关请使用相同版本。
+
+```sh
+sh install.sh --version v1.1.1 --prefix "$bp" --component caddy
+sh install.sh --version v1.1.1 --prefix "$bp" --component chromium
+```
+
+[用本地站点试用 WebTransport](docs/webtransport.md)
 
 [Caddy 模块](h3/README.md)给指定站点增加 WebTransport 入口。Caddy 托管网站并为每条路径完成一次 QUIC/TLS 握手。Go 和 Rust 在同一进程中交接数据，直接复制不超过 4 KiB 的帧，共享更大帧的正文。运行 `make -C h3` 后，网关只需部署一个 `caddy` 可执行文件。构建固定了 Caddy 的实验性 WebTransport 接口版本，另含可单独启用的 NaiveProxy 模块。
 
 [Chrome 握手版](chromium/README.md)使用 Chromium 固定版本的 BoringSSL。运行 `braidpath-chromium client --webtransport` 即可，客户端只需一个可执行文件，无需安装或启动浏览器。Quinn 负责 QUIC 传输，HTTP/3 和 WebTransport 在 Rust 进程内运行。
 
-[1.1.0 版本说明](docs/release-1.1.0.md) · [WebTransport 快速开始](docs/webtransport.md) · [English](README.md) · [运行指南](docs/runtime.md) · [传输设计](docs/architecture.md) · [测试方法](docs/validation.md)
-
-BraidPath 把本地应用的 TCP 和 UDP 流量，通过一条或多条加密路径送往指定出口。支持固定目标转发、本地 SOCKS5 / HTTP CONNECT、多个网卡和多个中继。即使走多条路径，一条应用 TCP 连接也只对应出口的一条目标连接。
-
-[上一版 1.0.1](https://github.com/LiuTangLei/braidpath/releases/tag/v1.0.1) 使用原生 QUIC。短时延 WebTransport 路径上的默认 TCP 模式会按实际收包速率调整下载窗口。小请求可以同时走可靠流和数据报，接收端只交付一次。客户端、网关和 Mesh 成员应使用相同的 1.1 构建。并行运行时分别使用独立的程序目录、状态目录和端口。
+## 传输模式
 
 | 模式 | 适合的业务 | 发送策略 |
 | --- | --- | --- |
@@ -19,28 +59,13 @@ TCP 和 UDP 各自使用独立的 QUIC 连接，仍共享配置的限速。多�
 
 只有一个直达入口时，程序也可利用空余路径名额，为交互请求保留独立队列。多个套接字仍可能经过同一个物理瓶颈。副本和纠错会消耗额外流量。设置 `--paths 1` 可让每个出口的每种模式、每类业务只保留一条连接。
 
-## 快速启动
+## 从源码构建
 
-构建需要 Rust 1.91 或更新版本和对应平台的 C 编译工具链。
+普通版需要 Rust 1.91 或更新版本和对应平台的 C 编译工具链。
 
 ```sh
 cargo build --release --locked
-./target/release/braidpath --version
-```
-
-第一个终端启动本地出口，首次运行会生成集群密钥和客户端凭据。代理默认只允许访问公网单播目标。
-
-```sh
-./target/release/braidpath mesh-server --dir local/node-a --id a \
-  --listen 127.0.0.1:7443 --advertise 127.0.0.1:7443 --proxy
-```
-
-第二个终端启动双模式客户端。普通端口为 1080，游戏端口为 1090，均仅监听本机。需要 UDP 的应用请选择 SOCKS5。
-
-```sh
-./target/release/braidpath proxy-client --connect 127.0.0.1:7443 \
-  --connection-key local/node-a/client-key.json --dir local/client \
-  --exit a --game-exit a --stats-file local/client.json
+./target/release/braidpath self-test
 ```
 
 [运行指南](docs/runtime.md)包含独立服务端、节点加入、选出口、固定转发、限速和状态查询。[测试方法](docs/validation.md)说明如何验证丢包、延迟、有效吞吐和断路恢复。

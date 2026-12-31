@@ -409,14 +409,25 @@ async fn run(
         tls,
         domain.is_some() || mesh.is_some(),
     )?;
+    eprintln!("listening on {}", listener.endpoint.local_addr()?);
+    serve(listener, config, token, mesh, domain, binding.stats).await
+}
+
+pub(super) async fn serve(
+    listener: net::Listener,
+    config: cli::Services,
+    token: String,
+    mesh: Option<Arc<Mesh>>,
+    domain: Option<String>,
+    stats: cli::Stats,
+) -> Result<()> {
     let endpoint = &listener.endpoint;
     let state = Server::new(config, token, mesh);
     let s = state.clone();
-    status::start(&binding.stats, None, Arc::new(move || s.report()))?;
+    status::start(&stats, None, Arc::new(move || s.report()))?;
     if let Some(m) = &state.mesh {
         tokio::spawn(m.clone().maintain());
     }
-    eprintln!("listening on {}", endpoint.local_addr()?);
     let limit = Arc::new(Semaphore::new(256));
     while let Some(incoming) = endpoint.accept().await {
         let Ok(permit) = limit.clone().try_acquire_owned() else {

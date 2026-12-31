@@ -11,16 +11,21 @@ local_file=
 expected_hash=
 architecture=
 prefix=
-service=auto
+component=braidpath
+service=
 dry_run=0
 work=
 staged=
+run_stage=
+created_bin=
 lock=
 fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
 has() { command -v "$1" >/dev/null 2>&1; }
 cleanup() {
     [ -z "$staged" ] || rm -f "$staged"
+    [ -z "$run_stage" ] || rm -f "$run_stage"
+    if [ -n "$created_bin" ]; then rmdir "$created_bin" 2>/dev/null || true; fi
     [ -z "$work" ] || rm -rf "$work"
     [ -z "$lock" ] || rmdir "$lock"
 }
@@ -30,30 +35,34 @@ trap 'exit 143' TERM
 usage() {
     cat <<'HELP'
 Usage: sh install.sh [options]
-  --version vX.Y.Z       Install a specific release (default: latest stable)
-  --local FILE          Install a trusted local executable without downloading
+  --component NAME      braidpath (default), chromium or caddy
+  --version vX.Y.Z      Install a specific release (default: latest stable)
+  --local FILE          Use a trusted local binary or named component .tar.gz
   --sha256 HEX          Expected SHA-256 for --local (downloads always verify)
-  --prefix DIR          Install into DIR/bin (custom prefix defaults to no service)
+  --prefix DIR          Install into DIR/bin (user default: $HOME/.local/bin)
   --arch ARCH           amd64, arm64, 386, armv7 or armv6
-  --service MODE        auto, none, systemd, openrc, procd, rc, launchd
+  --service MODE        none (default), auto, systemd, openrc, procd, rc, launchd
   --check               Show installed and latest stable version; change nothing
   --remove              Remove installed program/service; retain all config/keys
   --dry-run             Print the plan without downloads or system changes
   --print-target        Print the detected release asset name and exit
   -h, --help            Show help
 
-Initial installation creates an example argument file but does not start a server.
-Upgrades preserve configuration and keys. Restart a running service after upgrading.
-Windows: use install.ps1. No automatic package-manager or firewall modifications.
+First install: no startup service unless requested. Run braidpath self-test.
+Re-run with the same prefix and component to upgrade. Config and keys are kept.
+Caddy and Chromium: Linux amd64/arm64 and macOS arm64. No service integration.
+  sh install.sh --component caddy       # installs braidpath-caddy, never caddy
+  sh install.sh --component chromium    # installs braidpath-chromium
+Windows: use install.ps1. No automatic package-manager or firewall changes.
 HELP
 }
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --version|--local|--sha256|--prefix|--arch|--service)
+        --version|--local|--sha256|--prefix|--arch|--service|--component)
             if [ "$#" -lt 2 ] || [ -z "$2" ]; then fail "Missing value for $1"; fi
             case "$1" in
                 --version) version=$2;; --local) local_file=$2;; --sha256) expected_hash=$2;;
-                --prefix) prefix=$2;; --arch) architecture=$2;; --service) service=$2;;
+                --component) component=$2;; --prefix) prefix=$2;; --arch) architecture=$2;; --service) service=$2;;
             esac
             shift 2;;
         --check|--remove|--print-target)
@@ -66,7 +75,9 @@ while [ "$#" -gt 0 ]; do
 done
 [ -z "$version" ] || [ -z "$local_file" ] || fail '--version and --local are mutually exclusive'
 [ -z "$expected_hash" ] || [ -n "$local_file" ] || fail '--sha256 requires --local'
-if [ "$operation" != install ]; then
+if [ "$operation" = print-target ]; then
+    [ -z "$local_file" ] || fail '--print-target cannot be used with --local'
+elif [ "$operation" != install ]; then
     [ -z "$version$local_file$expected_hash" ] || fail 'Install options cannot be used with this operation'
 fi
 validate_version() {
@@ -111,8 +122,36 @@ case "$os/$architecture" in
     linux/amd64|linux/arm64|linux/386|linux/armv7|linux/armv6|darwin/amd64|darwin/arm64|freebsd/amd64) ;;
     *) fail "No supported release asset for $os/$architecture";;
 esac
-asset=braidpath-$os-$architecture
-[ "$operation" != print-target ] || { say "$asset"; exit 0; }
+platform=$os-$architecture
+case "$component" in
+    braidpath) program=braidpath; member=braidpath;;
+    chromium|caddy)
+        case "$platform" in
+            linux-amd64|linux-arm64|darwin-arm64) ;;
+            *) fail "No $component package for $platform. Use --component braidpath or build from source.";;
+        esac
+        case "$service" in ''|none) ;; *) fail "Use --service none with --component $component";; esac
+        program=braidpath-$component
+        member=$program
+        [ "$component" != caddy ] || member=caddy
+        if [ -n "$local_file" ]; then
+            file=${local_file##*/}
+            release=${file#"$program-"}
+            version=v${release%"-$platform.tar.gz"}
+            validate_version "$version"
+            [ "$file" = "$program-${version#v}-$platform.tar.gz" ] || fail "Expected $program-VERSION-$platform.tar.gz"
+        fi;;
+    *) fail "Unknown component: $component. Choose braidpath, chromium or caddy.";;
+esac
+asset_name() {
+    if [ "$component" = braidpath ]; then asset=$program-$platform
+    else release=${version#v}; asset=$program-${release:-VERSION}-$platform.tar.gz
+    fi
+}
+asset_name
+if [ "$operation" = print-target ] && { [ "$component" = braidpath ] || [ -n "$version" ] || [ "$dry_run" = 1 ]; }; then
+    say "$asset"; exit 0
+fi
 custom_prefix=0
 if [ -n "$prefix" ]; then custom_prefix=1
 elif [ "$os" = darwin ] || [ "$(id -u)" != 0 ]; then prefix=$HOME/.local
@@ -121,6 +160,14 @@ fi
 case "$prefix" in /*) ;; *) fail '--prefix must be an absolute path';; esac
 prefix=${prefix%/}
 [ -n "$prefix" ] || fail 'The filesystem root is not an installation prefix'
+binary=$prefix/bin/$program
+metadata=$prefix/lib/$program
+receipt=$metadata/installed
+if [ -z "$service" ]; then
+    service=none
+    # A default upgrade/removal should keep the previously chosen manager.
+    if [ "$component" = braidpath ] && [ -f "$receipt" ]; then service=$(sed -n '2p' "$receipt"); fi
+fi
 if [ "$service" = auto ]; then
     service=none
     if [ "$custom_prefix" = 0 ]; then
@@ -138,16 +185,14 @@ case "$os/$service" in
     */none|linux/systemd|linux/openrc|linux/procd|freebsd/rc|darwin/launchd) ;;
     *) fail "Service manager $service is not supported on $os";;
 esac
-binary=$prefix/bin/braidpath
 wrapper=$prefix/libexec/braidpath-run
-metadata=$prefix/lib/braidpath
 if [ "$service" = launchd ]; then
     config=$HOME/.config/braidpath
     state=$HOME/.local/share/braidpath
     unit=$HOME/Library/LaunchAgents/org.braidpath.plist
 elif [ "$service" = none ]; then
-    config=$prefix/etc/braidpath
-    state=$prefix/var/lib/braidpath
+    config=$prefix/etc/$program
+    state=$prefix/var/lib/$program
     unit=
 else
     config=/etc/braidpath
@@ -163,7 +208,10 @@ if [ "$service" != none ]; then
     case "$prefix$config$state$unit" in *[!a-zA-Z0-9_./-]*) fail 'Service paths must use letters, digits, _, ., / or -; use --service none for other paths';; esac
 fi
 if [ "$dry_run" = 1 ]; then
-    say "operation=$operation asset=$asset version=${version:-latest} binary=$binary service=$service config=$config state=$state"
+    say "operation=$operation asset=$asset version=${version:-latest} binary=$binary service=$service"
+    if [ "$component" = braidpath ]; then say "config=$config/args state=$state"
+    elif [ "$component" = caddy ]; then say "example=$config/Caddyfile"
+    fi
     exit 0
 fi
 fetch() {
@@ -176,14 +224,23 @@ fetch() {
 }
 new_work() { work=$(mktemp -d "${TMPDIR:-/tmp}/braidpath-install.XXXXXX"); }
 latest() {
-    fetch "$API" "$work/release.json" || fail 'Cannot resolve latest release. A published release is required; use --local for a local build.'
+    fetch "$API" "$work/release.json" || fail 'Cannot resolve the latest release. Specify --version vX.Y.Z or use --local FILE.'
     version=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$work/release.json")
     validate_version "$version"
 }
+if [ "$operation" = print-target ]; then
+    new_work; latest; asset_name; say "$asset"; exit 0
+fi
 if [ "$operation" = check ]; then
     new_work; latest
     installed=not-installed
-    [ ! -x "$binary" ] || installed=$("$binary" --version)
+    if [ -x "$binary" ]; then
+        if [ "$component" = caddy ]; then
+            [ -f "$receipt" ] || fail "Unmanaged $binary"
+            installed=$(sed -n '3p' "$receipt")
+        else installed=$("$binary" --version)
+        fi
+    fi
     say "Installed: $installed"
     say "Latest: $version"
     exit 0
@@ -192,27 +249,28 @@ if [ "$service" != none ] && [ "$service" != launchd ]; then
     [ "$(id -u)" = 0 ] || fail 'System service installation requires root; use --service none for a user install'
 fi
 [ "$service" != launchd ] || [ "$(id -u)" != 0 ] || fail 'Run the launchd installer as the login user, without sudo'
+if [ "$operation" = remove ] && [ ! -f "$receipt" ]; then fail "No managed $program installation at $prefix"; fi
 mkdir -p "$metadata"
 mkdir "$metadata/install.lock" 2>/dev/null || fail 'Another installer is running (or a stale install.lock needs inspection)'
 lock=$metadata/install.lock
-if [ -f "$metadata/installed" ]; then
-    [ "$(sed -n '1p' "$metadata/installed")" = 'BraidPath installer v1' ] || fail 'Unrecognized installation receipt'
+if [ -f "$receipt" ]; then
+    [ "$(sed -n '1p' "$receipt")" = 'BraidPath installer v1' ] || fail 'Unrecognized installation receipt'
     if [ "$operation" = install ]; then
-        case "$(sed -n '3p' "$metadata/installed")" in
-            'braidpath 1.1.'[0-9]*) ;;
+        case "$(sed -n '3p' "$receipt")" in
+            "$program 1.1."[0-9]*) ;;
             *) fail 'Cannot upgrade this installation in place. Use a separate --prefix and --service none for BraidPath 1.1.x.' ;;
         esac
     fi
-    previous_service=$(sed -n '2p' "$metadata/installed")
+    previous_service=$(sed -n '2p' "$receipt")
     [ "$previous_service" = "$service" ] || fail "Existing install uses $previous_service; use --service $previous_service"
-elif [ "$operation" = remove ]; then fail "No managed installation at $prefix"
-elif [ -e "$binary" ]; then fail "Refusing to overwrite unmanaged $binary"
+elif [ "$operation" = remove ]; then fail "No managed $program installation at $prefix"
+elif [ -e "$binary" ] || [ -L "$binary" ]; then fail "Refusing to overwrite unmanaged $binary. Choose a different --prefix."
 fi
 if [ -n "$unit" ] && [ -e "$unit" ]; then
     grep -q 'Managed by BraidPath installer' "$unit" || fail "Refusing to replace unmanaged $unit"
     grep -Fq "$wrapper" "$unit" || fail "Another installation owns $unit"
 fi
-if [ -e "$wrapper" ]; then
+if [ "$component" = braidpath ] && [ -e "$wrapper" ]; then
     grep -q 'Managed by BraidPath installer' "$wrapper" || fail "Refusing to replace unmanaged $wrapper"
 fi
 stop_service() {
@@ -226,58 +284,137 @@ stop_service() {
 }
 if [ "$operation" = remove ]; then
     stop_service
-    rm -f "$binary" "$wrapper" "$metadata/installed"
+    rm -f "$binary" "$receipt"
+    [ "$component" != braidpath ] || rm -f "$wrapper"
     [ -z "$unit" ] || rm -f "$unit"
     [ "$service" != systemd ] || systemctl daemon-reload
-    say "Removed BraidPath. Configuration, credentials and state retained: $config ; $state"
+    say "Removed $binary. Configuration, credentials and state were retained."
     exit 0
 fi
+[ "$component" = braidpath ] || has tar || fail 'Install tar to unpack this component'
 new_work
+if [ -z "$local_file" ] && [ -z "$version" ]; then latest; fi
+case "$version" in ''|v1.1.[0-9]*) ;; *) fail 'A BraidPath 1.1.x release is required.';; esac
 if [ -n "$local_file" ]; then
     [ -f "$local_file" ] || fail "Not a file: $local_file"
-    cp "$local_file" "$work/braidpath"
+    cat < "$local_file" > "$work/download"
 else
-    [ -n "$version" ] || latest
-    case "$version" in v1.1.[0-9]*) ;; *) fail 'A BraidPath 1.1.x release is required. Use --local for a source build.';; esac
+    asset_name
     base=$REPO/releases/download/$version
-    fetch "$base/SHA256SUMS" "$work/SHA256SUMS" || fail "Missing release checksums for $version"
+    say "Downloading $asset ($version)..."
+    fetch "$base/SHA256SUMS" "$work/SHA256SUMS" || fail "Cannot download $base/SHA256SUMS. Check the release or use --local FILE."
     expected_hash=$(awk -v name="$asset" '$2 == name {print $1}' "$work/SHA256SUMS")
     [ "${#expected_hash}" -eq 64 ] || fail "Missing or duplicate checksum for $asset"
     case "$expected_hash" in *[!a-f0-9]*) fail 'Malformed release checksum';; esac
-    fetch "$base/$asset" "$work/braidpath" || fail "Release does not contain $asset"
+    fetch "$base/$asset" "$work/download" || fail "Cannot download $base/$asset. Use --local FILE with a verified copy."
 fi
 if [ -n "$expected_hash" ]; then
-    if has sha256sum; then actual_hash=$(sha256sum "$work/braidpath" | awk '{print $1}')
-    elif has shasum; then actual_hash=$(shasum -a 256 "$work/braidpath" | awk '{print $1}')
-    elif has sha256; then actual_hash=$(sha256 -q "$work/braidpath")
+    if has sha256sum; then actual_hash=$(sha256sum "$work/download" | awk '{print $1}')
+    elif has shasum; then actual_hash=$(shasum -a 256 "$work/download" | awk '{print $1}')
+    elif has sha256; then actual_hash=$(sha256 -q "$work/download")
     else fail 'Install sha256sum, shasum or sha256 to verify the download'
     fi
     [ "$actual_hash" = "$expected_hash" ] || fail 'SHA-256 mismatch; installed binary was not changed'
 fi
-chmod 755 "$work/braidpath"
-binary_version=$("$work/braidpath" --version) || fail 'Binary cannot run on this OS/architecture; installed binary was not changed'
-case "$binary_version" in 'braidpath 1.1.'[0-9]*) ;; *) fail 'Expected a BraidPath 1.1.x executable';; esac
-[ -z "$version" ] || [ "$binary_version" = "braidpath ${version#v}" ] || fail 'Binary version does not match release tag'
+# Extract only known regular payloads to our own files. Never unpack an archive
+# directly over an installation, or execute from a possibly noexec /tmp.
+if [ ! -d "$prefix/bin" ]; then
+    if mkdir "$prefix/bin" 2>/dev/null; then created_bin=$prefix/bin
+    elif [ ! -d "$prefix/bin" ]; then fail "Cannot create $prefix/bin. Choose a writable --prefix."
+    fi
+fi
+staged=$(mktemp "$prefix/bin/.$program.XXXXXX")
+archive_file() {
+    if ! tar -xzOf "$work/download" "${asset%.tar.gz}/$1" > "$2" || [ ! -s "$2" ]; then
+        fail "Missing or invalid $1 in $asset"
+    fi
+}
+if [ "$component" = braidpath ]; then
+    cp "$work/download" "$staged"
+else
+    archive_file "$member" "$staged"
+    archive_file revision "$work/revision"
+    revision=$(cat "$work/revision")
+    [ "${#revision}" -eq 40 ] || fail "Missing revision in $asset"
+    case "$revision" in *[!a-f0-9]*) fail "Invalid revision in $asset";; esac
+fi
+chmod 755 "$staged"
+if [ "$component" = caddy ]; then
+    "$staged" list-modules > "$work/modules" || fail "Cannot run Caddy for $platform"
+    for module in braidpath forward_proxy; do
+        grep -Fxq "http.handlers.$module" "$work/modules" || fail "Missing Caddy module: $module"
+    done
+    "$staged" build-info | grep -F "vcs.revision=$revision" >/dev/null || fail 'Caddy build does not match archive revision'
+    binary_version="$program ${version#v}"
+else
+    reported=$("$staged" --version) || fail "Cannot run $asset. Check the OS, architecture and execute permissions on $prefix/bin."
+    case "$reported" in 'braidpath 1.1.'[0-9]*) ;; *) fail 'Expected a BraidPath 1.1.x executable';; esac
+    [ -z "$version" ] || [ "$reported" = "braidpath ${version#v}" ] || fail 'Binary version does not match release tag'
+    binary_version="$program ${reported#braidpath }"
+fi
+
+quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+finish_install() {
+    # Replace on the destination filesystem; running Unix processes are untouched.
+    mv -f "$staged" "$binary"
+    staged=
+    created_bin=
+    printf 'BraidPath installer v1\n%s\n%s\n' "$service" "$binary_version" > "$receipt"
+    say "Installed $binary_version at $binary"
+    case "$binary_version" in
+        'braidpath-caddy '*|*' 1.1.0') ;;
+        *) say "Local test: $(quote "$binary") self-test";;
+    esac
+    if [ "$(command -v "$program" || true)" != "$binary" ]; then
+        say "Use in this shell: export PATH=$(quote "$prefix/bin"):\$PATH"
+    fi
+}
+if [ "$component" = chromium ]; then
+    finish_install
+    say "Client help: $(quote "$binary") client --webtransport --help"
+    exit 0
+fi
+if [ "$component" = caddy ]; then
+    archive_file Caddyfile "$work/Caddyfile"
+    (umask 077; mkdir -p "$config/local")
+    fresh=0
+    if [ ! -e "$config/Caddyfile" ]; then
+        (umask 077; set -C; cat "$work/Caddyfile" > "$config/Caddyfile")
+        fresh=1
+    fi
+    if [ ! -e "$config/local/token" ]; then
+        token=$(od -An -N 32 -t x1 /dev/urandom | tr -d ' \n')
+        [ "${#token}" = 64 ] || fail 'Cannot generate a local token'
+        (umask 077; set -C; printf '%s\n' "$token" > "$config/local/token")
+    fi
+    finish_install
+    say "No site was started. Review $config/Caddyfile and keep local/token private."
+    if [ "$fresh" = 1 ]; then
+        say "Try locally: cd $(quote "$config") && XDG_DATA_HOME=\"\$PWD/local/caddy-data\" XDG_CONFIG_HOME=\"\$PWD/local/caddy-config\" $(quote "$binary") run --config Caddyfile"
+    fi
+    exit 0
+fi
 
 # One argument per line: no shell evaluation of configuration or credentials.
-mkdir -p "$prefix/bin" "$prefix/libexec" "$config" "$state"
+mkdir -p "$prefix/libexec" "$config" "$state"
+fresh=0
 chmod 700 "$state"
 if [ ! -e "$config/args" ]; then
-    (umask 077; cat > "$config/args" <<ARGS
-# Managed example; edit before starting. One literal argument per line.
+    fresh=1
+    (umask 077; set -C; cat > "$config/args" <<ARGS
+# Local-only example. One literal argument per line.
 mesh-server
 --dir
 $state/node
 --id
 node-1
 --listen
-0.0.0.0:4433
+127.0.0.1:4433
 --advertise
-CHANGE_ME:4433
+127.0.0.1:4433
 --relay-ports
 44400-44463
---target
-127.0.0.1:9000
+--proxy
 ARGS
     )
 fi
@@ -292,7 +429,7 @@ if [ "$service" = systemd ] || [ "$service" = openrc ] || [ "$service" = procd ]
     chown braidpath "$state" "$config/args"
 fi
 # Single quotes are escaped for binary-only custom prefixes.
-quoted_binary=$(printf '%s' "$binary" | sed "s/'/'\\\\''/g")
+quoted_binary=$(quote "$binary")
 cat > "$work/run" <<RUN
 #!/bin/sh
 # Managed by BraidPath installer
@@ -306,21 +443,21 @@ while IFS= read -r line || [ -n "\$line" ]; do
     set -- "\$@" "\$line"
 done < "\$args"
 [ "\$#" -gt 0 ] || { echo 'Empty BraidPath argument file' >&2; exit 1; }
-exec '$quoted_binary' "\$@"
+exec $quoted_binary "\$@"
 RUN
 chmod 755 "$work/run"
-staged=$(mktemp "$prefix/libexec/.braidpath-run.XXXXXX")
-cp "$work/run" "$staged"
-chmod 755 "$staged"
-mv -f "$staged" "$wrapper"
-staged=
+run_stage=$(mktemp "$prefix/libexec/.braidpath-run.XXXXXX")
+cp "$work/run" "$run_stage"
+chmod 755 "$run_stage"
+mv -f "$run_stage" "$wrapper"
+run_stage=
 [ -z "$unit" ] || mkdir -p "$(dirname "$unit")"
 case "$service" in
     systemd)
         cat > "$unit" <<UNIT
 # Managed by BraidPath installer
 [Unit]
-Description=BraidPath distributed UDP transport
+Description=BraidPath multipath TCP and UDP transport
 After=network-online.target
 Wants=network-online.target
 [Service]
@@ -410,21 +547,26 @@ UNIT
 UNIT
         ;;
 esac
-# Replace on the destination filesystem; an in-use Unix binary keeps running.
-staged=$(mktemp "$prefix/bin/.braidpath.XXXXXX")
-cp "$work/braidpath" "$staged"
-chmod 755 "$staged"
-mv -f "$staged" "$binary"
-staged=
-printf 'BraidPath installer v1\n%s\n%s\n' "$service" "$binary_version" > "$metadata/installed"
+finish_install
 [ "$service" != systemd ] || systemctl daemon-reload
-say "Installed $binary_version ($asset) at $binary"
-say "Configuration preserved at $config/args. No service was started or restarted."
+if [ "$fresh" = 1 ]; then
+    say "Local example: $config/args (127.0.0.1:4433). No service was started."
+else
+    say "Kept $config/args and $state. Restart any running process to use this build."
+    if grep -q '^CHANGE_ME:' "$config/args"; then
+        say "Replace CHANGE_ME in $config/args with the advertised IP before starting."
+        exit 0
+    fi
+fi
 case "$service" in
-    systemd) say 'After configuring: systemctl enable --now braidpath.service';;
-    openrc) say 'After configuring: rc-update add braidpath default && rc-service braidpath start';;
-    procd) say 'After configuring: /etc/init.d/braidpath enable && /etc/init.d/braidpath start';;
-    rc) say 'After configuring: sysrc braidpath_enable=YES && service braidpath start';;
-    launchd) say "After configuring: launchctl bootstrap gui/$(id -u) $unit";;
-    none) say "Run: $wrapper $config/args";;
+    systemd) say 'Start: systemctl enable --now braidpath.service';;
+    openrc) say 'Start: rc-update add braidpath default && rc-service braidpath start';;
+    procd) say 'Start: /etc/init.d/braidpath enable && /etc/init.d/braidpath start';;
+    rc) say 'Start: sysrc braidpath_enable=YES && service braidpath start';;
+    launchd) say "Load at login: launchctl bootstrap gui/$(id -u) $unit";;
+    none)
+        say "Start: $(quote "$wrapper") $(quote "$config/args")"
+        if [ "$fresh" = 1 ]; then
+            say "In another terminal: $(quote "$binary") proxy-client --connect 127.0.0.1:4433 --connection-key $(quote "$state/node/client-key.json") --dir $(quote "$state/client") --socks5 node-1=127.0.0.1:11080"
+        fi;;
 esac

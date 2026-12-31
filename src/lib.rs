@@ -49,6 +49,7 @@ pub fn run_cli(tls: Option<WebTransportTls>) -> Result<()> {
 
 async fn run(tls: Option<WebTransportTls>) -> Result<()> {
     match Options::parse().command {
+        Command::SelfTest => client::self_test::run(tls).await,
         Command::Init { dir, name } => credentials::init(&dir, name),
         Command::Server(args) => server::standalone(args).await,
         Command::MeshServer(args) => server::mesh(args).await,

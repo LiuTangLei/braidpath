@@ -33,7 +33,8 @@ pub(crate) fn secret() -> String {
 
 pub fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let bytes = fs::read(path).with_context(|| path.display().to_string())?;
-    serde_json::from_slice(&bytes).context("invalid BraidPath 1.0 file")
+    serde_json::from_slice(&bytes)
+        .with_context(|| format!("invalid BraidPath JSON in {}", path.display()))
 }
 
 pub fn save(path: &Path, data: &[u8]) -> Result<()> {
@@ -60,7 +61,10 @@ pub fn directory(dir: &Path) -> Result<()> {
 }
 
 pub fn token(path: &Path) -> Result<String> {
-    let token = fs::read_to_string(path)?.trim().to_owned();
+    let token = fs::read_to_string(path)
+        .with_context(|| format!("cannot read token file {}", path.display()))?
+        .trim()
+        .to_owned();
     ensure!(
         token.len() >= 32 && token.len() <= 256,
         "token must be 32–256 bytes"
@@ -85,7 +89,7 @@ pub fn init(dir: &Path, name: String) -> Result<()> {
     save(&dir.join("token"), secret().as_bytes())
 }
 
-fn ca_params() -> CertificateParams {
+pub(super) fn ca_params() -> CertificateParams {
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params

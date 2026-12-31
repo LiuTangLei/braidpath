@@ -96,6 +96,23 @@ jobs:
           cargo +1.91.0 run --release --locked --bin braidpath --target "$TARGET" -- --version > binary-version.txt
           python scripts/release.py check-version < binary-version.txt
           python scripts/release.py package --target "$TARGET"
+      - name: Install, test encrypted forwarding and remove on macOS
+        if: runner.os == 'macOS'
+        run: |
+          prefix="$RUNNER_TEMP/BraidPath smoke"
+          sh install.sh --prefix "$prefix" --local "dist/${{ matrix.asset }}"
+          "$prefix/bin/braidpath" self-test
+          sh install.sh --prefix "$prefix" --remove
+      - name: Install, test encrypted forwarding and remove on Windows
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'BraidPath smoke'
+          ./install.ps1 -InstallDir $dir -Local 'dist/${{ matrix.asset }}' -AddToPath
+          braidpath.exe self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Self-test failed' }
+          ./install.ps1 -InstallDir $dir -Remove
+          if ((Test-Path (Join-Path $dir 'braidpath.exe')) -or ($env:Path -split ';' -contains $dir)) { throw 'Incomplete removal' }
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
@@ -133,6 +150,7 @@ jobs:
             python3.12 scripts/release.py check-version < binary-version.txt
             python3.12 scripts/release.py package --target '${{ matrix.target }}' --source target/release/braidpath
             sh install.sh --local ./target/release/braidpath --prefix /tmp/braidpath-smoke --service none
+            /tmp/braidpath-smoke/bin/braidpath self-test
             sh install.sh --remove --prefix /tmp/braidpath-smoke --service none
       - uses: actions/upload-artifact@v4
         with:
@@ -194,6 +212,18 @@ jobs:
           grep -Fx http.handlers.forward_proxy target/modules.txt
           python3 h3/check_chrome.py
           python3 scripts/release.py package-h3 --platform "$PLATFORM" --gateway "$CADDY_BIN" --client "$BRAIDPATH_BIN"
+      - name: Install both archives and validate the generated loopback example
+        run: |
+          prefix="$RUNNER_TEMP/BraidPath smoke"
+          for component in caddy chromium; do
+            sh install.sh --component "$component" --prefix "$prefix" --local dist/braidpath-"$component"-*.tar.gz
+          done
+          "$prefix/bin/braidpath-chromium" self-test
+          (cd "$prefix/etc/braidpath-caddy" && XDG_DATA_HOME="$PWD/local/data" XDG_CONFIG_HOME="$PWD/local/config" "$prefix/bin/braidpath-caddy" validate --config Caddyfile)
+          for component in caddy chromium; do
+            sh install.sh --component "$component" --prefix "$prefix" --remove
+          done
+          test -s "$prefix/etc/braidpath-caddy/local/token"
       - uses: actions/upload-artifact@v4
         with:
           name: h3-${{ matrix.platform }}
@@ -216,6 +246,10 @@ jobs:
         run: |
           cp install.sh install.ps1 LICENSE NOTICE dist/
           python3 scripts/release.py checksums dist
+          prefix="$RUNNER_TEMP/BraidPath smoke"
+          sh install.sh --prefix "$prefix" --local dist/braidpath-linux-amd64 --sha256 "$(awk '$2=="braidpath-linux-amd64" {print $1}' dist/SHA256SUMS)"
+          "$prefix/bin/braidpath" self-test
+          sh install.sh --prefix "$prefix" --remove
       - uses: actions/upload-artifact@v4
         with:
           name: release-bundle

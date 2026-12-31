@@ -1,44 +1,89 @@
 # BraidPath 1.1 运行指南
 
-Caddy 网关和 Chrome 握手版客户端的安装见[预编译包指南](webtransport.md)。网站托管、自动 HTTPS 和 WebTransport 模块用法见 [Caddy 网关](../h3/README.md)。
+[首页安装命令](../README.zh.md#安装与自检) · [网关与握手版客户端](webtransport.md) · [Caddy 站点配置](../h3/README.md)
 
 ## 构建与安装
 
-以下脚本只安装普通版 `braidpath`。从 [Releases](https://github.com/LiuTangLei/braidpath/releases) 选择目标版本，下载对应的安装脚本并用同页的 `SHA256SUMS` 核对。脚本会校验下载的程序。下例适用于 v1.1.0 发布后，使用独立目录，不启动服务。未发布的构建请使用下方的本地安装方法。
+直接下载 [install.sh](https://github.com/LiuTangLei/braidpath/releases/download/v1.1.1/install.sh) 或 [install.ps1](https://github.com/LiuTangLei/braidpath/releases/download/v1.1.1/install.ps1)。建议在空目录中保留对应脚本，便于之后检查、升级或卸载。可以先与同版 [SHA256SUMS](https://github.com/LiuTangLei/braidpath/releases/download/v1.1.1/SHA256SUMS) 对比脚本摘要。Linux 使用 `sha256sum install.sh`，macOS 使用 `shasum -a 256 install.sh`，FreeBSD 使用 `sha256 -q install.sh`，Windows 使用 `Get-FileHash .\install.ps1`。脚本会另外核对下载的程序或压缩包。
 
-Linux、macOS 和 FreeBSD
+| 用途 | 脚本选项 | 程序 |
+| --- | --- | --- |
+| 连接已有入口、独立服务端、Mesh | 默认 | `braidpath` 或 `braidpath.exe` |
+| 启用 WebTransport 的 Caddy 站点 | `--component caddy` | `braidpath-caddy` |
+| 使用 Chromium 的 TLS 握手 | `--component chromium` | `braidpath-chromium` |
+
+[普通版平台](../scripts/release-targets.json)包括 Linux、macOS、FreeBSD 和 Windows。后两种组件需要 Linux amd64、Linux arm64 或 macOS arm64，并用 `tar` 解包。Windows、Intel Mac 和 FreeBSD 的普通版也能使用 `client --webtransport`。
+
+### 安装普通版
+
+Linux、macOS 和 FreeBSD 在下载脚本的目录执行。指定版本可跳过 GitHub 最新版本查询。省略 `--prefix` 时，普通用户的程序在 `$HOME/.local/bin`，Linux 和 FreeBSD 的 root 用户在 `/usr/local/bin`。
 
 ```sh
-sh install.sh --version v1.1.0 --prefix "$HOME/.local/braidpath-1.1" --service none
-export PATH="$HOME/.local/braidpath-1.1/bin:$PATH"
-braidpath --version
+bp="$HOME/.local/braidpath-1.1"
+sh install.sh --version v1.1.1 --prefix "$bp"
+export PATH="$bp/bin:$PATH"
+braidpath self-test
 ```
 
-Windows PowerShell
+Windows PowerShell 在下载目录执行。省略 `-InstallDir` 时目录为 `$env:LOCALAPPDATA\BraidPath`。如需把命令加入用户 PATH，在首次安装或升级时加 `-AddToPath`。直接调用 `.\install.ps1` 时，修改对当前 PowerShell 也生效。单独启动 `powershell.exe` 执行脚本时，原终端请用完整路径或新开一个终端。
 
 ```powershell
-.\install.ps1 -Version v1.1.0 -InstallDir "$env:LOCALAPPDATA\BraidPath-1.1"
-& "$env:LOCALAPPDATA\BraidPath-1.1\braidpath.exe" --version
+$bp = "$env:LOCALAPPDATA\BraidPath-1.1"
+.\install.ps1 -Version v1.1.1 -InstallDir $bp
+& "$bp\braidpath.exe" self-test
 ```
 
-1.1 安装脚本只接受 1.1.x 程序，在其他版本的受管目录中会拒绝升级。使用旧安装脚本维护旧版时，请固定版本，例如 `--version v1.0.1` 或 `-Version v1.0.1`，避免自动选择最新正式版。
+自检在本机临时建立两条经过认证的 WebTransport 连接，分别验证 TCP 和 UDP 的请求及回复。三项显示 `OK` 后程序退出。不需要外网、已有节点或系统证书变更。远端连通性需再用 `nodes`、`mesh-status` 或实际转发验证。
 
-从源码构建时，在仓库根目录运行以下命令。需要 Rust 1.91 或更新版本和本地 C 工具链。
+### 第一次使用代理
+
+全新安装的普通版在 Unix 生成 `$bp/etc/braidpath/args`，在 Windows 生成 `$bp\args.json`。示例只监听回环地址。在第一个终端执行安装器给出的 `Start` 命令创建本地节点，等到输出 `listening on 127.0.0.1:4433`。在第二个终端执行 `In another terminal` 后的命令。将应用的 SOCKS5 或 HTTP CONNECT 代理设为 `127.0.0.1:11080`，结束后在两个终端分别按 Ctrl+C。若端口被占用，可更改命令中 `--socks5` 指定的本地端口。节点端口变更时同步修改 `--listen`、`--advertise` 和客户端的 `--connect`。
+
+已有集群的客户端直接使用下方[组网与出口](#组网与出口)给出的 `proxy-client` 示例。使用远端提供的客户端凭据和可达地址，可以跳过本地示例。
+
+### 离线安装与服务
+
+- `sh install.sh --version v1.1.1 --print-target` 或 `.\install.ps1 -PrintTarget` 显示应下载的文件名。以 `--dry-run` 或 `-DryRun` 查看安装位置。Unix 扩展组件的检查、安装及卸载都使用对应的 `--component`。
+- 下载相应的程序或原名压缩包和校验表，传到目标机。用 `--local 文件 --sha256 摘要` 或 `-Local 文件 -Sha256 摘要` 替换版本选项。摘要取自对应发行版。省略摘要只适用于自己构建或已经核实的本地文件。
+- 新装默认不注册服务。Unix 普通版需要服务时，在首次安装显式指定 `--service systemd`、`openrc`、`procd`、`rc` 或 `launchd`。系统服务需 root，launchd 以当前登录用户运行。省略自定义目录时可用 `--service auto` 自动选择。Windows 使用 `-StartupTask` 注册登录任务。安装器不会立即启动或重启服务。登录项会在下次登录时生效。
+- 由服务管理器启动的实例请按安装器给出的实际配置路径设置。Unix 每行一个参数，Windows 使用 JSON 字符串数组。不要把命令和参数都写在同一行。系统服务的配置与状态位置可能不同于上面的手动示例。
+
+### 从源码构建
+
+需要 Rust 1.91 或更新版本和本地 C 工具链。在仓库根目录运行。
 
 ```sh
 cargo build --release --locked
-export PATH="$PWD/target/release:$PATH"
-braidpath --version
-braidpath --help
+sh install.sh --local ./target/release/braidpath --prefix "$HOME/.local/braidpath-1.1"
 ```
 
-也可以把本地构建安装到独立的用户目录。下例不会安装或重启系统服务。
+Windows 使用 `.\install.ps1 -Local .\target\release\braidpath.exe -InstallDir "$env:LOCALAPPDATA\BraidPath-1.1"`。
+
+## 从 1.1.0 升级与卸载
+
+使用 **1.1.1 的安装脚本**，沿用原安装目录、组件和服务管理器。Unix 默认读取原有安装记录。脚本保留配置、密钥和状态。若仍是 1.1.0 生成的 `CHANGE_ME` 模板，启动前先填入真实 IP 并检查监听范围。手动复制的程序请单独管理或指定新的目录，安装器会拒绝接管。使用同版客户端、网关与 Mesh 成员。
+
+Linux、macOS 和 FreeBSD 示例。按需执行每条命令。若首次安装没用 `--prefix`，后续也省略它。
 
 ```sh
-sh install.sh --local ./target/release/braidpath --prefix "$HOME/.local/braidpath-1.1" --service none
+bp="$HOME/.local/braidpath-1.1"
+sh install.sh --prefix "$bp" --check
+sh install.sh --prefix "$bp" --version v1.1.1
+"$bp/bin/braidpath" self-test
 ```
 
-Windows 使用 `install.ps1 -Local .\target\release\braidpath.exe -InstallDir "$env:LOCALAPPDATA\BraidPath-1.1"`。用 `--help` 或 `Get-Help .\install.ps1` 查看版本、校验、启动服务和卸载选项。安装模板中的地址要自行改成实际地址。
+Windows PowerShell 先关闭该目录正在运行的程序，再执行升级。
+
+```powershell
+$bp = "$env:LOCALAPPDATA\BraidPath-1.1"
+.\install.ps1 -InstallDir $bp -Check
+.\install.ps1 -InstallDir $bp -Version v1.1.1
+& "$bp\braidpath.exe" self-test
+```
+
+Unix 上已在运行的进程在手动重启后才会使用新程序。按需用 `--version v1.1.0` 或 `-Version v1.1.0` 重新安装上一个补丁版本。回退前若使用了新选项，请先检查旧程序的帮助。1.1.0 未提供 `self-test`。
+
+卸载前先停止手动运行的进程。Unix 使用 `sh install.sh --prefix "$bp" --remove`，Windows 使用 `.\install.ps1 -InstallDir $bp -Remove`。Unix 卸载扩展时加上原 `--component` 选项。卸载会移除对应程序及受管的启动入口，配置、密钥、令牌和状态仍保留在磁盘。
 
 ## 从 1.0.1 迁移与回退
 

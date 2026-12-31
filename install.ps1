@@ -1,5 +1,20 @@
 # BraidPath installer for Windows PowerShell 5.1 and PowerShell 7.
 # SPDX-License-Identifier: Apache-2.0
+<#
+.SYNOPSIS
+Install or update BraidPath for the current user. No administrator rights required.
+.DESCRIPTION
+Select the native Windows executable, verify the release checksum and install it.
+No startup task or PATH change unless requested. Upgrades keep args.json and keys.
+.EXAMPLE
+.\install.ps1 -Version v1.1.1 -AddToPath
+.EXAMPLE
+.\install.ps1 -Local .\braidpath-windows-amd64.exe -Sha256 $hash
+.EXAMPLE
+.\install.ps1 -Check
+.EXAMPLE
+.\install.ps1 -Remove
+#>
 [CmdletBinding()]
 param(
     [string]$Version,
@@ -40,7 +55,9 @@ function Test-BraidPathExecutableVersion {
     return $Value -is [string] -and $Value -cmatch '^braidpath 1\.1\.[0-9][a-zA-Z0-9.+-]*$'
 }
 function Get-BraidPathLatest {
-    $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/LiuTangLei/braidpath/releases/latest' -Headers @{ 'User-Agent' = 'BraidPath-Installer' }
+    try {
+        $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/LiuTangLei/braidpath/releases/latest' -Headers @{ 'User-Agent' = 'BraidPath-Installer' } -TimeoutSec 30
+    } catch { throw "Cannot resolve the latest release. Specify -Version vX.Y.Z or use -Local FILE. $_" }
     Assert-BraidPathVersion $release.tag_name
     return $release.tag_name
 }
@@ -114,15 +131,20 @@ function Invoke-BraidPathInstaller {
     if (-not [IO.Path]::IsPathRooted($InstallDir)) { throw '-InstallDir must be absolute' }
     $directory = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\', '/')
     if ($directory -eq [IO.Path]::GetPathRoot($directory).TrimEnd('\', '/')) { throw 'Do not install into a drive root' }
+    if ($AddToPath -and $directory.Contains(';')) { throw 'A PATH entry cannot contain a semicolon. Choose another -InstallDir.' }
     $binary = Join-Path $directory 'braidpath.exe'
     $runner = Join-Path $directory 'run.ps1'
     $config = Join-Path $directory 'args.json'
     $receipt = Join-Path $directory 'installed.json'
     if ($DryRun) {
-        Write-Output "asset=$asset version=$Version install=$directory startupTask=$StartupTask remove=$Remove check=$Check"
+        $source = if ($Local) { $Local } elseif ($Version) { $Version } else { 'latest' }
+        Write-Output "asset=$asset source=$source install=$directory startupTask=$StartupTask addToPath=$AddToPath remove=$Remove check=$Check"
         return
     }
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    if ($Remove -and -not (Test-Path -LiteralPath $receipt)) { throw "No managed installation in $directory" }
+    if (-not ($Local -or $Remove)) {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    }
     if ($Check) {
         $latest = Get-BraidPathLatest
         $installed = if (Test-Path -LiteralPath $binary) { & $binary --version } else { 'not-installed' }
@@ -144,7 +166,7 @@ function Invoke-BraidPathInstaller {
             if (-not $Remove -and -not (Test-BraidPathExecutableVersion $previous.version)) {
                 throw 'Cannot upgrade this installation in place. Use a separate -InstallDir for BraidPath 1.1.x.'
             }
-        } elseif (Test-Path -LiteralPath $binary) { throw "Refusing to overwrite unmanaged $binary" }
+        } elseif (Test-Path -LiteralPath $binary) { throw "Refusing to overwrite unmanaged $binary. Choose a different -InstallDir." }
         if ($Remove -and -not $previous) { throw 'No managed installation here' }
         if ((Test-Path -LiteralPath $runner) -and -not (Select-String -LiteralPath $runner -SimpleMatch 'Managed by BraidPath installer' -Quiet)) { throw 'Refusing to overwrite unmanaged run.ps1' }
         if ($Remove) {
@@ -163,6 +185,7 @@ function Invoke-BraidPathInstaller {
             if ($previous.pathAdded) {
                 $parts = @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_ -and $_.TrimEnd('\') -ine $directory })
                 [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User')
+                $env:Path = ($env:Path -split ';' | Where-Object { $_.TrimEnd('\') -ine $directory }) -join ';'
             }
             Remove-Item -LiteralPath $receipt -Force
             Write-Output "Removed BraidPath. Configuration and keys retained in $directory."
@@ -176,9 +199,12 @@ function Invoke-BraidPathInstaller {
             if (-not $desired) { $desired = Get-BraidPathLatest }
             if ($desired -cnotmatch '^v1\.1\.[0-9]') { throw 'A BraidPath 1.1.x release is required. Use -Local for a source build.' }
             $base = "https://github.com/LiuTangLei/braidpath/releases/download/$desired"
-            Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile $checksums
+            Write-Output "Downloading $asset ($desired)..."
+            # Windows PowerShell updates its progress UI for every small read.
+            $ProgressPreference = 'SilentlyContinue'
+            Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile $checksums -TimeoutSec 60
             $expected = Get-BraidPathChecksum (Get-Content -LiteralPath $checksums -Raw) $asset
-            Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile $stage
+            Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile $stage -TimeoutSec 300
         }
         if ($expected -and (Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash -ine $expected) { throw 'SHA-256 mismatch; installed binary was not changed' }
         $reported = & $stage --version
@@ -187,8 +213,9 @@ function Invoke-BraidPathInstaller {
         # Do not silently stop an active user session during an upgrade.
         $running = @(Get-Process -Name braidpath -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $binary })
         if ($running.Count) { throw 'BraidPath is running from this directory. Stop it before upgrading.' }
-        if (-not (Test-Path -LiteralPath $config)) {
-            $arguments = @('mesh-server', '--dir', (Join-Path $directory 'state\node'), '--id', 'node-1', '--listen', '0.0.0.0:4433', '--advertise', 'CHANGE_ME:4433', '--relay-ports', '44400-44463', '--target', '127.0.0.1:9000')
+        $fresh = -not (Test-Path -LiteralPath $config)
+        if ($fresh) {
+            $arguments = @('mesh-server', '--dir', (Join-Path $directory 'state\node'), '--id', 'node-1', '--listen', '127.0.0.1:4433', '--advertise', '127.0.0.1:4433', '--relay-ports', '44400-44463', '--proxy')
             $arguments | ConvertTo-Json | Set-Content -LiteralPath $config -Encoding UTF8
         }
         Set-Content -LiteralPath $runner -Value (Get-BraidPathRunnerScript) -Encoding UTF8
@@ -220,10 +247,27 @@ function Invoke-BraidPathInstaller {
                 $pathAdded = $true
                 Save-Receipt
             }
+            if (@($env:Path -split ';' | Where-Object { $_.TrimEnd('\') -ieq $directory }).Count -eq 0) {
+                $env:Path = "$directory;$env:Path"
+            }
         }
-        Write-Output "Installed $reported ($asset) at $binary. Edit $config before starting."
-        Write-Output "Run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$runner`""
-        Write-Output 'No task was started. A registered startup task runs on your next login. Open a new terminal after adding PATH.'
+        Write-Output "Installed $reported ($asset) at $binary"
+        $quoted = $directory.Replace("'", "''")
+        if ($reported -ne 'braidpath 1.1.0') { Write-Output "Local test: & '$quoted\braidpath.exe' self-test" }
+        if ($taskName) { Write-Output 'Startup task registered for the next login.' }
+        if ($fresh) {
+            Write-Output "Local example: $config (127.0.0.1:4433). No service was started."
+        } else {
+            Write-Output "Kept $config and existing keys."
+            if (Select-String -LiteralPath $config -SimpleMatch 'CHANGE_ME:' -Quiet) {
+                Write-Output "Replace CHANGE_ME in $config with the advertised IP before starting."
+                return
+            }
+        }
+        Write-Output "Start: powershell.exe -NoProfile -ExecutionPolicy Bypass -File '$quoted\run.ps1'"
+        if ($fresh) {
+            Write-Output "In another terminal: & '$quoted\braidpath.exe' proxy-client --connect 127.0.0.1:4433 --connection-key '$quoted\state\node\client-key.json' --dir '$quoted\state\client' --socks5 node-1=127.0.0.1:11080"
+        }
     } finally {
         Remove-Item -LiteralPath $stage, $checksums -Force -ErrorAction SilentlyContinue
         $lockHandle.Dispose()

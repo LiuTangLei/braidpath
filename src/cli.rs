@@ -13,6 +13,8 @@ pub struct Options {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Test encrypted TCP and UDP forwarding on loopback, then exit
+    SelfTest,
     /// Create an identity for a standalone server in a new directory
     Init {
         #[arg(long)]

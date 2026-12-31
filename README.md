@@ -1,14 +1,54 @@
-# BraidPath 1.1.0
+# BraidPath 1.1.1
+
+[Download](https://github.com/LiuTangLei/braidpath/releases/tag/v1.1.1) · [Release notes](docs/release-1.1.1.md) · [中文](README.zh.md) · [Runbook](docs/runtime.md) · [WebTransport](docs/webtransport.md) · [Transport](docs/architecture.md) · [Validation](docs/validation.md)
+
+BraidPath carries local TCP and UDP applications to a chosen exit over one or more encrypted paths. Use a fixed target, a loopback SOCKS5 / HTTP CONNECT listener, or a mesh of peers that can relay ciphertext to the exit. One application TCP connection uses one target socket even when it traverses several paths.
+
+## Install and test
+
+Start with the standard binary. It includes a client, standalone server and mesh, and can connect to WebTransport gateways. Run the commands in an empty download directory as your regular user. The installer selects a native build and checks its SHA-256. A new installation leaves startup services and system proxy settings alone. Use your original install directory for upgrades.
+
+**Linux, macOS and FreeBSD**
+
+```sh
+bp="$HOME/.local/braidpath-1.1"
+curl -fsSL https://github.com/LiuTangLei/braidpath/releases/download/v1.1.1/install.sh -o install.sh &&
+  (sha256sum install.sh || shasum -a 256 install.sh || sha256 -q install.sh) 2>/dev/null |
+    grep "^854b6b6191a6bef4882b433183c0c1c8e0589e202c22eb536f25fcab00cb1388" &&
+  sh install.sh --version v1.1.1 --prefix "$bp" &&
+  "$bp/bin/braidpath" self-test
+```
+
+**Windows PowerShell**
+
+```powershell
+$bp = "$env:LOCALAPPDATA\BraidPath-1.1"
+Invoke-WebRequest -UseBasicParsing https://github.com/LiuTangLei/braidpath/releases/download/v1.1.1/install.ps1 -OutFile install.ps1 -ErrorAction Stop
+if ((Get-FileHash .\install.ps1).Hash -ne '246bd0b96c671a26e7f5af825c3a49f08167606f659e9f382618fed14bed114e') { throw 'Check install.ps1' }
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Version v1.1.1 -InstallDir $bp
+if ($LASTEXITCODE -eq 0) { & "$bp\braidpath.exe" self-test }
+```
+
+Look for three `OK` lines covering WebTransport, TCP and UDP. The test uses temporary credentials and random loopback ports and exits after checking both directions. To try the local proxy, run the printed `Start` and `In another terminal` commands in separate terminals. Set the application's proxy to `127.0.0.1:11080`.
+
+[Checksums](https://github.com/LiuTangLei/braidpath/releases/download/v1.1.1/SHA256SUMS) · [Offline install](docs/runtime.md#构建与安装) · [Upgrade and remove](docs/runtime.md#从-110-升级与卸载) · [Migration from 1.0.1](docs/runtime.md#从-101-迁移与回退)
+
+## Optional components
+
+On Linux amd64, Linux arm64 and macOS arm64, choose either command in the Unix shell above. The gateway installs as `braidpath-caddy`, leaving any existing `caddy` alone. The handshake client installs as `braidpath-chromium`. They can share a prefix. Use matching releases for clients and gateways.
+
+```sh
+sh install.sh --version v1.1.1 --prefix "$bp" --component caddy
+sh install.sh --version v1.1.1 --prefix "$bp" --component chromium
+```
+
+[Try WebTransport on loopback](docs/webtransport.md)
 
 The [Caddy module](h3/README.md) adds WebTransport to selected sites. Caddy serves the website and terminates QUIC/TLS once per path. Run `make -C h3` to link the Rust data plane into a single Caddy executable. Go and Rust copy frames up to 4 KiB and share larger payloads without copying them across the language boundary. The build pins Caddy's experimental WebTransport API and includes an independently configurable NaiveProxy handler.
 
 The optional [Chrome handshake client](chromium/README.md) uses the BoringSSL revision pinned by Chromium for WebTransport. Run `braidpath-chromium client --webtransport` as a single executable. Quinn handles QUIC, HTTP/3 and WebTransport stay in Rust, and no browser is installed or launched.
 
-[1.1.0 release notes (中文)](docs/release-1.1.0.md) · [WebTransport quick start](docs/webtransport.md) · [中文](README.zh.md) · [Runbook](docs/runtime.md) · [Transport](docs/architecture.md) · [Validation](docs/validation.md)
-
-BraidPath carries local TCP and UDP applications to a chosen exit over one or more encrypted paths. Use a fixed target, a loopback SOCKS5 / HTTP CONNECT listener, or a mesh of peers that can relay ciphertext to the exit. One application TCP connection uses one target socket even when it traverses several paths.
-
-[Version 1.0.1](https://github.com/LiuTangLei/braidpath/releases/tag/v1.0.1) uses native QUIC. Use the same 1.1 build on the client, gateway and any mesh peers. On short WebTransport paths, the default TCP mode adjusts download credit to the measured delivery rate and can send a small request over both a reliable stream and a datagram. The receiver delivers each record once. Keep binaries, state and ports separate when running both versions.
+## Traffic modes
 
 | Mode | Behavior |
 | --- | --- |
@@ -19,33 +59,15 @@ TCP and UDP use independent QUIC connections. Both share the configured traffic 
 
 With one direct entrance, spare path slots can keep small exchanges moving while a transfer is busy. Multiple sockets can share a physical bottleneck. Copies and repair traffic cost bandwidth. Use `--paths 1` for one connection per exit, mode and traffic type.
 
-## Build
+## Build from source
 
-Use Rust 1.91 or newer and a platform C toolchain.
+Use Rust 1.91 or newer and a platform C toolchain for the standard binary.
 
 ```sh
 cargo build --release --locked
-./target/release/braidpath --version
-./target/release/braidpath --help
+./target/release/braidpath self-test
 ```
 
-## Local mesh with two traffic modes
-
-Start the exit in one terminal and the proxy in another. By default the exit only permits public unicast proxy destinations. Keep the generated keys private.
-
-```sh
-./target/release/braidpath mesh-server --dir local/node-a --id a \
-  --listen 127.0.0.1:7443 --advertise 127.0.0.1:7443 --proxy
-```
-
-```sh
-./target/release/braidpath proxy-client --connect 127.0.0.1:7443 \
-  --connection-key local/node-a/client-key.json --dir local/client \
-  --exit a --game-exit a --stats-file local/client.json
-```
-
-Use port 1080 for ordinary applications and 1090 for games. Both listeners bind to loopback. Choose SOCKS5 for UDP. HTTP CONNECT tunnels TCP only.
-
-See the [runbook](docs/runtime.md) for standalone identities, multiple entrances and uplinks, joining peers, fixed TCP/UDP services, limits, local status, failure behavior and installation. Run [validation](docs/validation.md) before evaluating a deployment.
+See the [runbook](docs/runtime.md) for standalone identities, multiple entrances and uplinks, joining peers, fixed TCP/UDP services, limits, local status and failure behavior. Run [validation](docs/validation.md) before evaluating a deployment.
 
 Apache-2.0. See [NOTICE](NOTICE) and [CONTRIBUTING.md](CONTRIBUTING.md).

@@ -1,5 +1,7 @@
 # Chrome 握手版客户端
 
+[安装预编译握手版客户端和本机试用](../docs/webtransport.md)
+
 `braidpath-chromium` 是单个命令行程序。独立客户端使用 `--webtransport` 时，BoringSSL 负责 QUIC 的 TLS 1.3 握手，Quinn 管理 UDP 套接字、收发和拥塞控制，Rust 处理 HTTP/3、WebTransport 和 BraidPath 分片。Caddy 终止这条连接的 TLS。目标网站的 HTTPS 仍由访问网站的应用验证。
 
 客户端无需浏览器、用户配置目录、本地网页、WebSocket 桥或外部证书服务。普通 `braidpath` 仍使用 rustls。两种构建的原生 QUIC、Mesh 和站点检查命令都使用原来的传输实现。

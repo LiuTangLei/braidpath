@@ -1,34 +1,61 @@
 # 用预编译包启动 WebTransport
 
-网关使用 `braidpath-caddy` 压缩包内的 `caddy`。客户端可选 `braidpath-chromium` 压缩包内的同名程序，或普通的 `braidpath`。请使用同一版本的网关和客户端，按各自运行机器选择 Linux amd64、Linux arm64 或 macOS arm64。先根据同一发布页的 `SHA256SUMS` 核对文件，再解压。Linux 的两类压缩包使用静态链接。
+网关在一个 Caddy 程序内包含标准模块、BraidPath 和可单独启用的 forward_proxy。BraidPath 只在配置了它的站点上工作，使用 Caddy 的实验性 WebTransport 接口。网关终止这条 QUIC 连接的 TLS，应用访问 HTTPS 网站时仍自行验证目标网站。
 
-单个 Caddy 程序包含标准模块、BraidPath 和可独立启用的 forward_proxy。BraidPath 只在配置了它的站点上工作，使用 Caddy 的实验性 WebTransport 接口。网关负责终止这条 QUIC 连接的 TLS。应用访问 HTTPS 网站时仍自行验证目标网站。
+## 安装
+
+在 Linux amd64、Linux arm64 或 macOS arm64 的空目录下载 [install.sh](https://github.com/LiuTangLei/braidpath/releases/download/v1.1.1/install.sh)，对照 [SHA256SUMS](https://github.com/LiuTangLei/braidpath/releases/download/v1.1.1/SHA256SUMS) 核对脚本。在对应机器上选装。使用普通版客户端时跳过第二条安装命令，客户端与网关使用同一发行版。
+
+```sh
+bp="$HOME/.local/braidpath-1.1"
+sh install.sh --version v1.1.1 --prefix "$bp" --component caddy
+sh install.sh --version v1.1.1 --prefix "$bp" --component chromium
+```
+
+网关安装为 `braidpath-caddy`，保留已有的 `caddy`。首次安装在 `$bp/etc/braidpath-caddy` 准备本机示例和私有令牌。握手版客户端可独立运行 `"$bp/bin/braidpath-chromium" self-test`。普通版也支持 WebTransport，使用 `"$bp/bin/braidpath"` 即可。
 
 ## 在同一台机器试用
 
-在网关解压目录执行。自带的 Caddyfile 只监听回环地址，使用本地 CA，跳过安装系统信任。
+第一个终端启动网关。新装示例只绑定回环地址，使用 Caddy 本地 CA，不会安装系统信任。若是升级，请先确认保留下来的 Caddyfile 仍是本机示例。
 
 ```sh
-mkdir -p local
-test -e local/token || (umask 077 && openssl rand -hex 32 > local/token)
-export XDG_DATA_HOME="$PWD/local/caddy-data"
-export XDG_CONFIG_HOME="$PWD/local/caddy-config"
-./caddy validate --config Caddyfile
-./caddy run --config Caddyfile
+bp="$HOME/.local/braidpath-1.1"
+cd "$bp/etc/braidpath-caddy"
+gateway="$bp/bin/braidpath-caddy"
 ```
 
-等证书签发完毕后，在相同目录打开另一个终端。把 `client` 改为客户端可执行文件的路径。普通客户端也可使用以下参数。
+若手动使用压缩包，请先校验、解压，然后用以下命令替代上面的目录和程序设置。两个扩展的 Linux 压缩包均为静态链接。
 
 ```sh
-client=/path/to/braidpath-chromium
+# Run in the extracted gateway directory
+gateway="$PWD/caddy"
+mkdir -p local
+test -e local/token || (umask 077 && openssl rand -hex 32 > local/token)
+```
+
+两种安装方式都在对应的 Caddyfile 目录执行以下命令。
+
+```sh
+export XDG_DATA_HOME="$PWD/local/caddy-data"
+export XDG_CONFIG_HOME="$PWD/local/caddy-config"
+"$gateway" validate --config Caddyfile &&
+  "$gateway" run --config Caddyfile
+```
+
+证书签发完毕后在第二个终端执行。手动解压时，请切换到网关解压目录，把 `client` 改为客户端程序的完整路径。
+
+```sh
+bp="$HOME/.local/braidpath-1.1"
+cd "$bp/etc/braidpath-caddy"
+client="$bp/bin/braidpath-chromium"
 ca=local/caddy-data/caddy/pki/authorities/local/root.crt
 curl --cacert "$ca" https://localhost:7443/transport
 "$client" client --webtransport --entrance 127.0.0.1:7443 \
   --server-name localhost --ca "$ca" --token-file local/token \
-  --proxy-listen 127.0.0.1:1080
+  --proxy-listen 127.0.0.1:11080
 ```
 
-普通网站会返回 `Web site online`。将应用的 SOCKS5 或 HTTP CONNECT 代理设为 `127.0.0.1:1080`。可在第三个终端通过此代理访问自有测试站点，检查内容和状态码。
+普通网站会返回 `Web site online`。将应用的 SOCKS5 或 HTTP CONNECT 代理设为 `127.0.0.1:11080`。可在第三个终端通过此代理访问自有测试站点，检查内容和状态码。结束时在两个终端按 Ctrl+C。
 
 ## 加入已有网站
 
