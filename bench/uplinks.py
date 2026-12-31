@@ -13,7 +13,6 @@ import struct
 import subprocess
 import sys
 import time
-from itertools import pairwise
 from pathlib import Path
 
 from lab import BIN, Lab, addr, exact, port, tcp, until
@@ -118,7 +117,7 @@ def receive(sock, size):
             completed.append(now)
     # Transfers are whole MiB. Omit the first segment to separate startup
     # from steady delivery, and use the same quantile for both directions.
-    spans = sorted(b - a for a, b in pairwise(completed))
+    spans = sorted(completed[i] - completed[i - 1] for i in range(1, len(completed)))
     p95 = spans[math.ceil(len(spans) * 0.95) - 1]
     return digest.digest(), first, p95, spans[-1], longest
 
