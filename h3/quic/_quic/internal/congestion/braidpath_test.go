@@ -1180,6 +1180,32 @@ func TestMediumProbeTracksBusyDeliveryOnlyBeforeACut(t *testing.T) {
 	}
 }
 
+func TestMediumOpeningSharesOnlyUnmeasuredService(t *testing.T) {
+	const base = 26 * time.Millisecond
+	var rtt utils.RTTStats
+	var stats utils.ConnectionStats
+	rtt.UpdateRTT(base, 0)
+	c := NewRenoSender(&rtt, &stats, 1200, nil)
+	c.congestionWindow = 1 << 20
+	stats.BraidPathSessions.Store(1)
+	now := monotime.Now()
+	stats.BraidPathPaceEnd.Store(int64(now.Add(time.Second)))
+	normal := c.pacingRate()
+	stats.BraidPathSiteEnd.Store(int64(now.Add(2 * base)))
+	if rate := c.pacingRate(); rate != normal/2 {
+		t.Fatalf("opening used a full solo budget while serving a website: %d vs %d", rate, normal/2)
+	}
+	c.bulk.saturated = normal * 3 / 4
+	if rate := c.pacingRate(); rate != c.bulk.saturated*9/8 {
+		t.Fatalf("a busy round failed to raise the shared opening: %d", rate)
+	}
+	c.bulk.saturated = 0
+	stats.BraidPathSiteEnd.Store(int64(now))
+	if c.pacingRate() != normal {
+		t.Fatal("expired website activity reduced the opening")
+	}
+}
+
 func TestMediumOpeningPacesBusyFlightsWithQueue(t *testing.T) {
 	const base = 36 * time.Millisecond
 	const acked = 144_000 // exactly 8 MB/s per half-round
@@ -3055,6 +3081,10 @@ func TestSharedSiteBoundsTunnelRefillOnlyWhileQueued(t *testing.T) {
 	c.congestionWindow = 160 * mtu
 	if normal != mtu || c.startupIncrement(c.congestionWindow) != mtu/4 || c.acksPerIncrement() >= 160 {
 		t.Fatal("unexpected opening or refill on a clear shared path")
+	}
+	rtt.UpdateRTT(base+time.Millisecond, 0)
+	if c.startupIncrement(c.congestionWindow) != mtu/160 {
+		t.Fatal("doubled into the first shared queue")
 	}
 	rtt.UpdateRTT(base+2*time.Millisecond, 0)
 	if c.acksPerIncrement() != 160 {
