@@ -130,9 +130,15 @@ pub(super) async fn receive(s: &Session, mut rx: Reader) -> Result<()> {
     Ok(())
 }
 
-async fn publish(s: &Session, frame: Bytes, closing: bool) -> Result<()> {
+async fn publish(s: &Session, frame: Bytes, closing: bool, gap: bool) -> Result<()> {
     s.count.feedback_batches.fetch_add(1, Relaxed);
-    Control::Progress { frame, closing }.send(s).await
+    Control::Progress {
+        frame,
+        closing,
+        gap,
+    }
+    .send(s)
+    .await
 }
 
 #[derive(Default)]
@@ -213,8 +219,12 @@ impl Publisher {
             let mut items = p.latest.into_iter().peekable();
             while items.peek().is_some() {
                 let group = items.by_ref().take(GROUP);
-                let data = batch(group.inspect(|(_, r)| r.count(s)));
-                sends.push(timeout(IO_TIMEOUT, publish(s, data, false)));
+                let mut gap = false;
+                let data = batch(group.inspect(|(_, r)| {
+                    gap |= !r.blocked && r.furthest() >= r.through + 4;
+                    r.count(s);
+                }));
+                sends.push(timeout(IO_TIMEOUT, publish(s, data, false, gap)));
             }
         }
     }
@@ -369,7 +379,11 @@ pub(super) async fn deliver<W: AsyncWrite + Unpin>(
         if d.next & FIN != 0 {
             session.progress.remove(id);
             d.report.count(session);
-            timeout(IO_TIMEOUT, publish(session, batch([(id, d.report)]), true)).await??;
+            timeout(
+                IO_TIMEOUT,
+                publish(session, batch([(id, d.report)]), true, false),
+            )
+            .await??;
             return Ok(());
         }
         session.progress.update(id, d.report.clone(), count);

@@ -142,6 +142,7 @@ pub struct Estimate {
     lossy_intervals: u8,
     idle_intervals: u8,
     gap_credit: u64,
+    recovery_bytes: u64,
     queue: f64,
     rate: f64,
     // Start, round length and delivery counter of the outstanding flight.
@@ -152,7 +153,14 @@ pub struct Estimate {
 impl Estimate {
     // All TCP flows using a path see the same loss event. Reordering
     // alone may spend one stripe but cannot keep refilling the budget.
-    fn account_loss(&mut self, lost: u64) {
+    fn account_delivery(&mut self, acked: u64, lost: u64) {
+        // Estimate the backlog of one loss burst. A retransmission
+        // can itself be lost, so do not sum successive reports.
+        self.recovery_bytes = if self.idle_intervals >= 4 {
+            lost
+        } else {
+            self.recovery_bytes.saturating_sub(acked).max(lost)
+        };
         self.gap_credit = self.gap_credit.saturating_add(lost).min(wire::BLOCK as u64);
     }
 
@@ -769,6 +777,7 @@ impl Path {
                 lossy_intervals: 0,
                 idle_intervals: 0,
                 gap_credit: wire::BLOCK as u64,
+                recovery_bytes: 0,
                 queue: 0.,
                 rate: 4e6,
                 unanswered: None,
@@ -1215,7 +1224,7 @@ impl Path {
                 .saturating_sub(last.path.sent_packets);
             e.samples += n;
             let missing = next.path.lost_bytes.saturating_sub(last.path.lost_bytes);
-            e.account_loss(missing);
+            e.account_delivery(good, missing);
             e.idle_intervals = if missing == 0 && next.frame_tx.stream == last.frame_tx.stream {
                 e.idle_intervals.saturating_add(1)
             } else {
@@ -1630,13 +1639,14 @@ impl Paths {
         let rounds = if striped { 2 } else { 4 };
         let independent = striped && !share && !game;
         // After an outage, fresh ACKs can belong to old retransmissions.
-        // Until two small stripes fit, use another responsive route. Idle
-        // samples release the hold even if the window stays small.
+        // Use a responding sibling until the remaining burst fits in
+        // the live window. Idle samples release the hold even when
+        // the window has not yet reached two small stripes.
         let available = |p: &Path, e: Estimate| {
             let draining = independent
                 && e.loss >= 0.25
                 && e.idle_intervals < 4
-                && p.window.load(Relaxed) < downlink::PACED_BLOCK as u64;
+                && p.window.load(Relaxed) < e.recovery_bytes.max(downlink::PACED_BLOCK as u64);
             !draining && !e.no_feedback(rounds)
         };
         // Session::attach removes the path when its readers end. Probing
@@ -2200,6 +2210,18 @@ mod tests {
         assert_eq!(assign().unwrap().path.route, 1);
         first.estimate.write().idle_intervals = 0;
         first.window.store(32 << 10, Relaxed);
+        assert_eq!(assign().unwrap().path.route, 1);
+        // A handful of ACKs can reopen the window while the rest of
+        // the old flight is still ahead of any new application data.
+        first.estimate.write().account_delivery(0, 1 << 20);
+        first.window.store(160 << 10, Relaxed);
+        assert!(matches!(assign(), Err(Wait::Capacity)));
+        first.estimate.write().idle_intervals = 4;
+        assert_eq!(assign().unwrap().path.route, 1);
+        first.estimate.write().idle_intervals = 0;
+        first.estimate.write().account_delivery(512 << 10, 0);
+        assert!(matches!(assign(), Err(Wait::Capacity)));
+        first.estimate.write().account_delivery(384 << 10, 0);
         assert_eq!(assign().unwrap().path.route, 1);
         first.window.store(6 << 10, Relaxed);
         second
@@ -2935,6 +2957,7 @@ mod tests {
             lossy_intervals: 0,
             idle_intervals: 0,
             gap_credit: 0,
+            recovery_bytes: 0,
             queue: 0.,
             rate: 8e6,
             unanswered: None,
@@ -2958,20 +2981,21 @@ mod tests {
             lossy_intervals: 0,
             idle_intervals: 0,
             gap_credit: wire::BLOCK as u64,
+            recovery_bytes: 0,
             queue: 0.,
             rate: 8e6,
             unanswered: None,
             cwnd: 512 << 10,
         };
         assert!(e.spend_gap_credit(wire::BLOCK));
-        e.account_loss(0);
+        e.account_delivery(0, 0);
         assert!(!e.spend_gap_credit(1));
-        e.account_loss(1200);
+        e.account_delivery(0, 1200);
         assert!(!e.spend_gap_credit(8192));
-        e.account_loss(8192 - 1200);
+        e.account_delivery(0, 8192 - 1200);
         assert!(e.spend_gap_credit(8192));
         assert!(!e.spend_gap_credit(1));
-        e.account_loss(u64::MAX);
+        e.account_delivery(0, u64::MAX);
         assert!(e.spend_gap_credit(wire::BLOCK));
         assert!(!e.spend_gap_credit(1));
     }
@@ -2985,6 +3009,7 @@ mod tests {
             lossy_intervals: 1,
             idle_intervals: 0,
             gap_credit: 0,
+            recovery_bytes: 0,
             queue: 0.,
             rate: 8e6,
             unanswered: None,
@@ -3008,6 +3033,7 @@ mod tests {
             lossy_intervals: 0,
             idle_intervals: 0,
             gap_credit: 0,
+            recovery_bytes: 0,
             rate: 1e6,
             unanswered: None,
             cwnd: 12000,

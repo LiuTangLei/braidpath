@@ -4,8 +4,15 @@ use super::*;
 use futures_util::FutureExt;
 
 pub(super) enum Control {
-    Open { frame: Bytes, payload: usize },
-    Progress { frame: Bytes, closing: bool },
+    Open {
+        frame: Bytes,
+        payload: usize,
+    },
+    Progress {
+        frame: Bytes,
+        closing: bool,
+        gap: bool,
+    },
     Reset(u64),
 }
 
@@ -49,14 +56,16 @@ impl Control {
             Link::Direct(conn) => conn,
         };
         if bidi {
-            let (mut tx, rx) = conn.start_bi(100, frame).await?;
+            let (mut tx, rx) = conn.start_bi(CONTROL_PRIORITY, frame).await?;
             tx.finish()?;
             if let Self::Open { payload, .. } = self {
                 path.data.fetch_add(*payload as u64, Relaxed);
             }
             receipt(rx).await
         } else {
-            let mut tx = conn.start_uni(Some(100), [frame, Bytes::new()]).await?;
+            let mut tx = conn
+                .start_uni(Some(CONTROL_PRIORITY), [frame, Bytes::new()])
+                .await?;
             tx.finish()?;
             ensure!(tx.stopped().await?.is_none(), "progress refused");
             Ok(())
@@ -79,7 +88,7 @@ impl Control {
                 };
                 (*payload, initial)
             }
-            Self::Progress { frame, closing } => (frame.len(), if *closing { 2 } else { 1 }),
+            Self::Progress { frame, closing, .. } => (frame.len(), if *closing { 2 } else { 1 }),
             Self::Reset(_) => (32, 1),
         };
         let mut paths = Vec::<Arc<Path>>::new();
@@ -129,7 +138,19 @@ impl Control {
             } else {
                 break;
             };
-            if !pending.is_empty() && (paths.len() >= initial || repeat) {
+            // A lost return path can hide the very receipt that would
+            // trigger repair. Race a substantial gap once, and only on a
+            // different, responsive primary route.
+            let mirror = matches!(self, Self::Progress { gap: true, .. })
+                && paths.len() == 1
+                && !s.game
+                && !s.budget.limited
+                && !path.standby
+                && path.route != paths[0].route
+                && !path.repair_estimate().silent();
+            if mirror {
+                s.count.mirrored.fetch_add(1, Relaxed);
+            } else if !pending.is_empty() && (paths.len() >= initial || repeat) {
                 let rtt = paths.last().unwrap().estimate.read().rtt;
                 let delay = match &self {
                     Self::Open { .. } if repeat && paths.len() > 1 => Duration::from_millis(2),

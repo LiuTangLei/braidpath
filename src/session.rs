@@ -14,12 +14,15 @@ pub struct Counters {
     pub late_stripes: AtomicU64,
     pub reports: AtomicU64,
     pub feedback_batches: AtomicU64,
+    pub mirrored: AtomicU64,
     pub reported_gaps: AtomicU64,
     pub receiver_pauses: AtomicU64,
     pub peak_reorder: AtomicU64,
     pub gap_repairs: AtomicU64,
+    pub cursor_probes: AtomicU64,
     pub tail_probes: AtomicU64,
     pub rescued: AtomicU64,
+    pub withdrawn: AtomicU64,
     pub open_retries: AtomicU64,
     pub expired: AtomicU64,
     pub delivered: AtomicU64,
@@ -146,13 +149,18 @@ impl Session {
             };
             let s = self.clone();
             let client_path = web.then(|| p.clone());
-            let try_ready = tx.is_none() && p.queue_packets > 0;
+            let one_way = tx.is_none();
+            let try_ready = one_way && p.queue_packets > 0;
             let receive = async move {
                 let _hold = permit;
                 tokio::select! {
                     _ = s.stop.cancelled() => {},
                     r = stream::incoming(&s, tx, rx, client_path) => {
                         if let Err(error) = r {
+                            if one_way && stream::withdrawn(&error) {
+                                s.count.late_stripes.fetch_add(1, Relaxed);
+                                return;
+                            }
                             s.count.rejected.fetch_add(1, Relaxed);
                             *s.count.last_stream_error.lock() = Some(error.to_string());
                         }
@@ -223,13 +231,16 @@ impl Session {
             "open_retries":self.count.open_retries.load(Relaxed),
             "late_stripes":self.count.late_stripes.load(Relaxed),
             "progress_batches_tx":self.count.feedback_batches.load(Relaxed),
+            "progress_races":self.count.mirrored.load(Relaxed),
             "progress_reports_tx":self.count.reports.load(Relaxed),
             "out_of_order_reports_tx":self.count.reported_gaps.load(Relaxed),
             "receiver_pauses":self.count.receiver_pauses.load(Relaxed),
             "backpressured_streams":blocked,
             "max_reorder_bytes":self.count.peak_reorder.load(Relaxed),
             "gap_repairs_tx":self.count.gap_repairs.load(Relaxed),
+            "cursor_probes_tx":self.count.cursor_probes.load(Relaxed),
             "tail_probes_tx":self.count.tail_probes.load(Relaxed),
+            "withdrawn_stripes_tx":self.count.withdrawn.load(Relaxed),
             "pending_receive_bytes":(96<<20)-self.received.available_permits(),
             "stream_bytes_in_flight":dedicated+borrowed,
             "rescued_bytes_tx":self.count.rescued.load(Relaxed),"expired":self.count.expired.load(Relaxed),

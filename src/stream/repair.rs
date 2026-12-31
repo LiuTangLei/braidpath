@@ -6,6 +6,7 @@ use bytes::Bytes;
 
 pub const HEADER: usize = 21;
 pub const COMPLETE: u32 = 1;
+pub const WITHDRAWN: u32 = 2;
 pub const MIN: usize = 8192;
 const ROWS: usize = 4;
 

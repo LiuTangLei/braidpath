@@ -31,6 +31,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const MAX_STRIPES: usize = 512;
+// Ordinary bulk streams have non-positive priority. Keep a distinct
+// slot for every possible outstanding repair below requests and control.
+const INTERACTIVE_PRIORITY: i32 = MAX_STRIPES as i32 + 1;
+const CONTROL_PRIORITY: i32 = INTERACTIVE_PRIORITY + 1;
 pub(crate) const COPY: u8 = 11;
 const COPY_HEADER: usize = 1 + 8 + 8;
 const SMALL: usize = 384;
@@ -216,7 +220,7 @@ async fn ack(tx: Ack) -> Result<()> {
         Ack::Caddy(receipt) => return receipt.accept(),
         Ack::Direct(tx) => tx,
     };
-    tx.set_priority(100)?;
+    tx.set_priority(CONTROL_PRIORITY)?;
     match tx.write_all(&[1]).await {
         Ok(()) => tx.finish()?,
         // The peer can cancel its receipt after another copy succeeded.
@@ -520,6 +524,19 @@ async fn accept_open(s: &Arc<Session>, tx: Ack, mut rx: Reader) -> Result<()> {
         pipe.confirm_open(tx).await;
         pipe.forward(socket).await
     }
+}
+
+pub(crate) fn withdrawn(error: &anyhow::Error) -> bool {
+    use web_transport_quinn::{ReadError, ReadExactError};
+    matches!(
+        error.downcast_ref::<ReadError>(),
+        Some(ReadError::Reset(repair::WITHDRAWN))
+    ) || matches!(
+        error.downcast_ref::<ReadExactError>(),
+        Some(ReadExactError::ReadError(ReadError::Reset(
+            repair::WITHDRAWN
+        )))
+    )
 }
 
 pub async fn incoming(
@@ -1096,6 +1113,25 @@ mod tests {
                 frame.put_u32(1);
                 frame
             };
+            // Withdrawing an unfinished copy releases storage without
+            // delivering or acknowledging it. Other resets remain errors.
+            for code in [repair::WITHDRAWN, 19] {
+                let mut retired = server.open_uni().await?;
+                retired.write_all(&stripe(1)).await?;
+                while s.received.available_permits() == credit {
+                    tokio::task::yield_now().await;
+                }
+                retired.reset(code)?;
+                while s.received.available_permits() != credit {
+                    tokio::task::yield_now().await;
+                }
+                assert!(pipe.rx.is_empty());
+                assert_eq!(s.count.late_stripes.load(Relaxed), 1);
+                assert_eq!(
+                    s.count.rejected.load(Relaxed),
+                    u64::from(code != repair::WITHDRAWN)
+                );
+            }
             let mut partial = server.open_uni().await?;
             partial.write_all(&stripe(1)).await?;
             while s.received.available_permits() == credit {

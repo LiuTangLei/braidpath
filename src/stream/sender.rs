@@ -90,12 +90,17 @@ struct Write<'a> {
     sequence: u64,
     flight: Flight<'a>,
     data: Payload,
-    replacement: bool,
+    copy_priority: Option<i32>,
     cancel: CancellationToken,
 }
 
 impl Record {
-    fn write<'a>(&self, sequence: u64, flight: Flight<'a>, replacement: bool) -> Write<'a> {
+    fn write<'a>(
+        &self,
+        sequence: u64,
+        flight: Flight<'a>,
+        copy_priority: Option<i32>,
+    ) -> Write<'a> {
         // A raced copy cannot earn service on either channel. Keep
         // its reservation independent of the delivery-rate counters.
         if let Link::Caddy(channel) = &flight.path.conn {
@@ -107,7 +112,7 @@ impl Record {
             sequence,
             flight,
             data: self.data.clone(),
-            replacement,
+            copy_priority,
             cancel: self.cancel.clone(),
         }
     }
@@ -116,13 +121,21 @@ impl Record {
         &mut self,
         s: &'a Session,
         sequence: u64,
+        through: u64,
         path: Arc<Path>,
         release: Option<Instant>,
     ) -> Write<'a> {
         let mut flight = Flight::extra(path, self.data.len(), &s.capacity);
         flight.release = release;
         self.copies.push(flight.path.clone());
-        self.write(sequence, flight, true)
+        // Quinn round-robins equal priorities. A whole missing flight
+        // must not finish almost simultaneously while the receiver
+        // waits for the first stripe. Rank relative to this flow's
+        // delivery cursor so long transfers retain the same priority.
+        let ahead = sequence
+            .saturating_sub(through)
+            .min((MAX_STRIPES - 1) as u64);
+        self.write(sequence, flight, Some(MAX_STRIPES as i32 - ahead as i32))
     }
 
     fn alternate(&self, s: &Session) -> Option<Arc<Path>> {
@@ -164,7 +177,7 @@ impl Write<'_> {
     fn send_copy(&self, s: &Session, id: u64, rtt: Duration) {
         let path = &self.flight.path;
         let size = COPY_HEADER + self.data.len();
-        if self.replacement || path.queue_packets == 0 || s.game || s.budget.limited {
+        if self.copy_priority.is_some() || path.queue_packets == 0 || s.game || s.budget.limited {
             return;
         }
         let long = rtt > path::SHORT_RTT;
@@ -222,15 +235,35 @@ impl Write<'_> {
     }
 
     async fn run(self, s: &Session, id: u64, paused: &watch::Sender<u64>) -> (u64, Result<()>) {
+        let mut submitted = None;
         let r = tokio::select! {
             biased;
-            _=self.cancel.cancelled()=>Ok(()),
-            res=self.put(s,id,paused)=>res,
+            _=self.cancel.cancelled()=> {
+                // Dropping a finished stream leaves Quinn retransmitting it.
+                // Once the record leaves the ledger, a silent path need not
+                // replay its old flight ahead of new data on reconnection.
+                if let Some(mut tx) = submitted
+                    && !self.ordered && !s.game && !s.budget.limited
+                    && self.data.len() > INTERACTIVE_MAX
+                    && self.flight.path.repair_estimate().silent()
+                    && tx.reset(repair::WITHDRAWN).is_ok()
+                {
+                    s.count.withdrawn.fetch_add(1, Relaxed);
+                }
+                Ok(())
+            },
+            res=self.put(s,id,paused,&mut submitted)=>res,
         };
         (self.sequence, r)
     }
 
-    async fn put(&self, s: &Session, id: u64, paused: &watch::Sender<u64>) -> Result<()> {
+    async fn put(
+        &self,
+        s: &Session,
+        id: u64,
+        paused: &watch::Sender<u64>,
+        submitted: &mut Option<web_transport_quinn::SendStream>,
+    ) -> Result<()> {
         if let Some(at) = self.flight.release
             && at > Instant::now()
         {
@@ -240,18 +273,16 @@ impl Write<'_> {
         let n = self.data.len();
         s.budget.acquire(p.group, n).await;
         let priority = if n <= INTERACTIVE_MAX {
-            Some(10)
-        } else if self.replacement {
-            Some(5)
+            Some(INTERACTIVE_PRIORITY)
         } else {
-            None
+            self.copy_priority
         };
         let health = *p.estimate.read();
         if (1..=SMALL).contains(&n) {
             self.send_copy(s, id, health.rtt);
         }
         let parity = matches!(p.conn, Link::Direct(_))
-            && !self.replacement
+            && self.copy_priority.is_none()
             && n >= repair::MIN
             && !s.game
             && !s.budget.limited
@@ -278,7 +309,7 @@ impl Write<'_> {
                 if p.queue_packets != 0
                     && health.rtt <= net::ACK_DELAY
                     && !parity
-                    && !self.replacement
+                    && self.copy_priority.is_none()
                     && n >= 8192 =>
             {
                 // A busy QUIC driver can hold its connection lock while
@@ -287,9 +318,9 @@ impl Write<'_> {
                 let conn = (**conn).clone();
                 let path = p.clone();
                 let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-                    let tx = conn.start_uni(priority, parts).await?;
+                    let mut tx = conn.start_uni(priority, parts).await?;
                     path.data.fetch_add(n as u64, Relaxed);
-                    finish(tx).await
+                    finish(&mut tx).await
                 }));
                 return task.await?;
             }
@@ -310,10 +341,11 @@ impl Write<'_> {
             }
         };
         p.data.fetch_add(n as u64, Relaxed);
-        if self.replacement {
+        if self.copy_priority.is_some() {
             s.count.rescued.fetch_add(n as u64, Relaxed);
         }
-        let Some(mut tx) = tx else { return Ok(()) };
+        let Some(tx) = tx else { return Ok(()) };
+        let tx = submitted.insert(tx);
         if parity {
             // Only protect a still-outstanding tail when the source pauses.
             let end = self.end;
@@ -342,7 +374,7 @@ impl Write<'_> {
     }
 }
 
-async fn finish(mut tx: web_transport_quinn::SendStream) -> Result<()> {
+async fn finish(tx: &mut web_transport_quinn::SendStream) -> Result<()> {
     tx.finish()?;
     // This releases path admission only. The record stays in the
     // flow ledger until a receiver snapshot confirms storage.
@@ -474,16 +506,10 @@ impl Ledger {
         self.sent_bytes += n as u64;
         // A completed stream write can still be queued in QUIC. Charge only
         // the original record, until selective receipt or cancellation.
-        let ordered = if self.ordered_udp
-            && !s.game
-            && !s.budget.limited
-            && let Link::Caddy(c) = &flight.path.conn
-        {
+        let ordered = self.ordered_udp && !s.game && !s.budget.limited;
+        if ordered && let Link::Caddy(c) = &flight.path.conn {
             c.ordered_pending.fetch_add(n as u64, Relaxed);
-            true
-        } else {
-            false
-        };
+        }
         let mut record = Record {
             ordered,
             round: flight
@@ -502,7 +528,7 @@ impl Ledger {
             retry: false,
             tail_probes: 0,
         };
-        let mut writes = vec![record.write(sequence, flight, false)];
+        let mut writes = vec![record.write(sequence, flight, None)];
         if n > 0 && parallel(s, n) {
             let first = record.path.clone();
             let health = *first.estimate.read();
@@ -517,7 +543,13 @@ impl Ledger {
                 && (s.game || health.protection_loss(n) >= 0.025)
                 && !health.standing_queue(first.conn.min_rtt())
             {
-                writes.push(record.copy(s, sequence, first.clone(), Some(issued + COPY_DELAY)));
+                writes.push(record.copy(
+                    s,
+                    sequence,
+                    self.through,
+                    first.clone(),
+                    Some(issued + COPY_DELAY),
+                ));
                 // On an asymmetric path, the fastest direction can have
                 // a slow reverse leg. Waiting a quarter of that round for
                 // the first retry penalizes a sparse exchange twice.
@@ -533,6 +565,7 @@ impl Ledger {
                     writes.push(record.copy(
                         s,
                         sequence,
+                        self.through,
                         first.clone(),
                         Some(issued + Duration::from_millis(5)),
                     ));
@@ -561,7 +594,7 @@ impl Ledger {
                     && matches!(first.conn, Link::Caddy(_))
                     && record.copies.is_empty())
                 .then_some(issued + COPY_DELAY);
-                writes.push(record.copy(s, sequence, other, release));
+                writes.push(record.copy(s, sequence, self.through, other, release));
             }
         }
         self.records.insert(sequence, record);
@@ -615,7 +648,7 @@ impl Ledger {
             {
                 r.tail_probes += 1;
                 s.count.tail_probes.fetch_add(1, Relaxed);
-                writes.push(r.copy(s, sequence, path, None));
+                writes.push(r.copy(s, sequence, self.through, path, None));
                 continue;
             }
             if !r.copies.is_empty()
@@ -626,17 +659,22 @@ impl Ledger {
             {
                 continue;
             }
-            let reported = !s.game
-                && !s.budget.limited
+            let can_probe = !s.game && !s.budget.limited;
+            let reported = can_probe
                 && sequence < self.held_to
                 && age >= rtt
                 && self
                     .gap_since
                     .is_some_and(|at| now.duration_since(at) >= rtt / 2);
-            // Newer data arrived on another leg but this one has not
-            // acknowledged a byte for a full round. Move the missing
-            // flight while the independent primary still has room.
-            let interrupted = reported
+            // If the entire outstanding tail is on the failed route,
+            // nothing can arrive beyond the cursor to signal a gap.
+            // Probe only that cursor and charge it to the path's single
+            // speculative block. A reported gap can move a whole flight.
+            let cursor = can_probe
+                && sequence != 0
+                && sequence == self.through
+                && self.held_to <= self.through;
+            let interrupted = (reported || cursor)
                 && !lost
                 && !urgent
                 && !self.ordered_udp
@@ -663,7 +701,8 @@ impl Ledger {
                     .checked_sub(r.end)
                     .is_some_and(|left| left < 512 * 1024);
             let isolated = urgent && age >= rtt + rtt / 4 + Duration::from_millis(4);
-            if !(lost || gap || tail || isolated) {
+            let pressure = gap || interrupted;
+            if !(lost || pressure || tail || isolated) {
                 continue;
             }
             let Some(alt) = r.alternate(s) else {
@@ -704,8 +743,8 @@ impl Ledger {
                 && (alt.standby
                     || alt.route == first.route
                     || other.silent()
-                    || !alt.repair_room(n, other, gap)
-                    || !gap
+                    || !alt.repair_room(n, other, pressure)
+                    || !pressure
                         && (other.loss >= 0.025
                             || other.standing_queue(alt.conn.min_rtt())
                             || !(other.rtt + other.rtt / 4 < e.rtt
@@ -716,14 +755,21 @@ impl Ledger {
             // Only speculative gap repair borrows against path loss.
             // Failure recovery and short exchanges must remain live even
             // when the path has stopped reporting outcomes altogether.
-            if gap && !lost && !interrupted && !urgent && !tail && !first.spend_gap_credit(n) {
+            let speculative = if interrupted {
+                !reported
+            } else {
+                gap && !lost && !urgent && !tail
+            };
+            if speculative && !first.spend_gap_credit(n) {
                 continue;
             }
             if gap {
                 s.count.gap_repairs.fetch_add(n as u64, Relaxed);
+            } else if interrupted {
+                s.count.cursor_probes.fetch_add(n as u64, Relaxed);
             }
             r.retry = false;
-            writes.push(r.copy(s, sequence, alt, None));
+            writes.push(r.copy(s, sequence, self.through, alt, None));
             repaired += n;
             if repaired >= 256 * 1024 {
                 break;
@@ -1076,7 +1122,7 @@ mod tests {
                 .records
                 .get_mut(&0)
                 .unwrap()
-                .copy(&s, 0, other.clone(), None),
+                .copy(&s, 0, 0, other.clone(), None),
         );
         assert_eq!(b.channel.ordered_pending.load(Relaxed), 0);
         assert_eq!(a.channel.reserved.load(Relaxed), 2400);
@@ -1139,7 +1185,7 @@ mod tests {
             );
             if let Some(write) = writes.first() {
                 assert_eq!(write.sequence, 0);
-                assert!(write.replacement);
+                assert!(write.copy_priority.is_some());
                 assert!(!Arc::ptr_eq(&first, &write.flight.path));
             }
             assert!(ledger.repair(&s, 0)?.is_empty());
@@ -1184,12 +1230,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reported_gap_can_switch_a_silent_flight_to_an_independent_route() -> Result<()> {
+    async fn missing_file_flight_precedes_new_bulk_in_delivery_order() -> Result<()> {
+        let s = Session::new([8; 16], false, None, path::Budget::new(None, vec![]));
+        let ingress = crate::server::caddy::Ingress::new("127.0.0.1:443".parse()?, |_| true, None);
+        let open = |route| Path::new(ingress.channel.clone(), 0, "test".into(), route, false, 256);
+        let first = open(0);
+        s.paths.0.write().extend([first.clone(), open(1)]);
+        let mut ledger = Ledger {
+            through: 1 << 40,
+            ..Ledger::default()
+        };
+        for seq in ledger.through..ledger.through + 4 {
+            let flight = Flight::extra(first.clone(), BLOCK, &s.capacity);
+            let data = Payload::new(BytesMut::zeroed(BLOCK), 0, 1, seq);
+            let credit = Arc::new(Semaphore::new(1)).try_acquire_owned()?;
+            let writes = ledger.insert(&s, seq, flight, data, credit);
+            assert!(writes[0].copy_priority.is_none());
+            ledger.records.get_mut(&seq).unwrap().retry = true;
+        }
+        let repairs = ledger.repair(&s, 0)?;
+        assert_eq!(repairs.len(), 4);
+        let mut previous = INTERACTIVE_PRIORITY;
+        for repair in repairs {
+            let priority = repair.copy_priority.unwrap();
+            assert!((1..previous).contains(&priority));
+            previous = priority;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_silent_flight_can_switch_only_to_an_independent_route() -> Result<()> {
         use crate::server::caddy::Ingress;
 
-        for (same_route, resumed, expected) in
-            [(true, false, 0), (false, true, 0), (false, false, 1)]
-        {
+        for (same_route, resumed, reported, credit, expected) in [
+            (true, false, true, false, 0),
+            (false, true, true, false, 0),
+            (false, false, true, false, 1),
+            (true, false, false, true, 0),
+            (false, true, false, true, 0),
+            (false, false, false, false, 0),
+            (false, false, false, true, 1),
+        ] {
             let s = Session::new([8; 16], false, None, path::Budget::new(None, vec![]));
             let ingress = Ingress::new("127.0.0.1:443".parse()?, |_| true, None);
             let open =
@@ -1200,18 +1282,24 @@ mod tests {
             s.paths.0.write().extend([first.clone(), second.clone()]);
             let round = Duration::from_millis(200);
             first.estimate.write().rtt = round;
-            let mut ledger = Ledger::default();
+            let mut ledger = Ledger {
+                through: if reported { 0 } else { 4 },
+                ..Ledger::default()
+            };
+            if !credit {
+                assert!(first.spend_gap_credit(BLOCK));
+            }
             let flight = Flight::extra(first.clone(), 16 << 10, &s.capacity);
             let data = Payload::new(BytesMut::zeroed(16 << 10), 0, 1, 4);
             let credit = Arc::new(Semaphore::new(1)).try_acquire_owned()?;
             let original = ledger.insert(&s, 4, flight, data, credit);
             assert_eq!(original.len(), 1);
-            // The first speculative stripe is already spent on another flow.
-            assert!(first.spend_gap_credit(BLOCK));
             let now = Instant::now();
             ledger.records.get_mut(&4).unwrap().issued = now - round * 2;
-            ledger.held_to = 6;
-            ledger.gap_since = Some(now - round);
+            if reported {
+                ledger.held_to = 6;
+                ledger.gap_since = Some(now - round);
+            }
             assert!(ledger.repair(&s, 0)?.is_empty());
             first.estimate.write().pending(now - round - round / 2, 0);
             assert!(!first.repair_estimate().silent());
@@ -1223,6 +1311,11 @@ mod tests {
             if let Some(repair) = repairs.first() {
                 assert!(Arc::ptr_eq(&repair.flight.path, &second));
                 assert!(ledger.repair(&s, 0)?.is_empty());
+                if !reported {
+                    assert!(!first.spend_gap_credit(BLOCK));
+                    assert_eq!(s.count.gap_repairs.load(Relaxed), 0);
+                    assert_eq!(s.count.cursor_probes.load(Relaxed), 16 << 10);
+                }
             }
         }
         Ok(())
