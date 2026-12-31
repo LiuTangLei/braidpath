@@ -113,6 +113,30 @@ fn endpoint() -> Result<quinn::EndpointConfig> {
     cfg.max_udp_payload_size(MAX_PROBE)?;
     Ok(cfg)
 }
+// A transparent relay can fragment a large probe on its last hop.
+// The ACK then proves reassembly, not a larger path MTU. Advertise no
+// more than our route can carry. Look up the route without sending a
+// packet or connecting the endpoint that Quinn will own.
+#[cfg(target_os = "linux")]
+fn route_payload(local: SocketAddr, remote: SocketAddr, device: Option<&str>) -> Result<u16> {
+    use rustix::net::sockopt;
+    let route = socket(local, device)?;
+    route.connect(remote)?;
+    let mtu = if remote.is_ipv4() {
+        sockopt::ip_mtu(&route)?
+    } else {
+        sockopt::ipv6_mtu(&route)?
+    };
+    Ok(receive_payload(remote, mtu))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn receive_payload(remote: SocketAddr, mtu: u32) -> u16 {
+    let headers = if remote.is_ipv4() { 20 + 8 } else { 40 + 8 };
+    mtu.saturating_sub(headers)
+        .clamp(1200, u32::from(MAX_PROBE)) as u16
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Traffic {
     Stream,
@@ -504,7 +528,18 @@ impl Dialer {
             } else {
                 None
             };
-            Endpoint::new(self.endpoint.clone(), None, socket, self.driver.clone())?
+            let endpoint = self.endpoint.clone();
+            #[cfg(target_os = "linux")]
+            let endpoint = {
+                let mut cfg = endpoint;
+                if cfg.get_max_udp_payload_size() == u64::from(MAX_PROBE)
+                    && let Ok(limit) = route_payload(local, remote, uplink.device.as_deref())
+                {
+                    cfg.max_udp_payload_size(limit)?;
+                }
+                cfg
+            };
+            Endpoint::new(endpoint, None, socket, self.driver.clone())?
         };
         Ok(endpoint.connect_with(config.clone(), remote, name)?)
     }
@@ -701,6 +736,18 @@ pub async fn get(entrance: SocketAddr, name: String, ca: PathBuf) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receive_limit_accounts_for_the_ip_family_and_the_local_route() {
+        let v4 = SocketAddr::from(([192, 0, 2, 1], 443));
+        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 443));
+        assert_eq!(receive_payload(v4, 1500), 1472);
+        assert_eq!(receive_payload(v4, 1492), 1464);
+        assert_eq!(receive_payload(v6, 1500), 1452);
+        assert_eq!(receive_payload(v6, 1280), 1232);
+        assert_eq!(receive_payload(v4, 9000), MAX_PROBE);
+        assert_eq!(receive_payload(v6, 1200), 1200);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
