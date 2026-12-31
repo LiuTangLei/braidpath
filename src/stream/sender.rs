@@ -806,6 +806,9 @@ pub(super) async fn send<R: AsyncRead + Unpin>(
         }
         let queued = bulk && turn.is_none();
         let assigned = (dispatch && !queued && !ready.is_empty()).then(|| {
+            if bytes <= INTERACTIVE_MAX && ordered_udp && !s.game && !s.budget.limited {
+                return s.paths.assign_small(bytes, true, &s.capacity);
+            }
             s.paths
                 .assign(bytes, finishing, sent - ledger.through, s.game, &s.capacity)
         });

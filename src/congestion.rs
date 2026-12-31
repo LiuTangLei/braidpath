@@ -1528,6 +1528,32 @@ impl Window {
         }
     }
 
+    // After a delay step the old, shorter round timer can split one
+    // ordered flight over two rounds. Require a real backlog and half
+    // a window in use, even when neither half reached the busy threshold.
+    fn ordered_delay_step(&self, since_cut: Duration, previous: Duration) -> Option<Duration> {
+        // A delayed ACK can stretch the first minimum or the moving
+        // average. Reject a rising queue and only keep the lower estimate.
+        let low = self.round_min.min(previous);
+        let tolerance = crate::net::ACK_DELAY / 4;
+        (crate::path::short_ordered_rtt(self.min_rtt)
+            && low != Duration::MAX
+            && low.min(self.mean) >= self.base + self.base.max(crate::net::ACK_DELAY)
+            && self.round_min.saturating_sub(previous) <= tolerance
+            && previous.saturating_sub(self.round_min) <= crate::net::ACK_DELAY
+            && low.saturating_sub(self.mean) <= tolerance
+            && self.mean.saturating_sub(low) <= crate::net::ACK_DELAY
+            && self.loss_missing == 0
+            && self.loss_fraction < 0.01
+            && self.acked >= self.mtu
+            && self.peak.max(self.acked) * 2 >= self.cwnd
+            && since_cut >= 4 * self.mean
+            && self.feedback.get().is_some_and(|f| {
+                f.ordered_payload.is_some() && f.pending.load(Relaxed) >= self.cwnd
+            }))
+        .then_some(low.min(self.mean))
+    }
+
     fn finish_round(&mut self, now: Instant) {
         // The receive grant uses the same evidence as this round, without
         // taking Quinn's connection lock for an extra controller snapshot.
@@ -1547,8 +1573,8 @@ impl Window {
         // least affected by ACK coalescing. Let one full subsequent flight
         // confirm a rise before cutting a long, noisy path. Never use this
         // filter to suppress ECN, persistent loss or a severe loss event.
-        let low = self.round_min.min(self.previous_min);
-        self.previous_min = self.round_min;
+        let previous_min = std::mem::replace(&mut self.previous_min, self.round_min);
+        let low = self.round_min.min(previous_min);
         let mean_delay = self.mean.saturating_sub(self.base).as_secs_f64();
         let low_delay = self.mean.min(low).saturating_sub(self.base).as_secs_f64();
         // Waiting two flights costs very little on a stable short path,
@@ -1829,8 +1855,8 @@ impl Window {
         let floor = self.delivered_rate * (base + goal * 0.5);
         // A drained, loss-free flight gives fresh propagation evidence. If
         // the path got longer, release the old floor and resume discovery.
-        if active
-            && !discovery
+        let since_cut = now.saturating_duration_since(self.last_cut);
+        if !discovery
             && self.lost == 0
             && self.cwnd <= 10 * self.mtu
             // A competing stream can keep the queue above target even
@@ -1838,9 +1864,11 @@ impl Window {
             // but allow discovery again if the RTT has doubled.
             && (!shared_upload || queue >= base)
             && queue > goal
-            && now.saturating_duration_since(self.last_cut) > Duration::from_secs(1)
+            && let Some(new_low) = (active && since_cut > Duration::from_secs(1))
+                .then_some(self.mean)
+                .or_else(|| self.ordered_delay_step(since_cut, previous_min))
         {
-            self.low.current_low = self.mean;
+            self.low.current_low = new_low;
             self.low.previous_low = Duration::MAX;
             self.startup = true;
             self.clear_history();
@@ -5428,6 +5456,106 @@ mod tests {
         assert_eq!(w.feedback.get().unwrap().floor_us.load(Relaxed), 104_000);
         w.observe_delay(now + Duration::from_millis(2100), first);
         assert_eq!(w.base, first);
+    }
+
+    #[test]
+    fn a_small_ordered_flight_needs_two_consistent_rounds_to_follow_a_delay_step() {
+        let start = Instant::now();
+        let base = Duration::from_millis(6);
+        let high = Duration::from_millis(28);
+        let now = start + Duration::from_millis(400);
+        for case in [
+            "delayed",
+            "split",
+            "sparse",
+            "spike",
+            "idle",
+            "loss",
+            "rising",
+            "file",
+            "recovery",
+            "missing",
+            "small_step",
+            "queue",
+            "narrow",
+            "long",
+            "local",
+            "late_ack",
+            "no_previous",
+            "stale",
+        ] {
+            let base = match case {
+                "queue" => Duration::from_millis(14),
+                "narrow" => Duration::from_millis(12),
+                "long" => Duration::from_millis(22),
+                _ => base,
+            };
+            let mut w = Window::new(start, 1200);
+            w.observe_delay(start, base);
+            w.min_rtt = match case {
+                "queue" => Duration::from_millis(6),
+                "local" => Duration::from_millis(2),
+                _ => base,
+            };
+            let minimum = w.min_rtt;
+            w.startup = false;
+            w.cwnd = 8 * w.mtu;
+            w.acked = match case {
+                "split" => w.cwnd / 2,
+                "sparse" => w.mtu,
+                _ => w.cwnd,
+            };
+            let high = match case {
+                "small_step" => base + Duration::from_millis(5),
+                "queue" => base + Duration::from_millis(10),
+                "long" => 2 * base,
+                _ => high,
+            };
+            w.mean = if case == "late_ack" {
+                high + Duration::from_millis(5)
+            } else {
+                high
+            };
+            w.round_min = high;
+            w.previous_min = match case {
+                "spike" => base,
+                "rising" => high - Duration::from_millis(5),
+                "late_ack" => high + Duration::from_millis(6),
+                "no_previous" => Duration::MAX,
+                "stale" => high + Duration::from_millis(11),
+                _ => high,
+            };
+            if case == "loss" {
+                w.lost = w.mtu;
+            }
+            if case == "missing" {
+                w.loss_missing = w.mtu;
+            }
+            if case == "recovery" {
+                w.last_cut = now - high;
+            }
+            w.datagrams.store(case != "file", Relaxed);
+            let pending = if case == "idle" { 0 } else { 2 * w.cwnd };
+            let feedback = Feedback {
+                ordered_payload: (case != "file").then(|| Arc::new(AtomicU64::new(65536))),
+                pending: Arc::new(AtomicU64::new(pending)),
+                ..Default::default()
+            };
+            assert!(w.feedback.set(feedback).is_ok());
+            let sample = w.mean;
+            w.finish_round(now);
+            w.observe_delay(now + sample, sample);
+            assert_eq!(
+                w.base,
+                if matches!(case, "delayed" | "split" | "late_ack") {
+                    high
+                } else {
+                    base
+                },
+                "{case}"
+            );
+            assert_eq!(w.min_rtt, minimum);
+        }
     }
 
     #[test]

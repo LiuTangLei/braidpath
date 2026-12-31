@@ -384,6 +384,12 @@ pub const FLOOR_MARGIN: Duration = Duration::from_micros(600);
 const SERVICE_IDLE: Duration = Duration::from_secs(30);
 const OPENING_BYTES: u64 = 1 << 20;
 
+// The old flight timer can run several times before a delayed ACK
+// returns here. Leave LAN bursts and longer shared queues alone.
+pub(crate) fn short_ordered_rtt(minimum: Duration) -> bool {
+    minimum > VERY_SHORT_RTT && minimum <= net::ACK_DELAY
+}
+
 // MAX_DATA cannot be revoked. Leave room for a renewal but avoid
 // filling a slow link's queue before the first rate sample.
 pub fn initial_grant(base: Duration) -> u32 {
@@ -1555,6 +1561,32 @@ impl Paths {
         Some(paths[1 - index].clone())
     }
 
+    pub fn assign_small<'a>(
+        &self,
+        bytes: usize,
+        ordered: bool,
+        capacity: &'a Notify,
+    ) -> std::result::Result<Flight<'a>, Wait> {
+        // A delay step can leave several flights waiting inside Quinn on
+        // one leg. Bound new ordered writes by the live window. Keep a
+        // second flight for delayed ACKs. Repairs and FIN never wait here.
+        self.select(bytes, true, &[], |p| {
+            if ordered
+                && bytes > 0
+                && p.conn.webtransport_client()
+                && p.flight.load(Relaxed) >= 2 * p.window.load(Relaxed)
+                && short_ordered_rtt(p.conn.min_rtt())
+            {
+                return false;
+            }
+            // Session::attach retires disconnected paths. Avoid locking
+            // both QUIC drivers just to rank two busy file paths.
+            p.queue_packets > 0 || p.conn.active()
+        })
+        .map(|p| Flight::extra(p, bytes, capacity))
+        .ok_or(Wait::Capacity)
+    }
+
     pub fn assign<'a>(
         &self,
         bytes: usize,
@@ -1564,13 +1596,7 @@ impl Paths {
         capacity: &'a Notify,
     ) -> std::result::Result<Flight<'a>, Wait> {
         if bytes <= INTERACTIVE_MAX {
-            // Session::attach retires disconnected paths. For a new,
-            // recoverable record avoid taking both QUIC driver locks
-            // just to rank two busy WebTransport paths.
-            return self
-                .select(bytes, true, &[], |p| p.queue_packets > 0 || p.conn.active())
-                .map(|p| Flight::extra(p, bytes, capacity))
-                .ok_or(Wait::Capacity);
+            return self.assign_small(bytes, false, capacity);
         }
         let paths = self.0.read();
         let pair = companions(&paths);
