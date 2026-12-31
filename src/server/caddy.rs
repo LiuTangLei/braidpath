@@ -236,7 +236,11 @@ impl Channel {
         // Loss history can outlive the stall. Use both connections only
         // while recent receipts still show a gap.
         let base = Duration::from_micros(self.min_us.load(Relaxed));
-        let lifetime = if base > crate::path::SHORT_RTT {
+        let lifetime = if base > crate::path::SHORT_RTT && base <= crate::path::MEASURE_INTERVAL {
+            // The first repair can close the gap while recovery is
+            // still holding the primary sender below its usual rate.
+            12 * base
+        } else if base > crate::path::SHORT_RTT {
             (4 * base).min(crate::path::DUPLEX_IDLE)
         } else {
             crate::path::DUPLEX_IDLE
@@ -592,13 +596,20 @@ mod tests {
         assert!(matches!(assign(), Err(Wait::Capacity)));
         a.complete(0, true, true);
         a.channel.record_gap();
-        b.channel.reserved.store(4 * BLOCK as u64, Relaxed);
+        // A fast primary lends at most six records after a confirmed gap.
+        b.channel.reserved.store(5 * BLOCK as u64, Relaxed);
+        assert!(Arc::ptr_eq(&assign().unwrap().path, &standby));
+        b.channel.reserved.store(6 * BLOCK as u64, Relaxed);
         assert!(matches!(assign(), Err(Wait::Capacity)));
         b.channel.reserved.store(0, Relaxed);
         primary.service.store(2_000_000, Relaxed);
         assert!(matches!(assign(), Err(Wait::Capacity)));
         primary.service.store(5_000_000, Relaxed);
+        // 5 MB/s over 32 ms gives a 120 kB standby budget.
+        b.channel.reserved.store(119_999, Relaxed);
         assert!(Arc::ptr_eq(&assign().unwrap().path, &standby));
+        b.channel.reserved.store(120_000, Relaxed);
+        assert!(matches!(assign(), Err(Wait::Capacity)));
         b.channel.reserved.store(2 * BLOCK as u64, Relaxed);
         assert!(matches!(assign(), Err(Wait::Capacity)));
     }

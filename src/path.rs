@@ -1426,12 +1426,12 @@ fn companion_limit([primary, other]: [&Path; 2]) -> Option<u64> {
                     return None;
                 }
                 if base <= MEASURE_INTERVAL {
-                    // Cover at most half a confirmed flight, up to four
+                    // Budget three quarters of a confirmed flight, up to six
                     // records. Leave one opportunity on a slower path.
                     return (rate > startup::MAX_RATE
                         && pending
-                            < ((rate as f64 * base.as_secs_f64() / 2.) as u64)
-                                .clamp(block, 4 * block))
+                            < ((rate as f64 * base.as_secs_f64() * 0.75) as u64)
+                                .clamp(block, 6 * block))
                     .then_some(32);
                 }
                 return Some(128);
