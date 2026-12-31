@@ -571,7 +571,13 @@ else
     fi
 fi
 case "$service" in
-    systemd) say 'Start: systemctl enable --now braidpath.service';;
+    systemd)
+        if [ "$fresh" = 0 ] && systemctl is-active --quiet braidpath.service; then
+            say 'Service is active. Restarting disconnects clients.'
+            say 'When ready: systemctl restart braidpath.service'
+        else
+            say 'Start: systemctl enable --now braidpath.service'
+        fi;;
     openrc) say 'Start: rc-update add braidpath default && rc-service braidpath start';;
     procd) say 'Start: /etc/init.d/braidpath enable && /etc/init.d/braidpath start';;
     rc) say 'Start: sysrc braidpath_enable=YES && service braidpath start';;

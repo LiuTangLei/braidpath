@@ -81,7 +81,7 @@ $bp = "$env:LOCALAPPDATA\BraidPath-1.1"
 & "$bp\braidpath.exe" self-test
 ```
 
-Unix 上已在运行的进程在手动重启后才会使用新程序。按需用 `--version v1.1.1` 或 `-Version v1.1.1` 重新安装上一个补丁版本。回退前若使用了新选项，请先检查旧程序的帮助。1.1.0 未提供 `self-test`。
+Unix 上已在运行的进程在手动重启后才会使用新程序。使用 systemd 时，先安排好会中断连接的重启时间，再执行 `systemctl restart braidpath.service`，用 `systemctl status braidpath.service` 核对新的主进程。对正在运行的服务，`enable --now` 不会切换程序。按需用 `--version v1.1.1` 或 `-Version v1.1.1` 重新安装上一个补丁版本。回退前若使用了新选项，请先检查旧程序的帮助。1.1.0 未提供 `self-test`。
 
 卸载前先停止手动运行的进程。Unix 使用 `sh install.sh --prefix "$bp" --remove`，Windows 使用 `.\install.ps1 -InstallDir $bp -Remove`。Unix 卸载扩展时加上原 `--component` 选项。卸载会移除对应程序及受管的启动入口，配置、密钥、令牌和状态仍保留在磁盘。
 
