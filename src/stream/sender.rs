@@ -731,6 +731,7 @@ pub(super) async fn send<R: AsyncRead + Unpin>(
     mut reader: R,
     ordered_udp: bool,
 ) -> Result<()> {
+    let framed = flow.ordered.get().is_some();
     let mut reports = flow.feedback.subscribe();
     let chunk = s
         .budget
@@ -827,6 +828,15 @@ pub(super) async fn send<R: AsyncRead + Unpin>(
             } else if !s.game && !s.budget.limited {
                 idle = Some(tokio::time::Instant::now() + Duration::from_millis(14));
             }
+            if framed
+                && size != 0
+                && let Some(target) = ordered::due(sequence)
+                && let Some(last) = ledger.records.get(&target)
+            {
+                ordered::protect(s, id, target, &last.path, &last.data, |seq| {
+                    ledger.records.get(&seq).map(|record| &*record.data)
+                });
+            }
             for write in ledger.insert(s, sequence, flight, data, credit) {
                 pending.push(write.run(s, id, &paused));
             }
@@ -906,7 +916,14 @@ pub(super) async fn send<R: AsyncRead + Unpin>(
             // first full stripe is still waiting for its delivery receipt.
             _ = capacity, if wait_capacity => {}
             grant = s.bulk_turn.acquire(), if queued => turn = Some(grant?),
-            credit = read_chunk(s, flow, &mut reader, &mut buffer, limit, headroom), if can_read => {
+            credit = async {
+                if framed {
+                    ordered::read(&mut reader, &mut buffer, headroom).await?;
+                    flow.credit(s, buffer.len() - headroom).await
+                } else {
+                    read_chunk(s, flow, &mut reader, &mut buffer, limit, headroom).await
+                }
+            }, if can_read => {
                 match credit {
                     Ok(credit) => {
                         // A connection may open while idle and only receive its

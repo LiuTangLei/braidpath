@@ -19,7 +19,24 @@ func (w *responseWriter) BeginBraidPath(report func(sent, lost, cwnd, rttUS, dat
 			end()
 		}
 	}
-	return release, conn.NewBraidPathLossReader(), conn.NewBraidPathWriter(), conn.NewBraidPathSampler(report)
+	beginRecord = conn.NewBraidPathWriter()
+	if route, ok := w.conn.siteRoute(); ok {
+		traffic := w.conn.bpTraffic
+		demand := traffic.join(route)
+		closeSession := release
+		release = func() {
+			traffic.leave(route)
+			closeSession()
+		}
+		write := beginRecord
+		beginRecord = func(id quic.StreamID, bulk, shortRecord, ordered bool) func() {
+			if bulk && !ordered && demand.tunnelWrite() {
+				conn.NoteBraidPathSite()
+			}
+			return write(id, bulk, shortRecord, ordered)
+		}
+	}
+	return release, conn.NewBraidPathLossReader(), beginRecord, conn.NewBraidPathSampler(report)
 }
 
 func (s *stateTrackingStream) braidPathInput(id uint64, input func([]byte) bool) func([]byte) bool {

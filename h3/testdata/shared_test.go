@@ -48,6 +48,7 @@ func TestSharedConnection(t *testing.T) {
 		RootCAs: roots, ServerName: "localhost", NextProtos: []string{"h3"},
 	}, &quic.Config{
 		EnableDatagrams: true, EnableStreamResetPartialDelivery: true, RequireStreamCreditRelease: true,
+		MaxStreamReceiveWindow: 256 << 10, InitialStreamReceiveWindow: 128 << 10,
 	})
 	check(err)
 	defer q.CloseWithError(0, "done")
@@ -131,12 +132,23 @@ func TestSharedConnection(t *testing.T) {
 		t.Fatal("original session failed to attach")
 	}
 	site("attached")
+	// Hold more than a stream window unread. Both the next site request
+	// and the attached tunnel must make progress on this same connection.
+	large := bytes.Repeat([]byte("download"), 128<<10)
+	req, err := http.NewRequestWithContext(ctx, "POST", origin+"/api/check", bytes.NewReader(large))
+	check(err)
+	held, err := c.RoundTrip(req)
+	check(err)
+	defer held.Body.Close()
+	if held.StatusCode != http.StatusCreated {
+		t.Fatalf("shared POST returned %d", held.StatusCode)
+	}
 	// Send a BraidPath direction pulse. The reply echoes the send timestamp.
 	const pulse, replyPulse = 7, 8
 	var probe [17]byte
 	probe[0], probe[8] = pulse, 93
 	check(s.SendDatagram(probe[:]))
-	site("after datagram")
+	request("GET", "/transport", nil, 200, []byte("home"))
 	for {
 		data, err := s.ReceiveDatagram(ctx)
 		check(err)
@@ -144,6 +156,12 @@ func TestSharedConnection(t *testing.T) {
 			break
 		}
 	}
+	got, err := io.ReadAll(held.Body)
+	check(err)
+	if !bytes.Equal(got, large) {
+		t.Fatalf("paused response changed, got %d bytes", len(got))
+	}
+	site("after datagram")
 	check(s.CloseWithError(0, "done"))
 	site("closed")
 	s = qualify()

@@ -24,6 +24,8 @@ pub struct Counters {
     pub expired: AtomicU64,
     pub delivered: AtomicU64,
     pub recovered: AtomicU64,
+    pub ordered_parity: AtomicU64,
+    pub ordered_recovered: AtomicU64,
     pub repaired_stream_bytes: AtomicU64,
     pub rejected: AtomicU64,
     pub last_stream_error: Mutex<Option<String>>,
@@ -182,6 +184,8 @@ impl Session {
                     self.started.elapsed().as_micros() as u64,
                     &self.measured,
                 );
+            } else if data.first() == Some(&stream::ordered::PARITY) {
+                stream::ordered::receive(self, data);
             } else if data.first() == Some(&stream::COPY) {
                 // Ordered UDP has no bulk queue grant. A short copy can still
                 // advance an existing WebTransport stream's delivery cursor.
@@ -231,6 +235,8 @@ impl Session {
             "rescued_bytes_tx":self.count.rescued.load(Relaxed),"expired":self.count.expired.load(Relaxed),
             "datagrams_delivered":self.count.delivered.load(Relaxed),
             "recovered_fragments":self.count.recovered.load(Relaxed),
+            "ordered_parity_tx":self.count.ordered_parity.load(Relaxed),
+            "ordered_recovered":self.count.ordered_recovered.load(Relaxed),
             "repaired_stream_bytes":self.count.repaired_stream_bytes.load(Relaxed),
             "last_stream_error":*self.count.last_stream_error.lock(),
             "rejected":self.count.rejected.load(Relaxed)})

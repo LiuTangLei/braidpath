@@ -2250,6 +2250,28 @@ impl Window {
         } else {
             0
         };
+        // Leave room for real-time traffic on a busy short duplex route.
+        // A full upload flight can hold up both ordered UDP and the ACKs
+        // for a download. Require fresh delivery and packet train samples.
+        const SLACK: f64 = 0.0008;
+        if short_gateway
+            && self.min_rtt > crate::path::VERY_SHORT_RTT
+            && downloading
+            && !self.startup
+            && bulk >= 16 * self.mtu
+            && queue > SLACK
+            && self.delivered_rate.min(self.train.rate) > SHARED_QUEUE_RATE
+            && self.fresh_train(now)
+            && self
+                .service
+                .get()
+                .is_some_and(|s| Service::recent(*s.realtime.lock(), now))
+        {
+            let rate = self.delivered_rate.min(self.train.rate * 1.125);
+            let reverse = (self.standing.as_secs_f64() - queue).clamp(0., SLACK);
+            let pipe = rate * (self.min_rtt.as_secs_f64() + reverse + SLACK);
+            next = next.min(pipe.max(w * 0.875));
+        }
         self.cwnd = (next as u64).clamp(4 * self.mtu, 32 << 20);
         let emit = self.cwnd as f64 * 1.25 / rtt.max(0.001);
         self.socket_rate = if !self.datagrams.load(Relaxed)

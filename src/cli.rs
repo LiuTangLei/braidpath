@@ -160,7 +160,7 @@ pub struct Network {
     /// Local source addresses, one per uplink
     #[arg(long)]
     pub source_ip: Vec<IpAddr>,
-    /// Bind by Linux device name, one per uplink
+    /// Bind by device name on Linux or macOS, one per uplink
     #[arg(long, conflicts_with = "source_ip")]
     pub interface: Vec<String>,
     /// Shared outbound payload ceiling for this client, bits/s

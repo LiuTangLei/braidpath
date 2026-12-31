@@ -1,6 +1,6 @@
-# BraidPath 1.1.1
+# BraidPath 1.1.2
 
-[下载](https://github.com/LiuTangLei/braidpath/releases/tag/v1.1.1) · [版本说明](docs/release-1.1.1.md) · [English](README.md) · [运行指南](docs/runtime.md) · [WebTransport](docs/webtransport.md) · [传输设计](docs/architecture.md) · [测试方法](docs/validation.md)
+[下载](https://github.com/LiuTangLei/braidpath/releases/tag/v1.1.2) · [版本说明](docs/release-1.1.2.md) · [English](README.md) · [运行指南](docs/runtime.md) · [WebTransport](docs/webtransport.md) · [传输设计](docs/architecture.md) · [测试方法](docs/validation.md)
 
 BraidPath 把本地应用的 TCP 和 UDP 流量，通过一条或多条加密路径送往指定出口。支持固定目标转发、本地 SOCKS5 / HTTP CONNECT、多个网卡和多个中继。即使走多条路径，一条应用 TCP 连接也只对应出口的一条目标连接。
 
@@ -12,10 +12,10 @@ BraidPath 把本地应用的 TCP 和 UDP 流量，通过一条或多条加密路
 
 ```sh
 bp="$HOME/.local/braidpath-1.1"
-curl -fsSL https://github.com/LiuTangLei/braidpath/releases/download/v1.1.1/install.sh -o install.sh &&
+curl -fsSL https://github.com/LiuTangLei/braidpath/releases/download/v1.1.2/install.sh -o install.sh &&
   (sha256sum install.sh || shasum -a 256 install.sh || sha256 -q install.sh) 2>/dev/null |
     grep "^854b6b6191a6bef4882b433183c0c1c8e0589e202c22eb536f25fcab00cb1388" &&
-  sh install.sh --version v1.1.1 --prefix "$bp" &&
+  sh install.sh --version v1.1.2 --prefix "$bp" &&
   "$bp/bin/braidpath" self-test
 ```
 
@@ -23,23 +23,23 @@ curl -fsSL https://github.com/LiuTangLei/braidpath/releases/download/v1.1.1/inst
 
 ```powershell
 $bp = "$env:LOCALAPPDATA\BraidPath-1.1"
-Invoke-WebRequest -UseBasicParsing https://github.com/LiuTangLei/braidpath/releases/download/v1.1.1/install.ps1 -OutFile install.ps1 -ErrorAction Stop
-if ((Get-FileHash .\install.ps1).Hash -ne '246bd0b96c671a26e7f5af825c3a49f08167606f659e9f382618fed14bed114e') { throw 'Check install.ps1' }
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Version v1.1.1 -InstallDir $bp
+Invoke-WebRequest -UseBasicParsing https://github.com/LiuTangLei/braidpath/releases/download/v1.1.2/install.ps1 -OutFile install.ps1 -ErrorAction Stop
+if ((Get-FileHash .\install.ps1).Hash -ne 'ead4d4c5a5b5d61ca5ad62f62679fa2f4b1e04f5d513ed27803cd1c25504822b') { throw 'Check install.ps1' }
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Version v1.1.2 -InstallDir $bp
 if ($LASTEXITCODE -eq 0) { & "$bp\braidpath.exe" self-test }
 ```
 
 看到 WebTransport、TCP 和 UDP 三行 `OK` 即表示本机隧道已完成双向收发。自检使用临时凭据和随机回环端口，完成即退出。想试用代理，依次在两个终端执行新装时打印的 `Start` 和 `In another terminal` 命令，再把应用代理设为 `127.0.0.1:11080`。
 
-[核对脚本与离线安装](docs/runtime.md#构建与安装) · [从 1.1.0 升级与卸载](docs/runtime.md#从-110-升级与卸载) · [从 1.0.1 迁移](docs/runtime.md#从-101-迁移与回退)
+[核对脚本与离线安装](docs/runtime.md#构建与安装) · [升级与卸载](docs/runtime.md#升级与卸载) · [从 1.0.1 迁移](docs/runtime.md#从-101-迁移与回退)
 
 ## 可选组件
 
 Linux amd64、Linux arm64 和 macOS arm64 上，在前面的 Unix 终端里按需选择。第一条安装网关 `braidpath-caddy`，保留系统里的 `caddy`。第二条安装握手版客户端 `braidpath-chromium`。两者可共存，客户端和网关请使用相同版本。
 
 ```sh
-sh install.sh --version v1.1.1 --prefix "$bp" --component caddy
-sh install.sh --version v1.1.1 --prefix "$bp" --component chromium
+sh install.sh --version v1.1.2 --prefix "$bp" --component caddy
+sh install.sh --version v1.1.2 --prefix "$bp" --component chromium
 ```
 
 [用本地站点试用 WebTransport](docs/webtransport.md)
@@ -58,6 +58,10 @@ sh install.sh --version v1.1.1 --prefix "$bp" --component chromium
 TCP 和 UDP 各自使用独立的 QUIC 连接，仍共享配置的限速。多路径的实际收益取决于线路是否独立、瓶颈带宽、传播时延与设备负载。
 
 只有一个直达入口时，程序也可利用空余路径名额，为交互请求保留独立队列。多个套接字仍可能经过同一个物理瓶颈。副本和纠错会消耗额外流量。设置 `--paths 1` 可让每个出口的每种模式、每类业务只保留一条连接。
+
+### 使用两张网卡
+
+在 Linux 或 macOS 的 `braidpath client` 命令中，为每张网卡加一个 `--interface`，例如 `--interface en0 --interface en1 --paths 2`。请按实际设备名填写。用 `--stats-file` 查看不同 `uplink` 的收发计数，再对照每条单线的速度。两张网卡可能共用同一条宽带。[设备选择](docs/runtime.md#多网卡限速与诊断) · [单条 TCP 验证](docs/validation.md#单条-tcp-连接的跨机聚合)
 
 ## 从源码构建
 

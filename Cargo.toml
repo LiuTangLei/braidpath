@@ -1,6 +1,6 @@
 [package]
 name = "braidpath"
-version = "1.1.1"
+version = "1.1.2"
 edition = "2024"
 rust-version = "1.91"
 description = "Adaptive multipath transport for TCP and UDP"
@@ -47,6 +47,7 @@ rustix = { version = "1.1", features = ["net", "thread"] }
 # Enable the existing Quinn socket driver's sendmsg_x / recvmsg_x support
 # for the macOS CLI. These are private Darwin interfaces.
 [target.'cfg(target_os = "macos")'.dependencies]
+nix = { version = "0.31", features = ["net"] }
 quinn-udp = { version = "0.5.16", default-features = false, features = ["fast-apple-datapath"] }
 
 [profile.release]

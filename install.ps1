@@ -7,7 +7,7 @@ Install or update BraidPath for the current user. No administrator rights requir
 Select the native Windows executable, verify the release checksum and install it.
 No startup task or PATH change unless requested. Upgrades keep args.json and keys.
 .EXAMPLE
-.\install.ps1 -Version v1.1.1 -AddToPath
+.\install.ps1 -Version v1.1.2 -AddToPath
 .EXAMPLE
 .\install.ps1 -Local .\braidpath-windows-amd64.exe -Sha256 $hash
 .EXAMPLE

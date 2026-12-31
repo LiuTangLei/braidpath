@@ -82,7 +82,8 @@
 +const MaxPacketBufferSize = 1744
 --- a/internal/utils/connstats.go
 +++ b/internal/utils/connstats.go
-@@ -7,0 +8,7 @@
+@@ -7,0 +8,8 @@
++	BraidPathSiteEnd atomic.Int64
 +	BraidPathReturnUS atomic.Uint64
 +	BraidPathShortOpening atomic.Bool
 +	BraidPathSessions atomic.Int32
@@ -129,7 +130,7 @@
 @@ -518,0 +523 @@
 +	before := h.bytesInFlight
 @@ -530,0 +536,4 @@
-+	if before > h.bytesInFlight && (h.connStats.BraidPathPaceEnd.Load() != 0 ||
++	if before > h.bytesInFlight && (h.connStats.BraidPathPaceEnd.Load() != 0 || h.connStats.BraidPathSiteEnd.Load() != 0 ||
 +		h.connStats.BytesSent.Load() <= 16<<10 && h.connStats.BraidPathSessions.Load() > 0) {
 +		h.congestion.OnDelivery(rcvTime, before-h.bytesInFlight)
 +	}
@@ -220,17 +221,31 @@
 +	f.Data = b[:length:length]
 --- a/http3/conn.go
 +++ b/http3/conn.go
-@@ -342,2 +341,0 @@
+@@ -30,0 +31 @@
++	bpTraffic *siteTraffic
+@@ -342,2 +342,0 @@
 -	// TODO: this creates a lot of garbage and an additional copy
 -	data := make([]byte, 0, len(b)+8)
-@@ -345,2 +343,2 @@
+@@ -345,2 +344,2 @@
 -	data = quicvarint.Append(data, uint64(streamID/4))
 -	data = append(data, b...)
 +	var buf [8]byte
 +	prefix := quicvarint.Append(buf[:0], quarterStreamID)
-@@ -351 +349 @@
+@@ -351 +350 @@
 -				Length:        len(data),
 +				Length:        len(prefix) + len(b),
-@@ -356 +354 @@
+@@ -356 +355 @@
 -	return c.conn.SendDatagram(data)
 +	return c.conn.SendDatagramWithPrefix(prefix, b)
+--- a/http3/server.go
++++ b/http3/server.go
+@@ -137,0 +138 @@
++	bpTraffic siteTraffic
+@@ -492,0 +494 @@
++	hconn.rawConn.bpTraffic = &s.bpTraffic
+--- a/http3/response_writer.go
++++ b/http3/response_writer.go
+@@ -178,0 +179,3 @@
++	if !w.isConnect && (w.numWritten >> 16) != ((w.numWritten+int64(len(p))) >> 16) {
++		w.noteSiteTransfer()
++	}

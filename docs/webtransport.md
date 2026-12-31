@@ -4,12 +4,12 @@
 
 ## 安装
 
-在 Linux amd64、Linux arm64 或 macOS arm64 的空目录下载 [install.sh](https://github.com/LiuTangLei/braidpath/releases/download/v1.1.1/install.sh)，对照 [SHA256SUMS](https://github.com/LiuTangLei/braidpath/releases/download/v1.1.1/SHA256SUMS) 核对脚本。在对应机器上选装。使用普通版客户端时跳过第二条安装命令，客户端与网关使用同一发行版。
+在 Linux amd64、Linux arm64 或 macOS arm64 的空目录下载 [install.sh](https://github.com/LiuTangLei/braidpath/releases/download/v1.1.2/install.sh)，对照 [SHA256SUMS](https://github.com/LiuTangLei/braidpath/releases/download/v1.1.2/SHA256SUMS) 核对脚本。在对应机器上选装。使用普通版客户端时跳过第二条安装命令，客户端与网关使用同一发行版。
 
 ```sh
 bp="$HOME/.local/braidpath-1.1"
-sh install.sh --version v1.1.1 --prefix "$bp" --component caddy
-sh install.sh --version v1.1.1 --prefix "$bp" --component chromium
+sh install.sh --version v1.1.2 --prefix "$bp" --component caddy
+sh install.sh --version v1.1.2 --prefix "$bp" --component chromium
 ```
 
 网关安装为 `braidpath-caddy`，保留已有的 `caddy`。首次安装在 `$bp/etc/braidpath-caddy` 准备本机示例和私有令牌。握手版客户端可独立运行 `"$bp/bin/braidpath-chromium" self-test`。普通版也支持 WebTransport，使用 `"$bp/bin/braidpath"` 即可。
@@ -55,7 +55,7 @@ curl --cacert "$ca" https://localhost:7443/transport
   --proxy-listen 127.0.0.1:11080
 ```
 
-普通网站会返回 `Web site online`。将应用的 SOCKS5 或 HTTP CONNECT 代理设为 `127.0.0.1:11080`。可在第三个终端通过此代理访问自有测试站点，检查内容和状态码。结束时在两个终端按 Ctrl+C。
+普通网站会返回 `Web site online`。将应用的 SOCKS5 或 HTTP CONNECT 代理设为 `127.0.0.1:11080`。可在第三个终端通过此代理访问自有测试站点，检查内容和状态码。结束时先在客户端按 Ctrl+C，再停止网关。新装的本机示例配置了 `grace_period 3s`。Caddy 最多等待三秒排空，仍在传输的连接可能中断。升级会保留原有 Caddyfile。
 
 ## 加入已有网站
 

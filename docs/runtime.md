@@ -4,7 +4,7 @@
 
 ## 构建与安装
 
-直接下载 [install.sh](https://github.com/LiuTangLei/braidpath/releases/download/v1.1.1/install.sh) 或 [install.ps1](https://github.com/LiuTangLei/braidpath/releases/download/v1.1.1/install.ps1)。建议在空目录中保留对应脚本，便于之后检查、升级或卸载。可以先与同版 [SHA256SUMS](https://github.com/LiuTangLei/braidpath/releases/download/v1.1.1/SHA256SUMS) 对比脚本摘要。Linux 使用 `sha256sum install.sh`，macOS 使用 `shasum -a 256 install.sh`，FreeBSD 使用 `sha256 -q install.sh`，Windows 使用 `Get-FileHash .\install.ps1`。脚本会另外核对下载的程序或压缩包。
+直接下载 [install.sh](https://github.com/LiuTangLei/braidpath/releases/download/v1.1.2/install.sh) 或 [install.ps1](https://github.com/LiuTangLei/braidpath/releases/download/v1.1.2/install.ps1)。建议在空目录中保留对应脚本，便于之后检查、升级或卸载。可以先与同版 [SHA256SUMS](https://github.com/LiuTangLei/braidpath/releases/download/v1.1.2/SHA256SUMS) 对比脚本摘要。Linux 使用 `sha256sum install.sh`，macOS 使用 `shasum -a 256 install.sh`，FreeBSD 使用 `sha256 -q install.sh`，Windows 使用 `Get-FileHash .\install.ps1`。脚本会另外核对下载的程序或压缩包。
 
 | 用途 | 脚本选项 | 程序 |
 | --- | --- | --- |
@@ -20,7 +20,7 @@ Linux、macOS 和 FreeBSD 在下载脚本的目录执行。指定版本可跳过
 
 ```sh
 bp="$HOME/.local/braidpath-1.1"
-sh install.sh --version v1.1.1 --prefix "$bp"
+sh install.sh --version v1.1.2 --prefix "$bp"
 export PATH="$bp/bin:$PATH"
 braidpath self-test
 ```
@@ -29,7 +29,7 @@ Windows PowerShell 在下载目录执行。省略 `-InstallDir` 时目录为 `$e
 
 ```powershell
 $bp = "$env:LOCALAPPDATA\BraidPath-1.1"
-.\install.ps1 -Version v1.1.1 -InstallDir $bp
+.\install.ps1 -Version v1.1.2 -InstallDir $bp
 & "$bp\braidpath.exe" self-test
 ```
 
@@ -43,7 +43,7 @@ $bp = "$env:LOCALAPPDATA\BraidPath-1.1"
 
 ### 离线安装与服务
 
-- `sh install.sh --version v1.1.1 --print-target` 或 `.\install.ps1 -PrintTarget` 显示应下载的文件名。以 `--dry-run` 或 `-DryRun` 查看安装位置。Unix 扩展组件的检查、安装及卸载都使用对应的 `--component`。
+- `sh install.sh --version v1.1.2 --print-target` 或 `.\install.ps1 -PrintTarget` 显示应下载的文件名。以 `--dry-run` 或 `-DryRun` 查看安装位置。Unix 扩展组件的检查、安装及卸载都使用对应的 `--component`。
 - 下载相应的程序或原名压缩包和校验表，传到目标机。用 `--local 文件 --sha256 摘要` 或 `-Local 文件 -Sha256 摘要` 替换版本选项。摘要取自对应发行版。省略摘要只适用于自己构建或已经核实的本地文件。
 - 新装默认不注册服务。Unix 普通版需要服务时，在首次安装显式指定 `--service systemd`、`openrc`、`procd`、`rc` 或 `launchd`。系统服务需 root，launchd 以当前登录用户运行。省略自定义目录时可用 `--service auto` 自动选择。Windows 使用 `-StartupTask` 注册登录任务。安装器不会立即启动或重启服务。登录项会在下次登录时生效。
 - 由服务管理器启动的实例请按安装器给出的实际配置路径设置。Unix 每行一个参数，Windows 使用 JSON 字符串数组。不要把命令和参数都写在同一行。系统服务的配置与状态位置可能不同于上面的手动示例。
@@ -59,16 +59,16 @@ sh install.sh --local ./target/release/braidpath --prefix "$HOME/.local/braidpat
 
 Windows 使用 `.\install.ps1 -Local .\target\release\braidpath.exe -InstallDir "$env:LOCALAPPDATA\BraidPath-1.1"`。
 
-## 从 1.1.0 升级与卸载
+## 升级与卸载
 
-使用 **1.1.1 的安装脚本**，沿用原安装目录、组件和服务管理器。Unix 默认读取原有安装记录。脚本保留配置、密钥和状态。若仍是 1.1.0 生成的 `CHANGE_ME` 模板，启动前先填入真实 IP 并检查监听范围。手动复制的程序请单独管理或指定新的目录，安装器会拒绝接管。使用同版客户端、网关与 Mesh 成员。
+从 1.1.0 或 1.1.1 升级时，使用 **1.1.2 的安装脚本**，沿用原安装目录、组件和服务管理器。Unix 默认读取原有安装记录。脚本保留配置、密钥和状态。若仍是 1.1.0 生成的 `CHANGE_ME` 模板，启动前先填入真实 IP 并检查监听范围。手动复制的程序请单独管理或指定新的目录，安装器会拒绝接管。使用同版客户端、网关与 Mesh 成员。
 
 Linux、macOS 和 FreeBSD 示例。按需执行每条命令。若首次安装没用 `--prefix`，后续也省略它。
 
 ```sh
 bp="$HOME/.local/braidpath-1.1"
 sh install.sh --prefix "$bp" --check
-sh install.sh --prefix "$bp" --version v1.1.1
+sh install.sh --prefix "$bp" --version v1.1.2
 "$bp/bin/braidpath" self-test
 ```
 
@@ -77,11 +77,11 @@ Windows PowerShell 先关闭该目录正在运行的程序，再执行升级。
 ```powershell
 $bp = "$env:LOCALAPPDATA\BraidPath-1.1"
 .\install.ps1 -InstallDir $bp -Check
-.\install.ps1 -InstallDir $bp -Version v1.1.1
+.\install.ps1 -InstallDir $bp -Version v1.1.2
 & "$bp\braidpath.exe" self-test
 ```
 
-Unix 上已在运行的进程在手动重启后才会使用新程序。按需用 `--version v1.1.0` 或 `-Version v1.1.0` 重新安装上一个补丁版本。回退前若使用了新选项，请先检查旧程序的帮助。1.1.0 未提供 `self-test`。
+Unix 上已在运行的进程在手动重启后才会使用新程序。按需用 `--version v1.1.1` 或 `-Version v1.1.1` 重新安装上一个补丁版本。回退前若使用了新选项，请先检查旧程序的帮助。1.1.0 未提供 `self-test`。
 
 卸载前先停止手动运行的进程。Unix 使用 `sh install.sh --prefix "$bp" --remove`，Windows 使用 `.\install.ps1 -InstallDir $bp -Remove`。Unix 卸载扩展时加上原 `--component` 选项。卸载会移除对应程序及受管的启动入口，配置、密钥、令牌和状态仍保留在磁盘。
 
@@ -171,14 +171,17 @@ braidpath mesh-client --connect 192.0.2.20:7443 --connection-key local/client-ke
 
 `--paths` 默认 4，范围 1–8，按出口、模式及 TCP/UDP 分别计算。只有 UDP 或只有 TCP 的固定转发只建所需连接。双用途代理会分别维护 TCP 和 UDP 连接。每个通过中继建立的连接占用一个动态端口和一条授权控制连接。为所有客户端、出口和模式预留足够的中继端口。端口租约随控制连接释放。
 
-只有一个直达入口且客户端没有设置发送上限时，默认模式最多保留两条连接，游戏模式最多保留四条，均受 `--paths` 限制。默认 TCP 中标记为 `standby` 的连接优先给小请求和故障接替使用。设置限速后，游戏模式最多保留两条直达连接。需要严格限制连接数时用 `--paths 1`，这会失去独立队列提供的保护。握手阶段还可能出现短时并行尝试。
+只有一个直达入口且客户端没有设置发送上限时，默认 TCP 最多保留两条连接。默认 UDP 起初最多两条，检测到活跃流量且链路有余量时可增至四条。游戏模式最多保留四条，均受 `--paths` 限制。默认 TCP 中标记为 `standby` 的连接优先给小请求和故障接替使用。设置限速后，游戏模式最多保留两条直达连接。需要严格限制连接数时用 `--paths 1`，这会失去独立队列提供的保护。握手阶段还可能出现短时并行尝试。
 
-- 重复 `--source-ip` 指定本地源 IP，或在 Linux 重复 `--interface` 绑定设备。两种方式互斥。绑定设备需要相应的系统权限。路径数至少覆盖所选网卡数。源地址所用 IP 族应与入口匹配。
+- 重复 `--source-ip` 指定本地源 IP，或在 Linux、macOS 重复 `--interface` 绑定设备。两种方式互斥。绑定设备需要相应的系统权限。路径数至少覆盖所选网卡数。源地址所用 IP 族应与入口匹配。
+- macOS 用 `networksetup -listallhardwareports` 查设备名，Linux 用 `ip -br link`。例如在客户端命令末尾加 `--interface en0 --interface en1 --paths 2`，设备名换成实际值。Linux 上可用 `--interface eth0 --interface eth1 --paths 2`。按顺序从 0 编号。
+- 检查 `--stats-file` 的 `links[].session.paths[]`，确认不同 `uplink` 上的 `tx_bytes` 和 `rx_bytes` 在同一条应用连接传输时都增长。两个网卡可能共用同一条宽带，需另外核对各出口和接口流量。操作系统须已配置好各自的地址和路由。
 - `--rate-bps` 设置客户端发送总上限。重复 `--group-rate-bps 0:10000000` 指定按出现顺序从 0 开始编号的上行接口上限。服务端用 `--max-rate-bps` 控制发送总量。未指定时自动适应。最小配置为 8000 bit/s。限速按提交的载荷或转发数据计费，允许短突发。协议开销、确认和原生重传会使网卡流量更大。
 - 使用 `--stats-file` 原子更新最新 JSON，或用 `--stats-jsonl` 按 `--stats-interval-ms` 追加采样，默认间隔为 1000 毫秒。自行轮换日志。Unix 客户端可用 `--status-socket local/status.sock` 和 `braidpath client-status --socket local/status.sock` 实时查询。
 - 检查 `links[].traffic`、`session.paths`、`rtt_us`、`queue_us`、`loss`、`cwnd`、`tx_bytes`、`rx_bytes`、`protection_tx` 和 `rescued_bytes_tx`。路径的 `loss` 是根据近期已确认和已判丢的 QUIC 字节估算的损失比例，用于调度。应用的实际到达率须从两端收发记录计算。连接更新后路径计数重新开始。时间戳为 UTC Unix 毫秒。
 - `open_retries` 统计附加建连请求，包含并发提交和延迟重试。`late_stripes` 统计到达时流已关闭的分片。`last_stream_error` 记录最近一次入站流错误。路径上的 `protection_tx` 含 UDP 副本、纠错及 TCP 附加校验。`repaired_stream_bytes` 为接收端利用校验提前补齐的原始字节数。
 - 路径上的 `outbound_extra_us` 表示相对当轮最快去程多出的微秒数。没有可比较的样本时为 `null`。`startup_bps` 记录建立路径时测得的窄带起速提示，0 表示未采纳。该值保留用于诊断，实际调速会随反馈更新。
+- 会话的 `ordered_parity_tx` 记录已提交的有序 UDP 校验包数，`ordered_recovered` 记录先于原流重建并送入接收队列的记录数。原流可能只是晚到。两者均不代表应用丢包数。
 - 路径的 `controller.recovery_probes` 是本连接在有丢包且排队很低时，按本轮新确认量尝试扩大窗口的累计次数。相邻快照的差值可以用来判断这项探测是否发生。后续的发送节奏和限额仍会影响实测速率。
 - `controller.return_recovered` 表示已观察到本路径的回程延迟先升后降。`controller.startup_retested` 表示控制器据此恢复了起速探测。ECN 或持续拥塞会撤销该状态。
 - 路径上的 `accepted_bytes` 是接收端确认且能唯一归于该路径的数据量，`delivery_bps` 是按接收端时钟估计的比特率。重复发送过的块不参与估计，0 表示没有有效样本。

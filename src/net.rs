@@ -37,6 +37,26 @@ pub fn wildcard(addr: SocketAddr) -> SocketAddr {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn interface_index(name: &str) -> Result<std::num::NonZeroU32> {
+    std::num::NonZeroU32::new(nix::net::if_::if_nametoindex(name)?)
+        .context("invalid interface index")
+}
+
+// Diagnose typos before the proxy starts accepting local requests. Bind
+// each new connection by name so reconnecting can pick up a new index.
+pub fn check_interface(name: &str) -> Result<()> {
+    ensure!(!name.is_empty(), "empty interface name");
+    #[cfg(target_os = "linux")]
+    Socket::new(Domain::IPV4, Type::DGRAM, None)?.bind_device(Some(name.as_bytes()))?;
+    #[cfg(target_os = "macos")]
+    interface_index(name)?;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    bail!("--interface needs Linux or macOS. Use --source-ip on this platform");
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Ok(())
+}
+
 pub fn socket(addr: SocketAddr, device: Option<&str>) -> Result<std::net::UdpSocket> {
     let fd = Socket::new(Domain::for_address(addr), Type::DGRAM, None)?;
     if addr.is_ipv6() {
@@ -45,8 +65,17 @@ pub fn socket(addr: SocketAddr, device: Option<&str>) -> Result<std::net::UdpSoc
     if let Some(_name) = device {
         #[cfg(target_os = "linux")]
         fd.bind_device(Some(_name.as_bytes()))?;
-        #[cfg(not(target_os = "linux"))]
-        bail!("--interface needs Linux; use --source-ip instead");
+        #[cfg(target_os = "macos")]
+        {
+            let index = interface_index(_name)?;
+            if addr.is_ipv4() {
+                fd.bind_device_by_index_v4(Some(index))?;
+            } else {
+                fd.bind_device_by_index_v6(Some(index))?;
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        check_interface(_name)?;
     }
     for size in [8 << 20, 2 << 20, 1 << 19] {
         if fd.set_recv_buffer_size(size).is_ok() && fd.set_send_buffer_size(size).is_ok() {
@@ -672,6 +701,20 @@ pub async fn get(entrance: SocketAddr, name: String, ca: PathBuf) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn binds_both_families_to_the_named_interface() -> Result<()> {
+        let index = std::num::NonZeroU32::new(nix::net::if_::if_nametoindex("lo0")?);
+        let v4 = Socket::from(socket("0.0.0.0:0".parse()?, Some("lo0"))?);
+        let v6 = Socket::from(socket("[::]:0".parse()?, Some("lo0"))?);
+        assert_eq!(v4.device_index_v4()?, index);
+        assert_eq!(v6.device_index_v6()?, index);
+        check_interface("lo0")?;
+        assert!(check_interface("bp-no-link").is_err());
+        assert!(socket("0.0.0.0:0".parse()?, Some("bp-no-link")).is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn only_dedicated_webtransport_streams_omit_the_client_cid() -> Result<()> {

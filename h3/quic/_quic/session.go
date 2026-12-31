@@ -8,6 +8,15 @@ import (
 	"github.com/quic-go/quic-go/internal/wire"
 )
 
+// NoteBraidPathSite records overlapping HTTP/3 and tunnel writes on a
+// busy gateway route. This never admits a session or changes the ACK policy.
+func (c *Conn) NoteBraidPathSite() {
+	base := c.rttStats.MinRTT()
+	if base > 3*time.Millisecond && base <= 16*time.Millisecond {
+		c.connStats.BraidPathSiteEnd.Store(int64(monotime.Now().Add(4 * base)))
+	}
+}
+
 // NewBraidPathWriter shares one completion callback across the
 // session. A rate drop can block all writers for several round trips.
 func (c *Conn) NewBraidPathWriter() func(StreamID, bool, bool, bool) func() {

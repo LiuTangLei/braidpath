@@ -2638,3 +2638,115 @@ func TestPromptOpeningRetainsItsPaceUntilBulkDelivery(t *testing.T) {
 		}
 	}
 }
+
+func TestSharedSiteOnlyRespondsToSustainedDelay(t *testing.T) {
+	const base = 12 * time.Millisecond
+	const window = 400 << 10
+	var stats utils.ConnectionStats
+	var rtt utils.RTTStats
+	now := monotime.Now()
+	rtt.UpdateRTT(base, 0)
+	c := NewRenoSender(&rtt, &stats, 1200, nil)
+	c.congestionWindow = window
+	stats.BraidPathSiteEnd.Store(int64(now.Add(5 * base)))
+	c.OnDelivery(now, 1200)
+	if !c.largeBulkFlight() || c.bulkActive(now) {
+		t.Fatal("website used tunnel admission or missed the burst limit")
+	}
+	for range 48 {
+		rtt.UpdateRTT(base+4*time.Millisecond, 0)
+	}
+	c.OnDelivery(now.Add(2*base), window)
+	if c.congestionWindow != window {
+		t.Fatal("one slow sample changed the window")
+	}
+	c.OnDelivery(now.Add(4*base), window)
+	if c.congestionWindow != window*15/16 || stats.BraidPathSessions.Load() != 0 || stats.BraidPathPaceEnd.Load() != 0 {
+		t.Fatal("unexpected website pressure response")
+	}
+	c.OnDelivery(now.Add(6*base), window)
+	if stats.BraidPathSiteEnd.Load() != 0 || !c.bulk.start.IsZero() || c.largeBulkFlight() || c.congestionWindow != window*15/16 {
+		t.Fatal("website response persisted beyond bulk activity")
+	}
+}
+
+func TestSharedSiteWaitsForAWholeFlightInADeepQueue(t *testing.T) {
+	const base = 12 * time.Millisecond
+	const mtu = 1200
+	const window = 256 * mtu
+	var stats utils.ConnectionStats
+	var rtt utils.RTTStats
+	rtt.UpdateRTT(base, 0)
+	for range 128 {
+		rtt.UpdateRTT(30*time.Millisecond, 0)
+	}
+	c := NewRenoSender(&rtt, &stats, mtu, nil)
+	c.congestionWindow = window
+	now := monotime.Now()
+	if c.startupIncrement(window) != mtu {
+		t.Fatal("ordinary startup changed")
+	}
+	stats.BraidPathSiteEnd.Store(int64(now.Add(4 * base)))
+	if c.startupIncrement(window) != mtu/4 || c.startupIncrement(64*mtu) != mtu {
+		t.Fatal("queued startup was not confined to large flights")
+	}
+	c.OnDelivery(now, 1200)
+	c.OnDelivery(now.Add(2*base), window*4/5)
+	if c.congestionWindow != window {
+		t.Fatal("cut before a full flight")
+	}
+	c.OnDelivery(now.Add(30*time.Millisecond), window/5)
+	if c.congestionWindow != window*7/8 {
+		t.Fatalf("missed the rest of the flight: %v", c.congestionWindow)
+	}
+}
+
+func TestSharedSiteLeavesSmallWindowsAndRecoveryToReno(t *testing.T) {
+	const mtu = 1200
+	const base = 12 * time.Millisecond
+	var stats utils.ConnectionStats
+	var rtt utils.RTTStats
+	rtt.UpdateRTT(base, 0)
+	now := monotime.Now()
+	stats.BraidPathSiteEnd.Store(int64(now.Add(4 * base)))
+	c := NewRenoSender(&rtt, &stats, mtu, nil)
+	c.congestionWindow = 256 * mtu
+	if c.startupIncrement(c.congestionWindow) != mtu/4 {
+		t.Fatal("large opening would double on the busy route")
+	}
+	for range 64 {
+		rtt.UpdateRTT(2*base, 0)
+	}
+	c.congestionWindow = 96 * mtu
+	c.OnDelivery(now, mtu)
+	c.OnDelivery(now.Add(2*base), 192*mtu)
+	if c.congestionWindow != 96*mtu || !c.bulk.start.IsZero() || c.largeBulkFlight() || c.startupIncrement(96*mtu) != mtu {
+		t.Fatal("small website window changed")
+	}
+}
+
+func TestSharedSiteBoundsTunnelRefillOnlyWhileQueued(t *testing.T) {
+	const mtu = 1200
+	const base = 12 * time.Millisecond
+	var stats utils.ConnectionStats
+	var rtt utils.RTTStats
+	rtt.UpdateRTT(base, 0)
+	stats.BraidPathSessions.Store(1)
+	now := monotime.Now()
+	stats.BraidPathPaceEnd.Store(int64(now.Add(4 * base)))
+	c := NewRenoSender(&rtt, &stats, mtu, nil)
+	c.congestionWindow = 160 * mtu
+	normal := c.startupIncrement(c.congestionWindow)
+	stats.BraidPathSiteEnd.Store(int64(now.Add(4 * base)))
+	if normal != mtu || c.startupIncrement(c.congestionWindow) != mtu/4 || c.acksPerIncrement() >= 160 {
+		t.Fatal("unexpected opening or refill on a clear shared path")
+	}
+	rtt.UpdateRTT(base+2*time.Millisecond, 0)
+	if c.acksPerIncrement() != 160 {
+		t.Fatal("a competing download cannot keep up with rapid tunnel refill")
+	}
+	c.OnDelivery(now.Add(5*base), mtu)
+	if stats.BraidPathSiteEnd.Load() != 0 || c.acksPerIncrement() >= 160 {
+		t.Fatal("stale website activity")
+	}
+}

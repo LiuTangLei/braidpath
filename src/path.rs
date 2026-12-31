@@ -1677,6 +1677,15 @@ impl Paths {
                         limit = limit.min(pipe + 3 * wire::BLOCK as u64 / 2);
                     }
                 }
+                // Full-duplex uploads need room for acknowledgements, but
+                // staging several additional windows after a loss can hold
+                // the next request on the same TCP socket behind them.
+                if !striped && p.queue_packets > 0 && p.downloading.load(Relaxed) {
+                    let base = p.conn.min_rtt();
+                    if base > net::ACK_DELAY && base <= SHORT_RTT {
+                        limit = limit.min(window.max(2 * wire::BLOCK as u64));
+                    }
+                }
                 // Time reserved before a paced write also consumes credit.
                 // Avoid stacking several flights on the same wakeup.
                 let mut clock = shared_clock.map_or_else(

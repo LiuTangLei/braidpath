@@ -1,6 +1,6 @@
-# BraidPath 1.1.1
+# BraidPath 1.1.2
 
-[Download](https://github.com/LiuTangLei/braidpath/releases/tag/v1.1.1) · [Release notes](docs/release-1.1.1.md) · [中文](README.zh.md) · [Runbook](docs/runtime.md) · [WebTransport](docs/webtransport.md) · [Transport](docs/architecture.md) · [Validation](docs/validation.md)
+[Download](https://github.com/LiuTangLei/braidpath/releases/tag/v1.1.2) · [Release notes](docs/release-1.1.2.md) · [中文](README.zh.md) · [Runbook](docs/runtime.md) · [WebTransport](docs/webtransport.md) · [Transport](docs/architecture.md) · [Validation](docs/validation.md)
 
 BraidPath carries local TCP and UDP applications to a chosen exit over one or more encrypted paths. Use a fixed target, a loopback SOCKS5 / HTTP CONNECT listener, or a mesh of peers that can relay ciphertext to the exit. One application TCP connection uses one target socket even when it traverses several paths.
 
@@ -12,10 +12,10 @@ Start with the standard binary. It includes a client, standalone server and mesh
 
 ```sh
 bp="$HOME/.local/braidpath-1.1"
-curl -fsSL https://github.com/LiuTangLei/braidpath/releases/download/v1.1.1/install.sh -o install.sh &&
+curl -fsSL https://github.com/LiuTangLei/braidpath/releases/download/v1.1.2/install.sh -o install.sh &&
   (sha256sum install.sh || shasum -a 256 install.sh || sha256 -q install.sh) 2>/dev/null |
     grep "^854b6b6191a6bef4882b433183c0c1c8e0589e202c22eb536f25fcab00cb1388" &&
-  sh install.sh --version v1.1.1 --prefix "$bp" &&
+  sh install.sh --version v1.1.2 --prefix "$bp" &&
   "$bp/bin/braidpath" self-test
 ```
 
@@ -23,23 +23,23 @@ curl -fsSL https://github.com/LiuTangLei/braidpath/releases/download/v1.1.1/inst
 
 ```powershell
 $bp = "$env:LOCALAPPDATA\BraidPath-1.1"
-Invoke-WebRequest -UseBasicParsing https://github.com/LiuTangLei/braidpath/releases/download/v1.1.1/install.ps1 -OutFile install.ps1 -ErrorAction Stop
-if ((Get-FileHash .\install.ps1).Hash -ne '246bd0b96c671a26e7f5af825c3a49f08167606f659e9f382618fed14bed114e') { throw 'Check install.ps1' }
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Version v1.1.1 -InstallDir $bp
+Invoke-WebRequest -UseBasicParsing https://github.com/LiuTangLei/braidpath/releases/download/v1.1.2/install.ps1 -OutFile install.ps1 -ErrorAction Stop
+if ((Get-FileHash .\install.ps1).Hash -ne 'ead4d4c5a5b5d61ca5ad62f62679fa2f4b1e04f5d513ed27803cd1c25504822b') { throw 'Check install.ps1' }
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Version v1.1.2 -InstallDir $bp
 if ($LASTEXITCODE -eq 0) { & "$bp\braidpath.exe" self-test }
 ```
 
 Look for three `OK` lines covering WebTransport, TCP and UDP. The test uses temporary credentials and random loopback ports and exits after checking both directions. To try the local proxy, run the printed `Start` and `In another terminal` commands in separate terminals. Set the application's proxy to `127.0.0.1:11080`.
 
-[Checksums](https://github.com/LiuTangLei/braidpath/releases/download/v1.1.1/SHA256SUMS) · [Offline install](docs/runtime.md#构建与安装) · [Upgrade and remove](docs/runtime.md#从-110-升级与卸载) · [Migration from 1.0.1](docs/runtime.md#从-101-迁移与回退)
+[Checksums](https://github.com/LiuTangLei/braidpath/releases/download/v1.1.2/SHA256SUMS) · [Offline install](docs/runtime.md#构建与安装) · [Upgrade and remove](docs/runtime.md#升级与卸载) · [Migration from 1.0.1](docs/runtime.md#从-101-迁移与回退)
 
 ## Optional components
 
 On Linux amd64, Linux arm64 and macOS arm64, choose either command in the Unix shell above. The gateway installs as `braidpath-caddy`, leaving any existing `caddy` alone. The handshake client installs as `braidpath-chromium`. They can share a prefix. Use matching releases for clients and gateways.
 
 ```sh
-sh install.sh --version v1.1.1 --prefix "$bp" --component caddy
-sh install.sh --version v1.1.1 --prefix "$bp" --component chromium
+sh install.sh --version v1.1.2 --prefix "$bp" --component caddy
+sh install.sh --version v1.1.2 --prefix "$bp" --component chromium
 ```
 
 [Try WebTransport on loopback](docs/webtransport.md)
@@ -58,6 +58,10 @@ The optional [Chrome handshake client](chromium/README.md) uses the BoringSSL re
 TCP and UDP use independent QUIC connections. Both share the configured traffic ceilings. Real gains depend on route diversity, propagation delay, access capacity and endpoint load. The measurement tools report completion, goodput and latency together.
 
 With one direct entrance, spare path slots can keep small exchanges moving while a transfer is busy. Multiple sockets can share a physical bottleneck. Copies and repair traffic cost bandwidth. Use `--paths 1` for one connection per exit, mode and traffic type.
+
+### Use two interfaces
+
+On Linux and macOS, add one `--interface` per device to your `braidpath client` command. For example, use `--interface en0 --interface en1 --paths 2` with your actual device names. Check each `uplink` in the file written by `--stats-file` and compare one TCP transfer with each link alone. Two interfaces may share an upstream bottleneck. [Choose interfaces](docs/runtime.md#多网卡限速与诊断) · [Measure a single TCP connection](docs/validation.md#单条-tcp-连接的跨机聚合)
 
 ## Build from source
 

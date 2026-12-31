@@ -133,7 +133,16 @@ func (c *renoSender) startOpening(now monotime.Time) {
 // only a busy initial flight before the first cut.
 func (c *renoSender) startupIncrement(flight protocol.ByteCount) protocol.ByteCount {
 	mtu := c.maxDatagramSize
-	if flight < 8*mtu || c.connStats.BraidPathSessions.Load() == 0 {
+	if flight < 8*mtu {
+		return mtu
+	}
+	if c.connStats.BraidPathSessions.Load() == 0 {
+		// Avoid a final doubling on a busy shared site. Leave small
+		// responses and the first flights of a large transfer alone.
+		if flight >= 128*mtu && c.siteTransfer(monotime.Now()) &&
+			(flight >= 256*mtu || min(c.rttStats.LatestRTT(), c.rttStats.SmoothedRTT()) > c.rttStats.MinRTT()+2*time.Millisecond) {
+			return mtu / 4
+		}
 		return mtu
 	}
 	base := c.rttStats.MinRTT()
@@ -171,7 +180,7 @@ func (c *renoSender) startupIncrement(flight protocol.ByteCount) protocol.ByteCo
 	}
 	// A full slow-start doubling at this size can fill a shallow
 	// queue before the next group of ACKs reaches the sender.
-	if base > 3*time.Millisecond && base <= 16*time.Millisecond && c.congestionWindow >= 256*mtu && c.bulkActive(monotime.Now()) {
+	if base > 3*time.Millisecond && base <= 16*time.Millisecond && (c.congestionWindow >= 256*mtu || c.siteTransfer(monotime.Now())) && c.bulkActive(monotime.Now()) {
 		return mtu / 4
 	}
 	if mediumRTT(base) {
@@ -482,6 +491,12 @@ func (c *renoSender) acksPerIncrement() uint64 {
 		return packets
 	}
 	delay := max(c.rttStats.LatestRTT(), c.rttStats.SmoothedRTT()) - base
+	// While a website is also backlogged, give its Reno window room
+	// to recover. A full tunnel flight with rising delay probes at the
+	// ordinary rate instead of reclaiming a recent cut in one round.
+	if delay > min(base/8, time.Millisecond) && c.siteTransfer(monotime.Now()) {
+		return packets
+	}
 	// A large propagation step can end slow start before the opening
 	// transfer gets under way. Refill at most one packet per ACK, and
 	// only while both the latest and smoothed RTT stay near the new low.
@@ -616,7 +631,7 @@ type bulkDelivery struct {
 // burst. Limit its remaining credit to one tick, keeping a small batch
 // at low rates. Never add tokens or slow down an unrelated connection.
 func (c *renoSender) boundBurst(now monotime.Time, bytes protocol.ByteCount, rate bandwidth) {
-	if base := c.rttStats.MinRTT(); base <= 3*time.Millisecond || base > 16*time.Millisecond || !c.bulkActive(now) {
+	if base := c.rttStats.MinRTT(); base <= 3*time.Millisecond || base > 16*time.Millisecond || (!c.bulkActive(now) && !c.siteTransfer(now)) {
 		return
 	}
 	budget := max(c.pacer.timeScaledBandwidth(minPacingDelay, rate), 6*c.maxDatagramSize)
@@ -643,8 +658,12 @@ func (c *renoSender) bulkActive(now monotime.Time) bool {
 // but use the ordinary 1.25x pace to leave room for reverse ACKs.
 func (c *renoSender) largeBulkFlight() bool {
 	base := c.rttStats.MinRTT()
-	if base <= 3*time.Millisecond || !c.bulkActive(monotime.Now()) {
+	now := monotime.Now()
+	if base <= 3*time.Millisecond {
 		return false
+	}
+	if !c.bulkActive(now) {
+		return c.siteTransfer(now)
 	}
 	if base <= 16*time.Millisecond {
 		return c.congestionWindow >= 128*c.maxDatagramSize ||
@@ -1015,6 +1034,14 @@ func (c *renoSender) mediumPace(base, delay time.Duration, previous, delivery ba
 // opening window from sending every renewal in one burst.
 func (c *renoSender) OnDelivery(now monotime.Time, bytes protocol.ByteCount) {
 	base := c.rttStats.MinRTT()
+	if until := c.connStats.BraidPathSiteEnd.Load(); until != 0 {
+		if now >= monotime.Time(until) {
+			c.connStats.BraidPathSiteEnd.CompareAndSwap(until, 0)
+		} else if c.connStats.BraidPathSessions.Load() == 0 {
+			c.shortBulk(now, base, bytes)
+			return
+		}
+	}
 	if c.connStats.BraidPathPaceEnd.Load() == 0 {
 		c.bulk = bulkDelivery{}
 		c.observeOpening(now, bytes, base)
@@ -1373,6 +1400,12 @@ func (c *renoSender) shortBulk(now monotime.Time, base time.Duration, bytes prot
 	if base > 8*time.Millisecond {
 		floor = 32 * c.maxDatagramSize
 	}
+	// A regular website has no tunnel-specific refill after a cut.
+	// Leave small windows to Reno, including after loss or ECN.
+	site := c.connStats.BraidPathSessions.Load() == 0
+	if site {
+		floor = 128 * c.maxDatagramSize
+	}
 	if c.inRecovery() || c.congestionWindow < floor {
 		*b = bulkDelivery{}
 		return
@@ -1388,7 +1421,15 @@ func (c *renoSender) shortBulk(now monotime.Time, base time.Duration, bytes prot
 	period, delay := 3*base, max(base*3/8, 500*time.Microsecond)
 	if base > 8*time.Millisecond {
 		// A pair of full flights can keep a queue even after slow start.
-		period, delay = 2*base, min(base/4, 2*time.Millisecond)
+		period, delay = 2*base, base/4
+		if !site {
+			delay = min(delay, 2*time.Millisecond)
+		}
+		// When the standing queue exceeds the propagation delay,
+		// sampling every two base RTTs can miss a full flight forever.
+		if b.bytes < c.congestionWindow && b.low > 2*base {
+			period = min(4*base, b.low+base/4)
+		}
 	}
 	if span < period {
 		return
@@ -1406,7 +1447,11 @@ func (c *renoSender) shortBulk(now monotime.Time, base time.Duration, bytes prot
 			reserve = min(delivered, window)
 		}
 		// A loss or ECN reduction always takes precedence.
-		c.congestionWindow = max(floor, min(reserve, c.congestionWindow), c.congestionWindow*15/16)
+		next := c.congestionWindow * 15 / 16
+		if base > 8*time.Millisecond && b.low > base+base/2 && c.congestionWindow >= 128*c.maxDatagramSize {
+			next = c.congestionWindow * 7 / 8
+		}
+		c.congestionWindow = max(floor, min(reserve, c.congestionWindow), next)
 		c.slowStartThreshold = min(c.slowStartThreshold, c.congestionWindow)
 	}
 	*b = bulkDelivery{start: now, low: rtt, initialWindow: reserve}
@@ -1455,4 +1500,11 @@ func (c *renoSender) OnPacketLost(pn protocol.PacketNumber) {
 	}
 	c.bulk.resumeUntil = 0
 	c.cutWindow(pn, factor)
+}
+
+// Website downloads share only the delay response, never the accelerated
+// startup, window recovery or admission state of an authenticated tunnel.
+func (c *renoSender) siteTransfer(now monotime.Time) bool {
+	until := monotime.Time(c.connStats.BraidPathSiteEnd.Load())
+	return until != 0 && now < until && c.congestionWindow >= 128*c.maxDatagramSize
 }

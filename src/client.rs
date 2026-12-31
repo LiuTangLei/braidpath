@@ -120,8 +120,10 @@ impl Setup {
             n <= net.paths as usize,
             "--paths must cover the selected uplinks"
         );
-        #[cfg(not(target_os = "linux"))]
-        ensure!(net.interface.is_empty(), "use --source-ip on this platform");
+        for name in &net.interface {
+            net::check_interface(name)
+                .with_context(|| format!("cannot use --interface {name:?}"))?;
+        }
         let uplinks = (0..n)
             .map(|group| Uplink {
                 group,
@@ -769,15 +771,17 @@ impl Link {
                 && !self.setup.budget.limited
                 && desired.len() < self.setup.paths.min(4)
                 && let Some(s) = self.current.borrow().as_ref()
-                && s.count.delivered.load(Relaxed) >= 32
             {
                 let now = Instant::now();
-                interactive = s
-                    .paths
-                    .0
-                    .read()
-                    .iter()
-                    .any(|p| !s.budget.routes.narrow(p, now));
+                // Ordered SOCKS traffic never goes through DATAGRAM delivery.
+                // Eight rows mean at least 32 data records on a lossy route.
+                let ordered = s.count.ordered_parity.load(Relaxed) >= 8;
+                let delivered = s.count.delivered.load(Relaxed) >= 32;
+                interactive = (ordered || delivered)
+                    && s.paths.0.read().iter().any(|p| {
+                        !s.budget.routes.narrow(p, now)
+                            && (delivered || p.conn.min_rtt() > path::SHORT_RTT)
+                    });
             }
             let limit = self
                 .setup

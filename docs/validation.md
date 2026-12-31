@@ -42,6 +42,24 @@ python3 -m unittest discover -s scripts -p 'test_*.py'
 
 核对入口地址、实际出口网卡和每条路径的接收字节。列出已连接但未承担正文的路径。多条路径共用一条宽带时，只能验证跨机聚合。多宽带测试还需核对各上联网卡的流量增量，并与最快的单条宽带比较。分别记录客户端和中继的流量，计入跨机转发开销。
 
+### 在隔离环境验证双上联
+
+[双接口脚本](../bench/uplinks.py)在无外部网络的临时容器中创建两对虚拟接口。每条上联单独限速和延时，服务端位于独立网络命名空间。仅在可丢弃的测试环境授予创建命名空间所需的 `SYS_ADMIN` 和配置队列所需的 `NET_ADMIN`。使用与容器架构相同的 Linux 版程序，源码和程序只读挂载。
+
+```sh
+mkdir -p local
+docker build -t braidpath-lab -f bench/Dockerfile.netem bench
+for links in a b ab; do
+  docker run --rm --network none --cap-add NET_ADMIN --cap-add SYS_ADMIN \
+    --entrypoint python3 --tmpfs /app/local:rw,size=32m \
+    -v "$PWD/target/release/braidpath:/app/braidpath:ro" \
+    -v "$PWD/bench:/app/bench:ro" braidpath-lab \
+    -Bu /app/bench/uplinks.py --links "$links" > "local/uplinks-$links.json"
+done
+```
+
+默认按接口绑定，加 `--source` 则按源地址绑定。每组在同一条 TCP 上依次测首次响应、40 次往返、48 MiB 下载、16 MiB 上传和最后 40 次往返。检查两向摘要、实际套接字数、路径编号及接口字节增量。虚拟队列可以验证程序能同时利用两条限速路径。真实双宽带验收还要在两个独立出口上分别核对物理接口计数、默认路由和实际源地址。同一网关下的两块网卡只能证明接口选择。
+
 ## 边下载边使用应用
 
 [网关回归测试](../h3/test_gateway.py)中的 `test_media_segment_during_a_large_download` 使用同一条 WebTransport 路径内的两个 HTTPS 连接。先读归档的前 1 MiB，再持续读完余下数据，同时请求 256 KiB 的分片。检查分片内容、归档长度和完成顺序。即使两边都能下载完整，只要分片被一直阻塞到归档读完，用例也会失败。
@@ -49,6 +67,12 @@ python3 -m unittest discover -s scripts -p 'test_*.py'
 跨机验证时再用播放器按实时速度播放 HTTPS HLS。在播放中启动上传和断点续传，核对两次范围响应、完整文件摘要和每帧解码结果。记录每次分片请求到达和收到首字节的时刻，同时查看解码帧编号连续未变化的最长时段。解码进度只能反映播放器输出，不能当作屏幕逐帧记录。
 
 浏览器使用临时配置。通过 SOCKS5 和 HTTP CONNECT 分别访问网页、播放视频并前后跳转，记录实际的代理连接、失败响应、首次绘制、可播放的首帧和跳转后首帧。并行上传时核对服务端收到的字节和摘要，并记录 WebSocket 往返。独立统计同站点普通请求，避免把源站慢响应都算在隧道上。
+
+### 文件同步时的交互
+
+- 用 Chromium 在上传和下载都开始后加载 400 行列表并点击详情，检查记录数、详情、文件内容和回显。用浏览器的连接编号、协议和时间戳核实是否共用 HTTP/2 连接。单独统计请求和响应均处于两个传输重叠区间的交互，分别记录首屏绘制、列表可用和点击到详情绘制的时间。
+- 让普通 SOCKS5 UDP 以每秒 800 包发送带序号的 1200 字节消息，同时通过代理传输 HTTPS 文件并发起短请求。双向注入周期性相邻丢包。保留发送总数、应用实收、重复、乱序、排队溢出和每个序号的时间。在两组均有双向传输的相同序号上比较 P95，同时报告文件速率及短请求延迟。
+- 同一 Caddy 端口同时运行网站和 WebTransport。用两条 QUIC 连接分别下载相同文件并核对摘要，记录重叠时长、各自全程速率、共同开始到全部完成的有效速率，以及网站状态请求的 P95。另用[共连接测试](../h3/testdata/shared_test.go)在同一条 QUIC 连接暂停读取普通响应，确认隧道和其他请求仍有进展，再读完并核对原响应。两种拓扑分开报告。
 
 ### 游戏回显与文件传输
 

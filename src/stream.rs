@@ -5,6 +5,7 @@ mod control;
 use control::Control;
 mod feedback;
 pub(crate) use feedback::Publisher;
+pub(crate) mod ordered;
 mod repair;
 mod sender;
 
@@ -79,6 +80,7 @@ struct Flow {
     tx: mpsc::Sender<Stripe>,
     feedback: watch::Sender<feedback::Report>,
     consumed: AtomicU64,
+    ordered: std::sync::OnceLock<Box<parking_lot::Mutex<ordered::Decoder>>>,
     stop: CancellationToken,
     opened: watch::Sender<bool>,
 }
@@ -194,6 +196,7 @@ fn reserve(s: &Arc<Session>, table: &mut Flows, id: u64) -> Result<Pipe> {
         feedback: watch::channel(feedback::Report::default()).0,
         tx,
         consumed: 0.into(),
+        ordered: Default::default(),
         stop: CancellationToken::new(),
         opened: watch::channel(false).0,
     });
@@ -629,6 +632,7 @@ pub async fn incoming(
                 sequence.saturating_sub(done) < MAX_STRIPES as u64,
                 "receive window exceeded"
             );
+            ordered::observe(s, &flow, sequence, &data, false);
             match flow.tx.try_send(Stripe {
                 _storage: storage,
                 sequence,
@@ -787,6 +791,19 @@ impl Pipe {
     ) -> Result<()> {
         self.notify_reset = true;
         let (reader, writer) = tokio::io::split(socket);
+        if ordered_udp
+            && !self.session.game
+            && !self.session.budget.limited
+            && self
+                .session
+                .paths
+                .0
+                .read()
+                .iter()
+                .any(|p| p.conn.webtransport_client() || matches!(p.conn, Link::Caddy(_)))
+        {
+            self.flow.ordered.get_or_init(Default::default);
+        }
         let directions = async {
             tokio::try_join!(
                 sender::send(&self.session, self.id, &self.flow, reader, ordered_udp),
