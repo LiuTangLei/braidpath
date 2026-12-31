@@ -1303,7 +1303,25 @@ impl Window {
             // A brief gap in the download can make a full uplink look idle.
             // Keep using a fresh ACK train until delivery catches up.
             let filled = long_upload && !slow && near && fresh;
-            let gain = if (constrained || filled) && self.cwnd >= 64 * self.mtu {
+            // Segmentation and ACK coalescing can leave no measurable
+            // train on a long duplex flight. Use the same bounded step
+            // on either side of the rate threshold while whole rounds
+            // confirm our own pace, without relying on a peer rate.
+            let gain = if long_upload
+                && duplex
+                && self.train.observations == 0
+                && self.cwnd >= 64 * self.mtu
+                && self.clear_rounds >= 2
+                && self.standing.max(queue) < threshold / 4
+                && raw <= self.min_rtt + threshold / 4
+                && self.delivered_rate * self.min_rtt.as_secs_f64() >= self.cwnd as f64 * 0.75
+                && self
+                    .feedback
+                    .get()
+                    .is_some_and(|f| f.pending.load(Relaxed) >= self.cwnd)
+            {
+                gain.min(bytes / 3)
+            } else if (constrained || filled) && self.cwnd >= 64 * self.mtu {
                 // Limit only growth. An ACK batch can arrive just as a
                 // full flight reaches a slower uplink. A receipt can
                 // tighten this limit, never raise transport credit.
@@ -1611,16 +1629,20 @@ impl Window {
         next.max(window + step.max(minimum))
     }
 
-    // A simultaneous recovery can overfill a common queue even if a
-    // single path saw no loss. Bound each increase by that path's share
-    // of the delay budget that both RTT samples still leave free.
-    fn shared_upload_step(&self, now: Instant, rate: f64, goal: f64) -> Option<f64> {
+    // Once the upload fills the measured pipe, a prompt ACK can be
+    // the result of the last drain. Probe only the delay budget left on
+    // both RTT clocks. Sibling paths each pay for their own increase.
+    fn upload_probe_step(&self, now: Instant, rate: f64, goal: f64) -> Option<f64> {
         let f = self.feedback.get()?;
         let other = f.other_uploads.load(Relaxed) as f64;
-        if other == 0. {
+        let own = rate.min(f.receiver.load(Relaxed) as f64);
+        if other == 0.
+            && (f.queue_packets == 0
+                || own <= SHARED_QUEUE_RATE
+                || (self.cwnd as f64) < own * self.min_rtt.as_secs_f64() * 0.9)
+        {
             return None;
         }
-        let own = rate.min(f.receiver.load(Relaxed) as f64);
         // Trains include wire overhead. Receipts count payload only.
         let full = self.fresh_train(now)
             && self.train.observations >= 3
@@ -2029,10 +2051,21 @@ impl Window {
             && stable
             && blend > 0.5
             && self.lost > 0
-            && previous_loss < 0.04
-            && self.loss_fraction > previous_loss * 1.5 + 0.005
-            && mean_delay > goal * 0.75
-            && queue > goal * 0.4;
+            && ((previous_loss < 0.04
+                && self.loss_fraction > previous_loss * 1.5 + 0.005
+                && mean_delay > goal * 0.75
+                && queue > goal * 0.4)
+                // A full, narrow uplink can stay queued through both
+                // rolling minima. Drain on fresh losses only if even
+                // the current packet train cannot fill this window.
+                || (previous_loss >= 0.01
+                    && self.min_rtt > crate::path::MEASURE_INTERVAL
+                    && self.long_gateway_path()
+                    && !self.datagrams.load(Relaxed)
+                    && self.train.sampled >= self.start
+                    && low != Duration::MAX
+                    && low.min(self.mean).saturating_sub(self.min_rtt).as_secs_f64() > 2. * goal
+                    && rate.max(self.train.rate) * (self.min_rtt.as_secs_f64() + goal) < w));
         // A delayed reverse flight can keep the sender far below observed
         // service. Spacing is only a reason to try a bounded increase, never
         // a rate to send at. Stop probing on loss or stale evidence.
@@ -2622,7 +2655,7 @@ impl Window {
             && next > w
             && self.min_rtt > crate::path::MEASURE_INTERVAL
             && !self.datagrams.load(Relaxed)
-            && let Some(step) = self.shared_upload_step(now, rate, goal)
+            && let Some(step) = self.upload_probe_step(now, rate, goal)
         {
             next = next.min(w + step);
         }
@@ -3492,6 +3525,34 @@ mod tests {
     }
 
     #[test]
+    fn a_full_single_upload_must_pay_for_the_next_probe() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1400);
+        w.min_rtt = Duration::from_millis(100);
+        w.mean = w.min_rtt + Duration::from_millis(2);
+        w.latest = w.mean;
+        w.cwnd = 2_000_000;
+        w.train.rate = 19_000_000.;
+        w.train.observations = 3;
+        let f = Feedback {
+            queue_packets: 256,
+            ..Feedback::default()
+        };
+        f.receiver.store(20_000_000, Relaxed);
+        assert!(w.feedback.set(f).is_ok());
+        let probe = |w: &Window| w.upload_probe_step(now, 20_000_000., 0.006);
+        assert_eq!(probe(&w), Some(80_000.));
+        w.cwnd /= 2;
+        assert_eq!(probe(&w), None);
+        w.cwnd *= 2;
+        w.train.rate *= 2.;
+        assert_eq!(probe(&w), None);
+        w.train.rate /= 2.;
+        w.train.observations = 0;
+        assert_eq!(probe(&w), None);
+    }
+
+    #[test]
     fn a_shared_upload_cannot_rediscover_its_siblings_bandwidth() {
         let now = Instant::now();
         let mut w = Window::new(now, 1400);
@@ -3514,7 +3575,7 @@ mod tests {
         f.receiver.store(5_000_000, Relaxed);
         f.other_uploads.store(15_000_000, Relaxed);
         assert!(w.feedback.set(f).is_ok());
-        let next = |w: &Window| w.shared_upload_step(now, 5_000_000., 0.006);
+        let next = |w: &Window| w.upload_probe_step(now, 5_000_000., 0.006);
         assert_eq!(next(&w), Some(30_000.));
         w.mean += Duration::from_millis(7);
         w.latest = w.mean;
@@ -5161,6 +5222,50 @@ mod tests {
         assert!(train.initial_target(base, 1200) < 10 * 1200);
     }
     #[test]
+    fn a_rolling_low_must_not_hide_repeated_loss_on_a_full_uplink() {
+        let t = Instant::now();
+        let mut w = Window::new(t, 1400);
+        w.min_rtt = Duration::from_millis(84);
+        w.base = Duration::from_millis(95);
+        w.mean = Duration::from_millis(97);
+        w.latest = w.mean;
+        w.previous_min = w.base;
+        w.round_min = w.base;
+        w.cwnd = 182_000;
+        w.peak = w.cwnd;
+        w.clear_rounds = 5;
+        w.startup = false;
+        w.train.observations = 12;
+        w.train.rate = 1_720_000.;
+        w.delivered_rate = 1_660_000.;
+        w.acked = 157_000;
+        w.lost = 17_000;
+        w.loss_fraction = 0.09;
+        let now = t + w.mean;
+        w.train.sampled = now;
+        let f = Feedback {
+            queue_packets: 256,
+            ..Feedback::default()
+        };
+        f.receiver.store(1_610_000, Relaxed);
+        f.pending.store(w.cwnd, Relaxed);
+        assert!(w.feedback.set(f).is_ok());
+        let finish = |mut v: Window| {
+            v.finish_round(now);
+            v.cwnd
+        };
+        assert!(finish(w.clone()) < w.cwnd);
+        let mut clear = w.clone();
+        clear.min_rtt = w.base;
+        assert!(finish(clear) >= w.cwnd);
+        let mut fast = w.clone();
+        fast.train.rate *= 3.;
+        assert!(finish(fast) >= w.cwnd);
+        w.lost = 0;
+        assert!(finish(w.clone()) >= w.cwnd);
+    }
+
+    #[test]
     fn a_new_loss_burst_drains_a_rising_queue_but_not_a_clear_path() {
         let t = Instant::now();
         let mut w = Window::new(t, 1200);
@@ -5668,6 +5773,45 @@ mod tests {
         w.delivered_rate *= 0.5;
         w.recheck_startup(now + w.base, true);
         assert!(w.startup);
+    }
+
+    #[test]
+    fn unspaced_duplex_acks_can_grow_only_on_full_clear_flights() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1200);
+        w.min_rtt = Duration::from_millis(100);
+        w.base = w.min_rtt;
+        w.latest = w.base;
+        w.ack_min = w.base;
+        w.clear_rounds = 2;
+        w.cwnd = 200_000;
+        w.delivered_rate = 1_800_000.;
+        w.batch = 24_000;
+        let f = Feedback {
+            queue_packets: 256,
+            ..Feedback::default()
+        };
+        f.download_rate.store(12_000_000, Relaxed);
+        f.pending.store(400_000, Relaxed);
+        assert!(w.feedback.set(f).is_ok());
+        let grow = |mut v: Window| {
+            v.startup_ack(now + v.base, v.cwnd);
+            v.cwnd
+        };
+        assert_eq!(grow(w.clone()), 208_000);
+        let mut queued = w.clone();
+        queued.latest += Duration::from_millis(2);
+        queued.ack_min = queued.latest;
+        assert!(grow(queued) <= 201_500);
+        let mut idle = w.clone();
+        idle.delivered_rate /= 2.;
+        assert_eq!(grow(idle), 201_500);
+        let mut faster = w.clone();
+        faster.delivered_rate *= 2.;
+        faster.cwnd *= 2;
+        assert_eq!(grow(faster), 408_000);
+        w.feedback.get().unwrap().pending.store(0, Relaxed);
+        assert_eq!(grow(w), 201_500);
     }
 
     #[test]
