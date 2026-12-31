@@ -135,6 +135,44 @@ func TestOpeningFlightRequiresAFullPromptTrain(t *testing.T) {
 	}
 }
 
+func TestLongOpeningRequiresRecentClearDeliveryToStayLive(t *testing.T) {
+	const mtu = 1200
+	const base = 96 * time.Millisecond
+	for _, tc := range []struct {
+		name           string
+		gap, extra, at time.Duration
+		want           protocol.ByteCount
+	}{
+		{"prompt", time.Millisecond, 0, time.Second, 256},
+		{"queued", time.Millisecond, 6 * time.Millisecond, time.Second, 32},
+		{"stretched", 3 * time.Millisecond, 0, time.Second, 32},
+		{"expired", time.Millisecond, 0, 2100 * time.Millisecond, 32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stats utils.ConnectionStats
+			var rtt utils.RTTStats
+			stats.BraidPathSessions.Store(1)
+			rtt.UpdateRTT(base, 0)
+			c := NewRenoSender(&rtt, &stats, mtu, nil)
+			start := monotime.Now()
+			c.OnDelivery(start, 3*mtu)
+			c.OnDelivery(start.Add(tc.gap), 2*mtu)
+			rtt.UpdateRTT(base+tc.extra, 0)
+			c.OnDelivery(start.Add(tc.at), 128)
+			if c.opening.acked != 5*mtu || c.opening.span != tc.gap {
+				t.Fatal("control reply changed the delivery estimate")
+			}
+			now := start.Add(2500 * time.Millisecond)
+			stats.BraidPathBulkEnd.Store(256)
+			stats.BraidPathPaceEnd.Store(int64(now.Add(2 * base)))
+			c.OnPacketSent(now, 1, mtu, true)
+			if got := c.GetCongestionWindow(); got != tc.want*mtu {
+				t.Fatalf("window %d, want %d", got, tc.want*mtu)
+			}
+		})
+	}
+}
+
 func TestBraidPathBusyStartup(t *testing.T) {
 	const mtu = 1200
 	var rtt utils.RTTStats

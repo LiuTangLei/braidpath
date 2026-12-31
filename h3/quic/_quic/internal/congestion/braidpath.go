@@ -45,7 +45,19 @@ func (c *renoSender) observeOpening(now monotime.Time, bytes protocol.ByteCount,
 	}
 	// Delivery of a later control reply must not replace the train
 	// between scheduling the stream and sending its first packet.
-	if c.opening.acked >= fullOpeningBytes || c.connStats.BraidPathBulkEnd.Load() != 0 {
+	if c.connStats.BraidPathBulkEnd.Load() != 0 {
+		return
+	}
+	if c.opening.acked >= fullOpeningBytes {
+		// Several small replies on a long path can outlast the
+		// admission sample. A fresh, prompt ACK keeps a complete
+		// sample live without adding bytes to it or reviving an
+		// idle connection. Never refresh a stretched train.
+		if base > 50*time.Millisecond && now.Sub(c.opening.start) <= 2*time.Second &&
+			c.opening.span <= 1500*time.Microsecond && c.opening.excess <= min(base/12, 6*time.Millisecond) &&
+			max(c.rttStats.LatestRTT(), c.rttStats.SmoothedRTT()) <= base+min(base/32, 3*time.Millisecond) {
+			c.opening.start = now
+		}
 		return
 	}
 	if c.rttStats.LatestRTT() > base+span || c.rttStats.SmoothedRTT() > base+base/4 {
