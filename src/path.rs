@@ -1617,17 +1617,29 @@ impl Paths {
         // A companion socket on the same path cannot go around a
         // congested queue. Give the primary time for local recovery.
         let rounds = if striped { 2 } else { 4 };
+        let independent = striped && !share && !game;
+        // After an outage, fresh ACKs can belong to old retransmissions.
+        // Until two small stripes fit, use another responsive route. Idle
+        // samples release the hold even if the window stays small.
+        let available = |p: &Path, e: Estimate| {
+            let draining = independent
+                && e.loss >= 0.25
+                && e.idle_intervals < 4
+                && p.window.load(Relaxed) < downlink::PACED_BLOCK as u64;
+            !draining && !e.no_feedback(rounds)
+        };
         // Session::attach removes the path when its readers end. Probing
         // close_reason here would lock every QUIC driver twice per stripe.
         // A racing close is handled by the write and the repair ledger.
-        let fastest = paths
+        let lowest_rtt_path = paths
             .iter()
             .filter(|p| p.standby == prefer_standby || share)
             .filter_map(|p| {
                 let e = *p.estimate.read();
-                (!e.no_feedback(rounds)).then_some(e.rtt)
+                available(p, e).then_some((e.rtt, p))
             })
-            .min();
+            .min_by_key(|(rtt, _)| *rtt);
+        let fastest = lowest_rtt_path.map(|(rtt, _)| rtt);
         let opening = striped && !share && fastest.is_some_and(|t| split_opening(&paths, t));
         let short_upload = share && !shared_sender && fastest.is_some_and(|t| t <= net::ACK_DELAY);
         let duplex = short_upload && pair.is_some_and(|[p, _]| p.downloading.load(Relaxed));
@@ -1667,15 +1679,16 @@ impl Paths {
                 // An overloaded leg can hold up several full flights
                 // from a healthy sibling. Leave its probes running and
                 // resume striping as soon as the queue drains or the
-                // faster routes stop answering. Propagation alone does
-                // not disqualify a distant route.
+                // faster routes stop answering. Do not idle a longer
+                // route that delivers more than the low-latency one.
+                let delivered = p.service.load(Relaxed);
                 if distant
-                    && striped
-                    && !share
-                    && !game
+                    && independent
                     && e.samples >= 48
-                    && fastest.is_some_and(|t| e.rtt > t * 2)
                     && e.queue > (e.rtt.as_secs_f64() / 4.).max(0.008)
+                    && lowest_rtt_path.is_some_and(|(t, other)| {
+                        e.rtt > t * 2 && delivered < other.service.load(Relaxed)
+                    })
                 {
                     return None;
                 }
@@ -1687,7 +1700,7 @@ impl Paths {
                 // An upload receipt measures a full round and at least
                 // one block. A slow entrance may have a much larger
                 // transport window than it can actually deliver.
-                let delivered = p.service.load(Relaxed) as f64;
+                let delivered = delivered as f64;
                 let long_upload = striped
                     && !share
                     && p.queue_packets > 0
@@ -1762,7 +1775,7 @@ impl Paths {
                     limit =
                         limit.min((clock as f64 * e.rtt.as_secs_f64() * rounds).max(8192.) as u64);
                 }
-                if flight >= limit || (fastest.is_some() && e.no_feedback(rounds)) {
+                if flight >= limit || (fastest.is_some() && !available(p, e)) {
                     return None;
                 }
                 // During startup the live window can grow several times before
@@ -2106,24 +2119,31 @@ impl Paths {
 mod tests {
     use super::*;
 
+    fn test_file_path(route: u64, ms: u64, packets: u16) -> Arc<Path> {
+        let ingress =
+            crate::server::caddy::Ingress::new("127.0.0.1:443".parse().unwrap(), |_| true, None);
+        ingress.channel.min_us.store(ms * 1000, Relaxed);
+        let p = Path::new(
+            ingress.channel.clone(),
+            0,
+            "test".into(),
+            route,
+            false,
+            packets,
+        );
+        p.estimate.write().rtt = Duration::from_millis(ms);
+        p.window.store(256 << 10, Relaxed);
+        p
+    }
+
     #[test]
     fn a_queued_distant_route_yields_only_while_a_faster_route_responds() {
         let paths = Paths::default();
         let capacity = Notify::new();
-        let open = |route, ms| {
-            let ingress = crate::server::caddy::Ingress::new(
-                "127.0.0.1:443".parse().unwrap(),
-                |_| true,
-                None,
-            );
-            ingress.channel.min_us.store(ms * 1000, Relaxed);
-            let p = Path::new(ingress.channel.clone(), 0, "test".into(), route, false, 256);
-            p.estimate.write().rtt = Duration::from_millis(ms);
-            p.window.store(256 << 10, Relaxed);
-            p
-        };
-        let fast = open(1, 22);
-        let slow = open(2, 56);
+        let fast = test_file_path(1, 22, 256);
+        let slow = test_file_path(2, 56, 256);
+        fast.service.store(8_000_000, Relaxed);
+        slow.service.store(2_000_000, Relaxed);
         paths.0.write().extend([fast.clone(), slow.clone()]);
         let assign = || paths.assign(wire::BLOCK, false, 0, false, &capacity);
         // A long propagation delay alone is no reason to lose capacity.
@@ -2136,6 +2156,11 @@ mod tests {
             e.queue = 0.070;
         }
         assert!(matches!(assign(), Err(Wait::Capacity)));
+        // A longer route can carry most of an upload. Do not idle it
+        // because a lower-rate route answers its small requests faster.
+        slow.service.store(12_000_000, Relaxed);
+        assert_eq!(assign().unwrap().path.route, 2);
+        slow.service.store(2_000_000, Relaxed);
         fast.flight.store(0, Relaxed);
         assert_eq!(assign().unwrap().path.route, 1);
         fast.estimate
@@ -2149,29 +2174,54 @@ mod tests {
     }
 
     #[test]
+    fn a_collapsed_file_route_must_drain_before_taking_new_stripes() {
+        let paths = Paths::default();
+        let capacity = Notify::new();
+        let first = test_file_path(1, 50, 0);
+        let second = test_file_path(2, 100, 0);
+        paths.0.write().extend([first.clone(), second.clone()]);
+        let assign = || paths.assign(wire::BLOCK, false, 0, false, &capacity);
+        first.window.store(6 << 10, Relaxed);
+        first.estimate.write().loss = 0.6;
+        second.flight.store(512 << 10, Relaxed);
+        assert!(matches!(assign(), Err(Wait::Capacity)));
+        first.estimate.write().idle_intervals = 4;
+        assert_eq!(assign().unwrap().path.route, 1);
+        first.estimate.write().idle_intervals = 0;
+        first.window.store(32 << 10, Relaxed);
+        assert_eq!(assign().unwrap().path.route, 1);
+        first.window.store(6 << 10, Relaxed);
+        second
+            .estimate
+            .write()
+            .pending(Instant::now() - Duration::from_secs(1), 0);
+        assert_eq!(assign().unwrap().path.route, 1);
+    }
+
+    #[test]
     fn opening_stripes_count_writes_that_are_waiting_for_a_receipt() {
         let paths = Paths::default();
         let capacity = Notify::new();
-        let open = |route, ms| {
-            let ingress = crate::server::caddy::Ingress::new(
-                "127.0.0.1:443".parse().unwrap(),
-                |_| true,
-                None,
-            );
-            let p = Path::new(ingress.channel.clone(), 0, "test".into(), route, false, 256);
-            p.estimate.write().rtt = Duration::from_millis(ms);
-            p.window.store(256 << 10, Relaxed);
-            p
-        };
-        let first = open(0, 90);
+        let first = test_file_path(0, 90, 256);
         let base = first.estimate.read().rtt;
-        assert!(!split_opening(&[first.clone(), open(0, 90)], base));
-        assert!(split_opening(&[first.clone(), open(1, 124)], base));
-        assert!(!split_opening(&[first.clone(), open(1, 160)], base));
-        paths
-            .0
-            .write()
-            .extend([first.clone(), open(1, 96), open(2, 106), open(3, 112)]);
+        assert!(!split_opening(
+            &[first.clone(), test_file_path(0, 90, 256)],
+            base
+        ));
+        assert!(split_opening(
+            &[first.clone(), test_file_path(1, 124, 256)],
+            base
+        ));
+        assert!(!split_opening(
+            &[first.clone(), test_file_path(1, 160, 256)],
+            base
+        ));
+        paths.0.write().extend([
+            first.clone(),
+            test_file_path(1, 96, 256),
+            test_file_path(2, 106, 256),
+            test_file_path(3, 112, 256),
+        ]);
         // The writer releases its staging credit after every write. No
         // application receipt has had time to make a round trip yet.
         for _ in 0..16 {
