@@ -145,11 +145,11 @@ fn transport(traffic: Traffic, webtransport_stream: bool) -> TransportConfig {
         },
     ));
     // Quinn can renew per-stream credit after reading 1/8 of the
-    // window. Let a whole WebTransport record, including its headers,
-    // finish first. Start WebTransport streams with a smaller connection
-    // grant. MAX_DATA already advertised cannot be taken back on a short
+    // window. Let a whole BraidPath record, including its headers,
+    // finish first on either transport. Start WebTransport with a smaller
+    // connection grant. MAX_DATA cannot be taken back on a short
     // link. After admission the client can enlarge it immediately.
-    let stream_window = if webtransport_stream {
+    let stream_window = if traffic == Traffic::Stream {
         9 * wire::BLOCK as u32
     } else {
         128 << 10
@@ -400,7 +400,7 @@ impl Dialer {
             None
         };
         let config = configure(tls)?;
-        let endpoint = Self::dial_endpoint(webtransport_stream)?;
+        let endpoint = Self::dial_endpoint(traffic == Traffic::Stream)?;
         Ok(Self {
             driver: Arc::new(egress::Driver {
                 receiver: webtransport_stream.then(Default::default),
@@ -717,11 +717,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_dedicated_webtransport_streams_omit_the_client_cid() -> Result<()> {
+    async fn dedicated_stream_dials_omit_the_client_cid() -> Result<()> {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
         for (traffic, h3, empty) in [
             (Traffic::Stream, true, true),
-            (Traffic::Stream, false, false),
+            (Traffic::Stream, false, true),
             (Traffic::Datagram { game: false }, true, false),
             (Traffic::Web, true, false),
         ] {
@@ -737,7 +737,7 @@ mod tests {
                     .as_ref()
                     .and_then(|r| r.get())
                     .is_some(),
-                empty
+                h3 && traffic == Traffic::Stream
             );
             let mut buf = [0; 2048];
             let mut ports = std::collections::HashSet::new();
