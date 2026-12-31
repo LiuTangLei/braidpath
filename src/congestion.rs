@@ -1366,10 +1366,44 @@ impl Window {
             self.variation = self.variation.max(quiet.min(self.base));
         }
     }
-    // A transient return queue can interrupt discovery before there
-    // is a reliable forward rate. Resume only after a fresh return
-    // timestamp and our own busy, clean ACK round both show recovery.
-    // Only the ordinary ACK clock can grow the window after this point.
+    // A delay step on the forward leg can also end discovery early.
+    // On a solo upload require two clean rounds, actual delivery at
+    // both ends and enough measured service for a larger flight.
+    fn upload_has_headroom(&self, now: Instant) -> bool {
+        if self.min_rtt <= crate::path::MEASURE_INTERVAL
+            || !self.long_gateway_path()
+            || self.datagrams.load(Relaxed)
+            || self.clear_rounds < 2
+            || self.round_min.saturating_sub(self.min_rtt) > Duration::from_millis(2)
+            || self.mean.saturating_sub(self.min_rtt) > Duration::from_millis(3)
+            || !self.solo_backlog(now)
+        {
+            return false;
+        }
+        let peer = self
+            .feedback
+            .get()
+            .map_or(0., |f| f.receiver.load(Relaxed) as f64);
+        let rate = if self.fresh_train(now) && self.train.observations >= 3 {
+            self.train.rate
+        } else if self.train.last == now && self.train.delivered >= 6 * self.mtu {
+            // Spacing can be too short for the steady-state filter.
+            // Use the lowest estimate of three trains, including this one.
+            self.train
+                .service_with_margin(self.min_rtt, Train::SPAN)
+                .min(self.train.hints[0])
+                .min(self.train.hints[1])
+        } else {
+            return false;
+        };
+        let required = self.cwnd as f64 / self.min_rtt.as_secs_f64();
+        rate > SHARED_QUEUE_RATE
+            && rate >= required * 1.5
+            && self.delivered_rate.min(peer) >= required * 0.70
+    }
+    // Reopen the ACK clock once after a return queue drains or a
+    // sustained upload demonstrates headroom. Neither signal grants
+    // window credit by itself.
     fn recheck_startup(&mut self, now: Instant, drained: bool) {
         if self.startup
             || self.discovery != Discovery::Initial
@@ -1384,14 +1418,19 @@ impl Window {
             || self.loss_fraction >= 0.01
             || self.acked < self.cwnd * 3 / 4
             || !self
-                .reverse_drain
-                .get()
-                .is_some_and(|t| now.saturating_duration_since(*t) < self.base * 3)
-            || !self
                 .feedback
                 .get()
                 .is_some_and(|f| f.pending.load(Relaxed) >= self.cwnd)
         {
+            return;
+        }
+        if self
+            .reverse_drain
+            .get()
+            .is_some_and(|t| now.saturating_duration_since(*t) < self.base * 3)
+        {
+            self.train = Train::new(now);
+        } else if !self.upload_has_headroom(now) {
             return;
         }
         self.discovery = Discovery::Retested;
@@ -1399,7 +1438,6 @@ impl Window {
         self.last_probe = now;
         self.probe_acked = 0;
         self.rising_bytes = 0;
-        self.train = Train::new(now);
     }
 
     // ACK spacing can reflect our own pacing. Check that the smoothed
@@ -3013,6 +3051,66 @@ mod tests {
         assert!(run(aged, 0, 0) < bound);
         pending.store(0, Relaxed);
         assert!(run(w, 0, 0) < bound);
+    }
+
+    #[test]
+    fn a_drained_long_upload_needs_current_service_at_both_ends() {
+        let now = Instant::now();
+        let base = Duration::from_millis(102);
+        let mut w = Window::new(now, 1400);
+        w.base = base;
+        w.min_rtt = base;
+        w.latest = base;
+        w.cwnd = 256_000;
+        w.acked = w.cwnd;
+        w.peak = w.cwnd;
+        w.startup = false;
+        w.clear_rounds = 1;
+        w.delivered_rate = 2_450_000.;
+        w.train.observations = 4;
+        w.train.rate = 12_000_000.;
+        let receiver = Arc::new(AtomicU64::new(2_300_000));
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    queue_packets: 256,
+                    pending: Arc::new(AtomicU64::new(2 * w.cwnd)),
+                    receiver: receiver.clone(),
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        let run = |mut x: Window, extra| {
+            x.mean = base + Duration::from_millis(extra);
+            x.round_min = x.mean;
+            x.finish_round(now + base);
+            x.startup && x.discovery == Discovery::Retested
+        };
+        assert!(run(w.clone(), 0));
+        let mut retested = w.clone();
+        retested.discovery = Discovery::Retested;
+        assert!(!run(retested, 0));
+        assert!(!run(w.clone(), 5));
+        let mut stale = w.clone();
+        stale.train.sampled = now - crate::path::startup::RATE_TTL;
+        assert!(!run(stale, 0));
+        let mut tight = w.clone();
+        tight.train.observations = 0;
+        tight.train.sent = now;
+        tight.train.last = now + base;
+        tight.train.delivered = 12 * w.mtu;
+        tight.train.hints = [10_000_000.; 2];
+        assert!(run(tight.clone(), 0));
+        tight.train.hints[1] = 1_800_000.;
+        assert!(!run(tight, 0));
+        let mut limited = w.clone();
+        limited.train.rate = 2_500_000.;
+        assert!(!run(limited, 0));
+        let mut loss = w.clone();
+        loss.lost = w.mtu;
+        assert!(!run(loss, 0));
+        receiver.store(900_000, Relaxed);
+        assert!(!run(w, 0));
     }
 
     #[test]

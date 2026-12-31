@@ -1664,6 +1664,21 @@ impl Paths {
                 if distant && finishing {
                     return None;
                 }
+                // An overloaded leg can hold up several full flights
+                // from a healthy sibling. Leave its probes running and
+                // resume striping as soon as the queue drains or the
+                // faster routes stop answering. Propagation alone does
+                // not disqualify a distant route.
+                if distant
+                    && striped
+                    && !share
+                    && !game
+                    && e.samples >= 48
+                    && fastest.is_some_and(|t| e.rtt > t * 2)
+                    && e.queue > (e.rtt.as_secs_f64() / 4.).max(0.008)
+                {
+                    return None;
+                }
                 let mut limit = if distant {
                     window * 5 / 4
                 } else {
@@ -2090,6 +2105,48 @@ impl Paths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_queued_distant_route_yields_only_while_a_faster_route_responds() {
+        let paths = Paths::default();
+        let capacity = Notify::new();
+        let open = |route, ms| {
+            let ingress = crate::server::caddy::Ingress::new(
+                "127.0.0.1:443".parse().unwrap(),
+                |_| true,
+                None,
+            );
+            ingress.channel.min_us.store(ms * 1000, Relaxed);
+            let p = Path::new(ingress.channel.clone(), 0, "test".into(), route, false, 256);
+            p.estimate.write().rtt = Duration::from_millis(ms);
+            p.window.store(256 << 10, Relaxed);
+            p
+        };
+        let fast = open(1, 22);
+        let slow = open(2, 56);
+        paths.0.write().extend([fast.clone(), slow.clone()]);
+        let assign = || paths.assign(wire::BLOCK, false, 0, false, &capacity);
+        // A long propagation delay alone is no reason to lose capacity.
+        fast.flight.store(512 << 10, Relaxed);
+        assert_eq!(assign().unwrap().path.route, 2);
+        {
+            let mut e = slow.estimate.write();
+            e.samples = 120;
+            e.rtt = Duration::from_millis(126);
+            e.queue = 0.070;
+        }
+        assert!(matches!(assign(), Err(Wait::Capacity)));
+        fast.flight.store(0, Relaxed);
+        assert_eq!(assign().unwrap().path.route, 1);
+        fast.estimate
+            .write()
+            .pending(Instant::now() - Duration::from_secs(1), 0);
+        assert_eq!(assign().unwrap().path.route, 2);
+        fast.estimate.write().unanswered = None;
+        fast.flight.store(512 << 10, Relaxed);
+        slow.estimate.write().queue = 0.002;
+        assert_eq!(assign().unwrap().path.route, 2);
+    }
 
     #[test]
     fn opening_stripes_count_writes_that_are_waiting_for_a_receipt() {
