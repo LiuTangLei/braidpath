@@ -888,7 +888,10 @@ pub(super) async fn send<R: AsyncRead + Unpin>(
             && !s.budget.limited
             && idle.is_none()
             && ready.is_empty()
-            && ledger.records.is_empty();
+            // A request can beat the previous small response's receipt
+            // back to the gateway. Leave its reservation intact, but do
+            // not make the next header wait for a full bulk record.
+            && ledger.sent_bytes - ledger.accepted <= INTERACTIVE_MAX as u64;
         let limit = if sent == 0 || resumed {
             chunk.min(1024)
         } else {
@@ -1229,6 +1232,15 @@ mod tests {
 
     #[tokio::test]
     async fn caddy_starts_a_new_burst_with_one_short_record() -> Result<()> {
+        caddy_response_prefix(true).await
+    }
+
+    #[tokio::test]
+    async fn short_reply_receipt_can_trail_the_next_response() -> Result<()> {
+        caddy_response_prefix(false).await
+    }
+
+    async fn caddy_response_prefix(received: bool) -> Result<()> {
         use crate::server::caddy::{Event, Ingress};
 
         let s = Session::new([8; 16], false, None, path::Budget::new(None, vec![]));
@@ -1253,7 +1265,9 @@ mod tests {
             origin.write_all(&[1; 512]).await?;
             let first = rx.recv().await.context("first response")?;
             assert_eq!(&first[repair::HEADER..], &[1; 512]);
-            pipe.flow.feedback.send_modify(|r| r.through = 1);
+            if received {
+                pipe.flow.feedback.send_modify(|r| r.through = 1);
+            }
             sleep(Duration::from_millis(35)).await;
             origin.write_all(&[2; 8192]).await?;
             let head = rx.recv().await.context("response prefix")?;
@@ -1261,6 +1275,12 @@ mod tests {
             assert_eq!(&head[repair::HEADER..], &[2; 1024]);
             let body = rx.recv().await.context("response body")?;
             assert_eq!(&body[repair::HEADER..], &[2; 8192 - 1024]);
+            // A pause with the previous bulk record still outstanding
+            // must not turn each subsequent read into a short prefix.
+            sleep(Duration::from_millis(35)).await;
+            origin.write_all(&[3; 8192]).await?;
+            let more = rx.recv().await.context("continuous body")?;
+            assert_eq!(&more[repair::HEADER..], &[3; 8192]);
             Ok(())
         };
         tokio::select! {
