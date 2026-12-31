@@ -1960,6 +1960,28 @@ impl Window {
             self.clear_rounds = 0;
         }
         self.recheck_startup(now, mean_delay < goal && queue < goal);
+        // A slower link can buffer the entire old flight without a loss.
+        // Let the old peak decay faster only when two round minima have
+        // risen and even freshly spaced packets show the lower service.
+        // A propagation change alone can slow the round but not the train.
+        let service = rate.max(self.train.rate);
+        if active
+            && !self.startup
+            && self.min_rtt > crate::path::MEASURE_INTERVAL
+            && self.long_gateway_path()
+            && !self.datagrams.load(Relaxed)
+            && self.lost == 0
+            && bulk >= 48 * self.mtu
+            && previous_min != Duration::MAX
+            && low_delay > 2. * goal
+            && stable
+            && self.train.sampled >= self.start
+            && service * base < w * 0.75
+            && service < self.delivered_rate * 0.75
+            && self.solo_backlog(now)
+        {
+            self.delivered_rate = (self.delivered_rate * 0.75).max(service * 1.1);
+        }
         let floor = self.delivered_rate * (base + goal * 0.5);
         // A drained, loss-free flight gives fresh propagation evidence. If
         // the path got longer, release the old floor and resume discovery.
@@ -6170,6 +6192,43 @@ mod tests {
         let before = w.cwnd;
         w.finish_round(now + w.mean);
         assert!(w.cwnd > before / 2);
+    }
+
+    #[test]
+    fn a_deep_queue_can_disprove_the_old_peak_without_packet_loss() {
+        let t = Instant::now();
+        let mut w = Window::new(t, 1400);
+        w.min_rtt = Duration::from_millis(90);
+        w.base = w.min_rtt;
+        w.mean = Duration::from_millis(184);
+        w.round_min = Duration::from_millis(160);
+        w.previous_min = Duration::from_millis(120);
+        w.cwnd = 1_770_000;
+        w.peak = w.cwnd;
+        w.startup = false;
+        w.acked = 765_000;
+        w.delivered_rate = 21_000_000.;
+        w.train.observations = 50;
+        w.train.sampled = t + w.base;
+        w.train.rate = 8_600_000.;
+        w.feedback.get_or_init(|| Feedback {
+            queue_packets: 256,
+            pending: Arc::new(AtomicU64::new(w.cwnd)),
+            ..Default::default()
+        });
+        let mut fast = w.clone();
+        fast.train.rate = 20_000_000.;
+        let mut first = w.clone();
+        first.previous_min = w.min_rtt;
+        let mut stale = w.clone();
+        stale.train.sampled = t - w.base;
+        for p in [&mut w, &mut fast, &mut first, &mut stale] {
+            p.finish_round(t + p.base);
+        }
+        assert!(w.delivered_rate < 16_000_000. && w.cwnd < 1_500_000);
+        for p in [fast, first, stale] {
+            assert!(p.delivered_rate > 20_000_000. && p.cwnd > 1_600_000);
+        }
     }
 
     #[test]
