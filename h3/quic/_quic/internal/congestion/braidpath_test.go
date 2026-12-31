@@ -2972,6 +2972,70 @@ func TestSharedSiteLeavesSmallWindowsAndRecoveryToReno(t *testing.T) {
 	}
 }
 
+func TestSharedSiteCongestionAffectsBothSendersOnAShortRoute(t *testing.T) {
+	const mtu = 1200
+	const base = 6 * time.Millisecond
+
+	now := monotime.Now()
+	for _, window := range []protocol.ByteCount{120 * mtu, 192 * mtu} {
+		for _, overlap := range []bool{false, true} {
+			var rtt utils.RTTStats
+			var stats utils.ConnectionStats
+			stats.BraidPathSessions.Store(1)
+			stats.BraidPathPaceEnd.Store(int64(now.Add(12 * base)))
+			if overlap {
+				stats.BraidPathSiteEnd.Store(int64(now.Add(4 * base)))
+			}
+			rtt.UpdateRTT(base, 0)
+			for range 100 {
+				rtt.UpdateRTT(base+3*time.Millisecond, 0)
+			}
+			c := NewRenoSender(&rtt, &stats, mtu, nil)
+			c.congestionWindow = window
+			c.OnDelivery(now, mtu)
+			c.OnDelivery(now.Add(3*base), window)
+			if (c.congestionWindow < window) != (overlap && window >= 128*mtu) {
+				t.Fatal("only one sender responds while both are queued")
+			}
+			after := c.congestionWindow
+			c.OnDelivery(now.Add(6*base), window)
+			c.OnDelivery(now.Add(9*base), window)
+			if c.congestionWindow != after || !c.bulk.start.IsZero() {
+				t.Fatal("retained pressure after competing writes stopped")
+			}
+		}
+	}
+}
+
+func TestVeryShortSiteLeavesShallowQueueToTheActiveTunnel(t *testing.T) {
+	const mtu = 1200
+	const base = 6 * time.Millisecond
+	const window = 192 * mtu
+	now := monotime.Now()
+	for _, tunnel := range []bool{false, true} {
+		for _, delay := range []time.Duration{2 * time.Millisecond, 2600 * time.Microsecond, 4 * time.Millisecond} {
+			var rtt utils.RTTStats
+			var stats utils.ConnectionStats
+			if tunnel {
+				stats.BraidPathSessions.Store(1)
+				stats.BraidPathPaceEnd.Store(int64(now.Add(8 * base)))
+			}
+			stats.BraidPathSiteEnd.Store(int64(now.Add(4 * base)))
+			rtt.UpdateRTT(base, 0)
+			for range 100 {
+				rtt.UpdateRTT(base+delay, 0)
+			}
+			c := NewRenoSender(&rtt, &stats, mtu, nil)
+			c.congestionWindow = window
+			c.OnDelivery(now, mtu)
+			c.OnDelivery(now.Add(3*base), window)
+			if (c.congestionWindow < window) != (tunnel || delay > base/2) {
+				t.Fatalf("competing senders reacted together with tunnel=%t delay=%s", tunnel, delay)
+			}
+		}
+	}
+}
+
 func TestSharedSiteBoundsTunnelRefillOnlyWhileQueued(t *testing.T) {
 	const mtu = 1200
 	const base = 12 * time.Millisecond

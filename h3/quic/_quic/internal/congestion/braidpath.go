@@ -1130,7 +1130,12 @@ func (c *renoSender) OnDelivery(now monotime.Time, bytes protocol.ByteCount) {
 	}
 	local := base >= 750*time.Microsecond && base <= 3*time.Millisecond
 	short := base > 8*time.Millisecond && base <= 16*time.Millisecond
-	if (local || short) && c.bulkActive(now) {
+	// On paths shorter than one ACK delay, ordinary website sends
+	// already yield to a full queue. Include a busy tunnel in the
+	// same response while both are writing and its window is large.
+	shared := base > 3*time.Millisecond && base <= 8*time.Millisecond &&
+		c.siteTransfer(now)
+	if (local || short || shared) && c.bulkActive(now) {
 		c.shortBulk(now, base, bytes)
 		return
 	}
@@ -1521,7 +1526,15 @@ func (c *renoSender) shortBulk(now monotime.Time, base time.Duration, bytes prot
 	b.low = min(b.low, rtt)
 	b.bytes += bytes
 	period, delay := 3*base, max(base*3/8, 500*time.Microsecond)
-	if base > 8*time.Millisecond {
+	if base <= 8*time.Millisecond {
+		// Leave a shallow shared queue to the tunnel. Only it can
+		// refill quickly when the other transfer finishes.
+		if site {
+			delay = base / 2
+		} else if sharing {
+			delay = base / 4
+		}
+	} else {
 		// A pair of full flights can keep a queue even after slow start.
 		period, delay = 2*base, base/4
 		if site {
