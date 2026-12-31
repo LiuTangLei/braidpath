@@ -477,11 +477,18 @@ impl CatchUp {
         }
     }
 
-    fn pause(&mut self, now: Instant, n: usize) -> bool {
+    fn record_gap(&mut self, now: Instant) -> bool {
         let idle = now.saturating_duration_since(self.last);
         self.last = now;
-        if idle >= Duration::from_millis(8) {
-            self.until = now + idle.min(Duration::from_millis(24));
+        if idle < Duration::from_millis(8) {
+            return false;
+        }
+        self.until = now + idle.min(Duration::from_millis(24));
+        true
+    }
+
+    fn pause(&mut self, now: Instant, n: usize) -> bool {
+        if self.record_gap(now) {
             self.remaining = Self::BATCH;
         } else if now >= self.until {
             return false;
@@ -499,7 +506,9 @@ impl CatchUp {
     async fn before_send(&mut self, n: usize) {
         if self.pause(Instant::now(), n) {
             tokio::time::sleep(Duration::from_micros(250)).await;
-            self.last = Instant::now();
+            // A delayed timer can outlast the entire catch-up interval.
+            // Renew it without refunding the packet already charged above.
+            self.record_gap(Instant::now());
         }
     }
 }
@@ -535,6 +544,22 @@ pub async fn udp_bridge(app: DuplexStream, udp: UdpSocket) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delayed_batch_wakeup_keeps_the_rest_of_the_ordered_burst_bounded() {
+        let mut burst = CatchUp::new();
+        let start = burst.last + Duration::from_secs(1);
+        for _ in 0..40 {
+            assert!(!burst.pause(start, 1200));
+        }
+        assert!(burst.pause(start, 1200));
+        let wake = start + Duration::from_millis(120);
+        burst.record_gap(wake);
+        for _ in 1..40 {
+            assert!(!burst.pause(wake, 1200));
+        }
+        assert!(burst.pause(wake, 1200));
+    }
+
     #[test]
     fn only_catch_up_bursts_pause_between_batches() {
         let mut burst = CatchUp::new();
