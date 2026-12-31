@@ -2357,6 +2357,68 @@ func TestMediumFullRoundBelowTheSendRate(t *testing.T) {
 	}
 }
 
+func TestMediumRecoveredIdleTailKeepsOnlyAMeasuredCap(t *testing.T) {
+	const base = 28 * time.Millisecond
+	const mtu = 1200
+	now := monotime.Now()
+	for _, tc := range []struct {
+		name                               string
+		recovery, writing, ecn, unmeasured bool
+	}{
+		{name: "quiet"},
+		{name: "in recovery", recovery: true},
+		{name: "busy", writing: true},
+		{name: "ECN", ecn: true},
+		{name: "no service sample", unmeasured: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var rtt utils.RTTStats
+			var stats utils.ConnectionStats
+			rtt.UpdateRTT(base, 0)
+			c := NewRenoSender(&rtt, &stats, mtu, nil)
+			c.congestionWindow = 384 << 10
+			c.largestSentAtLastCutback = 100
+			c.largestAckedPacketNumber = 104
+			if tc.recovery {
+				c.largestAckedPacketNumber = 100
+			}
+			if !tc.ecn {
+				c.lossEnd = now.Add(16 * base)
+			}
+			if tc.writing {
+				stats.BraidPathBulkWrites.Store(1)
+			}
+			stats.BytesSent.Store(1 << 20)
+			stats.BraidPathSessions.Store(1)
+			stats.BraidPathPaceEnd.Store(int64(now.Add(2 * base)))
+			c.OnDelivery(now, mtu)
+			rate := bandwidthFromDelta(224<<10, base)
+			c.bulk.limit = rate * 9 / 8
+			if !tc.unmeasured {
+				c.bulk.saturated = rate
+			}
+			c.OnDelivery(now.Add(base/2), mtu)
+			if tc.recovery || tc.writing || tc.ecn || tc.unmeasured {
+				if c.bulk.resumeUntil != 0 || c.bulk.limit != 0 {
+					t.Fatalf("retained a stale cap: %+v", c.bulk)
+				}
+				return
+			}
+			end := c.bulk.resumeUntil
+			c.OnDelivery(now.Add(base), mtu)
+			if c.bulk.resumeUntil != end || c.bulk.limit != rate || c.bulk.saturated != 0 {
+				t.Fatalf("extended or inflated a pause: %+v", c.bulk)
+			}
+			stats.BraidPathPaceEnd.Store(int64(now.Add(7 * base)))
+			stats.BraidPathBulkWrites.Store(1)
+			c.OnDelivery(now.Add(4*base), mtu)
+			if c.bulk.limit != rate || c.bulk.bytes != 0 {
+				t.Fatalf("lost cap across pause: %+v", c.bulk)
+			}
+		})
+	}
+}
+
 func TestDownloadOnlyPauseKeepsOneMeasuredPace(t *testing.T) {
 	const base = 30 * time.Millisecond
 	const mtu = 1200

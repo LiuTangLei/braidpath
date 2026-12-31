@@ -761,9 +761,24 @@ func (c *renoSender) holdMediumPace(now monotime.Time, base, span time.Duration,
 		// clears the marker and a persistent queue prevents a hold.
 		progress := c.largestAckedPacketNumber - c.largestSentAtLastCutback
 		if c.lossEnd == 0 || b.limit <= fastDelivery ||
-			progress < protocol.PacketNumber(2*c.congestionWindow/c.maxDatagramSize) ||
 			max(c.rttStats.SmoothedRTT(), c.rttStats.LatestRTT()) >= base+base/4 {
 			return false
+		}
+		if progress < protocol.PacketNumber(2*c.congestionWindow/c.maxDatagramSize) {
+			// After recovery, a silent tail can erase a measured cap
+			// just before a large window reopens. Retain only a brake:
+			// no live writer, no pending ACK batch and no rate increase.
+			if c.inRecovery() || now >= c.lossEnd || b.limit >= c.bandwidthEstimate() ||
+				c.connStats.BraidPathBulkWrites.Load() != 0 ||
+				max(sent, acked) >= 10*c.maxDatagramSize {
+				return false
+			}
+			if b.resumeUntil == 0 && b.saturated > fastDelivery {
+				b.limit = min(b.limit, b.saturated)
+				b.saturated = 0
+				b.resumeUntil = now.Add(mediumPauseRTTs * base)
+			}
+			return now < b.resumeUntil
 		}
 	}
 	if c.connStats.BraidPathBulkWrites.Load() == 0 {
