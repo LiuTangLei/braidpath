@@ -664,6 +664,24 @@ impl Window {
         self.train.observations != 0
             && now.saturating_duration_since(self.train.sampled) < crate::path::startup::RATE_TTL
     }
+    // The native pacer sends up to ten datagrams together. Distinguish
+    // that serialization time from a persistent queue only while a bulk
+    // stream is filling the flight on its own.
+    fn native_batch(&self, now: Instant, backlog: u64) -> bool {
+        self.min_rtt > crate::net::ACK_DELAY
+            && self.min_rtt <= crate::path::MEASURE_INTERVAL
+            && self.lost + self.loss_missing == 0
+            && self.loss_fraction < 0.01
+            && !self.datagrams.load(Relaxed)
+            && self
+                .feedback
+                .get()
+                .is_some_and(|f| f.queue_packets == 0 && f.pending.load(Relaxed) >= backlog)
+            && !self
+                .service
+                .get()
+                .is_some_and(|s| Service::recent(*s.realtime.lock(), now))
+    }
     fn medium_upload(&self) -> bool {
         self.min_rtt > crate::path::SHORT_RTT
             && self.min_rtt <= crate::path::MEASURE_INTERVAL
@@ -1043,15 +1061,16 @@ impl Window {
                         limit.min(pipe + 4 * self.mtu)
                     }
                 } else if prompt
-                    && self.min_rtt > crate::path::SHORT_RTT
+                    && self.long_gateway_path()
                     && !self.datagrams.load(Relaxed)
-                    && self
-                        .feedback
-                        .get()
-                        .is_some_and(|f| f.queue_packets != 0 && f.downloading.load(Relaxed))
+                    && (self.min_rtt <= crate::path::SHORT_RTT
+                        || self
+                            .feedback
+                            .get()
+                            .is_some_and(|f| f.downloading.load(Relaxed)))
                 {
-                    // A busy download can bunch the first upload ACKs.
-                    // Until we have a rate, cap that jump at one doubling.
+                    // A short flight or a busy download can bunch the first
+                    // upload ACKs. Do not multiply an unmeasured burst again.
                     limit.min(2 * self.cwnd)
                 } else {
                     limit
@@ -1175,7 +1194,17 @@ impl Window {
                 };
                 (bytes as f64 * gain) as u64
             } else if queue > threshold / 2 {
-                bytes / 6
+                // The leading ACK of a native batch can be prompt even
+                // while its tail accounts for most of the mean delay.
+                if self.cwnd < 40 * self.mtu
+                    && queue < threshold
+                    && raw <= self.min_rtt.saturating_add(Duration::from_millis(1))
+                    && self.native_batch(now, self.cwnd)
+                {
+                    bytes / 2
+                } else {
+                    bytes / 6
+                }
             } else if self.cwnd >= 80 * self.mtu && self.train.observations < 3 {
                 // Do not double an unmeasured flight. When an entire
                 // window was recently delivered with no queue or loss,
@@ -1633,11 +1662,13 @@ impl Window {
         {
             self.delivered_rate = (previous_rate * 0.98).max(rate);
         }
-        // Even an uncongested packet train occupies part of the RTT.
-        // Keep room for up to four packets of serialization after
-        // delivery is established. Revoke it on persistent loss.
-        let serialization = if trained && self.acked >= 16 * self.mtu && self.loss_fraction < 0.035
-        {
+        let full_batch =
+            active && stable && bulk >= 8 * self.mtu && self.native_batch(now, self.cwnd / 2);
+        let serialization = if full_batch {
+            (10. * mtu / self.delivered_rate + 0.0005)
+                .min(base * 0.28)
+                .min(0.005)
+        } else if trained && self.acked >= 16 * self.mtu && self.loss_fraction < 0.035 {
             (4. * mtu / self.delivered_rate).min(base * 0.10).min(0.007)
         } else {
             0.
@@ -1684,7 +1715,12 @@ impl Window {
                 (base * 0.08).max(0.00075)
             }
         } else {
-            (base * 0.20).clamp(0.0012, 0.010)
+            let ordinary = (base * 0.20).clamp(0.0012, 0.010);
+            if full_batch {
+                ordinary.max(serialization)
+            } else {
+                ordinary
+            }
         };
         let goal = (0.003 + base * (0.012 + blend * 0.032 * filter))
             .max(serialization)
@@ -4443,6 +4479,35 @@ mod tests {
         assert!(w.cwnd < first + 1000);
     }
     #[test]
+    fn native_batch_slack_requires_a_busy_stream_and_no_shared_traffic() {
+        let t = Instant::now();
+        let mut w = Window::new(t, 1200);
+        w.base = Duration::from_millis(12);
+        w.min_rtt = w.base;
+        w.latest = w.base + Duration::from_millis(2);
+        w.train.observations = 3;
+        w.train.rate = 10_000_000.;
+        w.ack_min = w.base + Duration::from_millis(1);
+        w.batch = 6 * w.mtu;
+        let now = t + w.latest;
+        let service = Arc::new(Service::default());
+        assert!(w.service.set(service.clone()).is_ok());
+        assert!(w.feedback.set(Feedback::default()).is_ok());
+        let grow = |mut path: Window| {
+            path.startup_ack(now, w.cwnd);
+            path.cwnd - w.cwnd
+        };
+        assert_eq!(grow(w.clone()), w.batch / 6);
+        w.feedback.get().unwrap().pending.store(w.cwnd, Relaxed);
+        assert_eq!(grow(w.clone()), w.batch / 2);
+        let mut lost = w.clone();
+        lost.lost = w.mtu;
+        assert_eq!(grow(lost), w.batch / 6);
+        *service.realtime.lock() = Some(now);
+        assert_eq!(grow(w.clone()), w.batch / 6);
+    }
+
+    #[test]
     fn short_rtt_probe_requires_a_prompt_current_train() {
         let start = Instant::now();
         let mut w = Window::new(start, 1200);
@@ -4507,7 +4572,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unmeasured_duplex_ack_batch_can_only_double_the_window() {
+    fn an_unmeasured_short_or_duplex_gateway_batch_can_only_double_the_window() {
         let start = Instant::now();
         let mut w = Window::new(start, 1200);
         w.base = Duration::from_millis(20);
@@ -4532,6 +4597,13 @@ mod tests {
         let mut single = w.clone();
         single.startup_ack(now, initial);
         assert!(single.cwnd > initial * 2);
+        let mut short = w.clone();
+        short.base = Duration::from_millis(12);
+        short.min_rtt = short.base;
+        short.latest = short.base;
+        short.ack_min = short.base;
+        short.startup_ack(now, initial);
+        assert_eq!(short.cwnd, 2 * initial);
         w.feedback.get().unwrap().downloading.store(true, Relaxed);
         w.startup_ack(now, initial);
         assert_eq!(w.cwnd, 2 * initial);
