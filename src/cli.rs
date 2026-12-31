@@ -15,6 +15,12 @@ pub struct Options {
 pub enum Command {
     /// Test encrypted TCP and UDP forwarding on loopback, then exit
     SelfTest,
+    /// Try SOCKS5 and HTTP CONNECT with a temporary exit on this computer
+    LocalProxy {
+        /// Bind only to 127.0.0.1. Use 0 to choose a free port
+        #[arg(long, default_value_t = 11080)]
+        port: u16,
+    },
     /// Create an identity for a standalone server in a new directory
     Init {
         #[arg(long)]

@@ -377,6 +377,13 @@ finish_install() {
         'braidpath-caddy '*|*' 1.1.0') ;;
         *) if [ "$self_test" = 0 ]; then say "Local test: $(quote "$binary") self-test"; fi;;
     esac
+    if [ "$component" != caddy ] && [ "$service" = none ]; then
+        patch=${reported#braidpath 1.1.}
+        if [ "${patch%%[!0-9]*}" -ge 3 ]; then
+            say "Try a local proxy: $(quote "$binary") local-proxy --port 0"
+            say 'Use the printed address in one app. Press Ctrl+C to stop.'
+        fi
+    fi
     if [ "$(command -v "$program" || true)" != "$binary" ]; then
         say "Use in this shell: export PATH=$(quote "$prefix/bin"):\$PATH"
     fi
@@ -562,7 +569,7 @@ esac
 finish_install
 [ "$service" != systemd ] || systemctl daemon-reload
 if [ "$fresh" = 1 ]; then
-    say "Local example: $config/args (127.0.0.1:4433). No service was started."
+    say "Optional mesh example: $config/args (127.0.0.1:4433). No service was started."
 else
     say "Kept $config/args and $state. Restart any running process to use this build."
     if grep -q '^CHANGE_ME:' "$config/args"; then

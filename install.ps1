@@ -261,9 +261,13 @@ function Invoke-BraidPathInstaller {
         Write-Output "Installed $reported ($asset) at $binary"
         $quoted = $directory.Replace("'", "''")
         if (-not $SelfTest -and $reported -ne 'braidpath 1.1.0') { Write-Output "Local test: & '$quoted\braidpath.exe' self-test" }
+        if (-not $taskName -and $reported -match '^braidpath 1\.1\.(\d+)' -and [int]$Matches[1] -ge 3) {
+            Write-Output "Try a local proxy: & '$quoted\braidpath.exe' local-proxy --port 0"
+            Write-Output 'Use the printed address in one app. Press Ctrl+C to stop.'
+        }
         if ($taskName) { Write-Output 'Startup task registered for the next login.' }
         if ($fresh) {
-            Write-Output "Local example: $config (127.0.0.1:4433). No service was started."
+            Write-Output "Optional mesh example: $config (127.0.0.1:4433). No service was started."
         } else {
             Write-Output "Kept $config and existing keys."
             if (Select-String -LiteralPath $config -SimpleMatch 'CHANGE_ME:' -Quiet) {

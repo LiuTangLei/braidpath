@@ -24,7 +24,7 @@ use tokio::{
     time::sleep,
 };
 
-pub(super) mod self_test;
+pub(super) mod loopback;
 
 async fn discover(
     dial: &Dialer,

@@ -12,18 +12,30 @@ cargo build --release --locked --bin braidpath
 ./target/release/braidpath self-test
 ```
 
+自检通过后，一条命令即可试用代理，无需另开服务端。
+
+```sh
+./target/release/braidpath local-proxy --port 0
+```
+
+看到 `SOCKS5 / HTTP CONNECT` 后，将同一行的 `127.0.0.1` 和端口号填到一个应用的代理设置。支持 SOCKS5 的 TCP 和 UDP，以及 HTTP CONNECT 隧道。省略 `--port` 时使用 11080，传入 `0` 时自动选择空闲端口。仅监听本机回环地址，同一台电脑上的其他进程也能访问此端口。目标限于程序允许的公网地址。退出时按 Ctrl+C，并在应用里恢复原来的代理设置。
+
+试用不改系统代理，不启动后台服务，不保存身份密钥。访问外部目标时使用本机的出口和流量。要体验跨机转发和多线路加速，需要连接[实际入口](runtime.md)。
+
 需要安装到独立目录时，用本次构建得到的本地文件。运行前确认文件来源。Caddy 从 [h3](../h3/README.md) 构建，Chromium 握手客户端见[构建说明](../chromium/README.md)。客户端、网关和测试节点请使用同一版本，尤其是有序 UDP 的校验记录已更换编号和分组方式。
 
 ```sh
-bp="$HOME/.local/braidpath-1.1.3-rc6"
+bp="$HOME/.local/braidpath-1.1.3-rc7"
 sh install.sh --local ./target/release/braidpath --prefix "$bp" --self-test
+"$bp/bin/braidpath" local-proxy --port 0
 ```
 
 普通版和 Chromium 客户端可加 `--self-test`，让安装器在替换程序前验证本机 WebTransport、TCP 和 UDP。自检失败时，保留原程序、配置和安装记录。Caddy 使用单独的模块与版本检查。Windows 普通版在 PowerShell 中使用 `-SelfTest`，例如在已构建项目的根目录执行
 
 ```powershell
-$bp = Join-Path $env:LOCALAPPDATA BraidPath-1.1.3-rc6
+$bp = Join-Path $env:LOCALAPPDATA BraidPath-1.1.3-rc7
 .\install.ps1 -Local .\target\release\braidpath.exe -InstallDir $bp -SelfTest
+& "$bp\braidpath.exe" local-proxy --port 0
 ```
 
 退出试用程序后，运行 `sh install.sh --prefix "$bp" --remove` 移除普通版。Windows 使用 `.\install.ps1 -InstallDir $bp -Remove`。配置和状态仍保留在试用目录。原稳定版可继续使用。

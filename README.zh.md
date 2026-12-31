@@ -74,4 +74,6 @@ cargo build --release --locked
 ./target/release/braidpath self-test
 ```
 
+在 1.1.3 候选版中，执行 `./target/release/braidpath local-proxy --port 0`，把打印的地址填入一个应用的 SOCKS5 或 HTTP CONNECT 设置即可试用。本机同时充当出口，按 Ctrl+C 停止。[详细用法](docs/release-1.1.3.md#独立试用)
+
 [运行指南](docs/runtime.md)包含独立服务端、节点加入、选出口、固定转发、限速和状态查询。[测试方法](docs/validation.md)说明如何验证丢包、延迟、有效吞吐和断路恢复。

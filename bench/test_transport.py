@@ -37,6 +37,30 @@ class Transport(unittest.TestCase):
         sock.sendall(msg)
         self.assertEqual(exact(sock, size), msg)
 
+    def test_local_proxy_uses_one_loopback_port_and_rejects_private_exits(self):
+        proc = self.lab.start("local-proxy", "--port", "0")
+        log = self.lab.logs[-1]
+        address = until(lambda: next((line.split()[-1] for line in log.read_text().splitlines()
+                                      if line.startswith("SOCKS5 / HTTP CONNECT ")), None))
+        host, number = address.rsplit(":", 1)
+        self.assertEqual(host, IP)
+        p = int(number)
+        self.assertGreater(p, 0)
+        with self.assertRaisesRegex(RuntimeError, "local-proxy --port 0"):
+            self.lab.cmd("local-proxy", "--port", p)
+        with tcp(p) as sock:
+            self.assertEqual(negotiate(sock, 1, self.lab.tcp_port)[0], 5)
+        with tcp(p) as sock:
+            sock.sendall(f"CONNECT {addr(self.lab.tcp_port)} HTTP/1.1\r\n\r\n".encode())
+            self.assertEqual(exact(sock, 12), b"HTTP/1.1 502")
+        with tcp(p) as sock:
+            status, relay = negotiate(sock, 3, 0)
+            self.assertEqual(status, 0)
+            self.assertGreater(relay, 0)
+        self.lab.kill(proc)
+        with self.assertRaises(ConnectionRefusedError):
+            tcp(p).close()
+
     def test_relay_return_burst_keeps_boundaries_and_peer_address(self):
         with udp(0.2) as target, udp() as first, udp() as second:
             entry = port(True)

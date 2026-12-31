@@ -1,4 +1,4 @@
-//! A finite local check. Keep every bound socket open until the exchange ends.
+//! Local trial and self-test. Only the public certificate may touch disk.
 use super::*;
 use rcgen::{CertificateParams, CertifiedIssuer, KeyPair};
 use std::{io::Write, net::Ipv4Addr};
@@ -83,7 +83,16 @@ async fn udp_check(entry: SocketAddr, target: UdpSocket) -> Result<()> {
     }
 }
 
-pub(crate) async fn run(tls: Option<WebTransportTls>) -> Result<()> {
+pub(crate) async fn run(tls: Option<WebTransportTls>, proxy_port: Option<u16>) -> Result<()> {
+    let port = proxy_port.unwrap_or(0);
+    let entry = TcpListener::bind((LOCAL.0, port)).await.with_context(|| {
+        if port == 0 {
+            "binding a local TCP port".to_owned()
+        } else {
+            format!("cannot bind 127.0.0.1:{port}. Try 'local-proxy --port 0' to use a free port")
+        }
+    })?;
+    let tcp_addr = entry.local_addr()?;
     let (listener, trust) = identity(tls).context("creating local WebTransport endpoint")?;
     let token = credentials::secret();
     let setup = Arc::new(Setup::new(
@@ -107,43 +116,64 @@ pub(crate) async fn run(tls: Option<WebTransportTls>) -> Result<()> {
     let route = setup.routes(NAME).pop().context("no loopback route")?;
     let tcp = Link::new(setup.clone(), NAME.into(), false, false)?;
     let udp = Link::new(setup, NAME.into(), false, true)?;
-    let tcp_target = TcpListener::bind(LOCAL).await?;
-    let udp_target = UdpSocket::bind(LOCAL).await?;
-    let services = cli::Services {
-        tcp_target: Some(tcp_target.local_addr()?),
-        target: Some(udp_target.local_addr()?),
-        ..Default::default()
+    let mut services = cli::Services::default();
+    let targets = if proxy_port.is_some() {
+        services.proxy = true;
+        None
+    } else {
+        let tcp_target = TcpListener::bind(LOCAL).await?;
+        let udp_target = UdpSocket::bind(LOCAL).await?;
+        services.tcp_target = Some(tcp_target.local_addr()?);
+        services.target = Some(udp_target.local_addr()?);
+        Some((tcp_target, udp_target))
     };
-    let tcp_entry = TcpListener::bind(LOCAL).await?;
-    let udp_entry = net::udp(LOCAL.into())?;
-    let tcp_addr = tcp_entry.local_addr()?;
-    let udp_addr = udp_entry.local_addr()?;
-    let check = async {
+    let forward = async {
         tokio::try_join!(tcp.get(), udp.get()).context("local WebTransport handshake")?;
         println!(
             "OK  WebTransport on 127.0.0.1 ({})",
             if tls.is_some() { "BoringSSL" } else { "rustls" }
         );
-        timeout(Duration::from_secs(5), tcp_check(tcp_addr, tcp_target))
-            .await
-            .context("local TCP timed out")??;
-        println!("OK  TCP round trip");
-        timeout(Duration::from_secs(5), udp_check(udp_addr, udp_target))
-            .await
-            .context("local UDP timed out")??;
-        println!("OK  UDP round trip");
-        Ok(())
+        let Some((tcp_target, udp_target)) = targets else {
+            println!("SOCKS5 / HTTP CONNECT  {tcp_addr}");
+            println!("Local exit. Only apps configured to use this proxy will connect through it.");
+            println!("Keep this window open. Press Ctrl+C to stop.");
+            return accept(
+                entry,
+                tcp.clone(),
+                Some(udp.clone()),
+                Arc::new(Semaphore::new(1024)),
+            )
+            .await;
+        };
+        let udp_entry = net::udp(LOCAL.into())?;
+        let udp_addr = udp_entry.local_addr()?;
+        let check = async {
+            timeout(Duration::from_secs(5), tcp_check(tcp_addr, tcp_target))
+                .await
+                .context("local TCP timed out")??;
+            println!("OK  TCP round trip");
+            timeout(Duration::from_secs(5), udp_check(udp_addr, udp_target))
+                .await
+                .context("local UDP timed out")??;
+            println!("OK  UDP round trip");
+            Ok(())
+        };
+        tokio::select! {
+            result = check => result,
+            result = accept(entry, tcp.clone(), None, Arc::new(Semaphore::new(1))) => result.context("TCP listener"),
+            result = fixed_udp(udp_entry, udp.clone()) => result.context("UDP listener"),
+        }
     };
     // Run the same forwarding loops as a regular client, without reconnecting.
     tokio::select! {
-        result = check => return result,
-        result = server::serve(listener, services, token, None, Some(NAME.into()), cli::Stats::default()) => result.context("local exit")?,
-        result = tcp.route(&route, Selection::Single) => bail!("TCP path stopped during self-test ({})", result.context("opening TCP path")?),
-        result = udp.route(&route, Selection::Single) => bail!("UDP path stopped during self-test ({})", result.context("opening UDP path")?),
-        result = accept(tcp_entry, tcp.clone(), None, Arc::new(Semaphore::new(1))) => result.context("TCP listener")?,
-        result = fixed_udp(udp_entry, udp.clone()) => result.context("UDP listener")?,
+        result = forward => result,
+        result = server::serve(listener, services, token, None, Some(NAME.into()), cli::Stats::default()) => {
+            result.context("local exit")?;
+            bail!("local exit stopped")
+        }
+        result = tcp.route(&route, Selection::Single) => bail!("local TCP path stopped ({})", result.context("opening TCP path")?),
+        result = udp.route(&route, Selection::Single) => bail!("local UDP path stopped ({})", result.context("opening UDP path")?),
     }
-    bail!("local forwarding stopped before the self-test finished")
 }
 
 #[cfg(test)]

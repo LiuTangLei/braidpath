@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
 import struct
@@ -208,6 +209,20 @@ esac
         self.assertFalse((self.prefix/'bin/braidpath').exists())
         self.assertEqual(key.read_text(),'keep this secret')
         self.assertTrue(config.exists())
+
+    def test_local_trial_prints_a_copyable_command_for_supported_manual_installs(self):
+        for version in ('1.1.2', '1.1.3-rc.1', '1.1.10'):
+            with self.subTest(version=version):
+                fixture = self.binary.read_text()
+                self.binary.write_text(re.sub(r'braidpath 1\.1\.[\w.-]+', f'braidpath {version}', fixture))
+                output = self.run_install('--local', self.binary).stdout
+                hints = [line for line in output.splitlines() if 'local-proxy' in line]
+                if version == '1.1.2':
+                    self.assertFalse(hints)
+                else:
+                    command, = hints
+                    self.assertEqual(shlex.split(command.split(': ', 1)[1]),
+                                     [str(self.prefix / 'bin/braidpath'), 'local-proxy', '--port', '0'])
 
     def test_runner_does_not_evaluate_configuration(self):
         self.run_install('--local',self.binary)

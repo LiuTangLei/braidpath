@@ -74,6 +74,8 @@ cargo build --release --locked
 ./target/release/braidpath self-test
 ```
 
+For a local trial in the 1.1.3 candidate, run `./target/release/braidpath local-proxy --port 0`. Use the printed address in one app's SOCKS5 or HTTP CONNECT settings. Traffic exits on this computer. Press Ctrl+C to stop.
+
 See the [runbook](docs/runtime.md) for standalone identities, multiple entrances and uplinks, joining peers, fixed TCP/UDP services, limits, local status and failure behavior. Run [validation](docs/validation.md) before evaluating a deployment.
 
 Apache-2.0. See [NOTICE](NOTICE) and [CONTRIBUTING.md](CONTRIBUTING.md).
