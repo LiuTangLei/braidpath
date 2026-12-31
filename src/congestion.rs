@@ -147,6 +147,7 @@ impl Routes {
             pace: path.pace.clone(),
             peer_rate: path.peer_rate.clone(),
             receiver: path.service.clone(),
+            other_uploads: path.other_uploads.clone(),
             floor_us: path.floor_us.clone(),
             return_offset_us: path.return_offset_us.clone(),
         });
@@ -386,6 +387,7 @@ impl Train {
 // whole stripe has been acknowledged. It reads this without locking Quinn.
 #[cfg_attr(test, derive(Default))]
 struct Feedback {
+    other_uploads: Arc<AtomicU64>,
     queue_packets: u16,
     ordered_payload: Option<Arc<AtomicU64>>,
     opening: OnceLock<(Instant, u64)>,
@@ -1319,6 +1321,18 @@ impl Window {
                 let pipe = rate * self.min_rtt.as_secs_f64();
                 let room = (pipe / self.cwnd as f64 - 1.).clamp(1. / 16., 7. / 8.);
                 gain.min((bytes as f64 * room) as u64)
+            } else if long_upload
+                && !slow
+                && self.latest.saturating_sub(self.min_rtt) >= crate::path::FLOOR_MARGIN
+                && self.delivered_rate * self.min_rtt.as_secs_f64() < self.cwnd as f64 * 0.9
+                && self.feedback.get().is_some_and(|f| {
+                    f.other_uploads.load(Relaxed) > 0 && f.receiver.load(Relaxed) > 0
+                })
+            {
+                // Several entrances can jump on the same uplink. Once
+                // delay starts rising, let delivery catch up with that
+                // jump before doubling on another batch of short ACKs.
+                gain.min(bytes / 16)
             } else {
                 gain
             };
@@ -1455,10 +1469,10 @@ impl Window {
         {
             return false;
         }
-        let peer = self
-            .feedback
-            .get()
-            .map_or(0., |f| f.receiver.load(Relaxed) as f64);
+        let Some(f) = self.feedback.get() else {
+            return false;
+        };
+        let peer = f.receiver.load(Relaxed) as f64;
         let rate = if self.fresh_train(now) && self.train.observations >= 3 {
             self.train.rate
         } else if self.train.last == now && self.train.delivered >= 6 * self.mtu {
@@ -1471,6 +1485,10 @@ impl Window {
         } else {
             return false;
         };
+        // A short train can measure the whole access link between
+        // sibling bursts. Only the part not already being delivered by
+        // other entrances on this uplink can justify a fresh ramp.
+        let rate = rate - f.other_uploads.load(Relaxed) as f64;
         let required = self.cwnd as f64 / self.min_rtt.as_secs_f64();
         rate > SHARED_QUEUE_RATE
             && rate >= required * 1.5
@@ -1591,6 +1609,26 @@ impl Window {
         }
         let minimum = if self.lost == 0 { self.mtu as f64 } else { 0. };
         next.max(window + step.max(minimum))
+    }
+
+    // A simultaneous recovery can overfill a common queue even if a
+    // single path saw no loss. Bound each increase by that path's share
+    // of the delay budget that both RTT samples still leave free.
+    fn shared_upload_step(&self, now: Instant, rate: f64, goal: f64) -> Option<f64> {
+        let f = self.feedback.get()?;
+        let other = f.other_uploads.load(Relaxed) as f64;
+        if other == 0. {
+            return None;
+        }
+        let own = rate.min(f.receiver.load(Relaxed) as f64);
+        // Trains include wire overhead. Receipts count payload only.
+        let full = self.fresh_train(now)
+            && self.train.observations >= 3
+            && self.train.rate <= (other + own) * 1.125;
+        (own > 0. && (full || self.loss_fraction >= 0.01)).then(|| {
+            let delay = self.mean.min(self.latest).saturating_sub(self.min_rtt);
+            (own * (goal - delay.as_secs_f64())).max(self.mtu as f64)
+        })
     }
 
     // The quickest receipt in each round compares two session clocks.
@@ -2580,6 +2618,14 @@ impl Window {
         } else {
             0
         };
+        if !self.startup
+            && next > w
+            && self.min_rtt > crate::path::MEASURE_INTERVAL
+            && !self.datagrams.load(Relaxed)
+            && let Some(step) = self.shared_upload_step(now, rate, goal)
+        {
+            next = next.min(w + step);
+        }
         // Leave room for real-time traffic on a busy short duplex route.
         // A full upload flight can hold up both ordered UDP and the ACKs
         // for a download. Require fresh delivery and packet train samples.
@@ -3416,6 +3462,78 @@ mod tests {
         assert_eq!(low.observe(now + epoch * 2, previous, epoch), previous);
         // An idle connection must not retain a sample from before the pause.
         assert_eq!(low.observe(now + epoch * 5, current, epoch), current);
+    }
+
+    #[test]
+    fn a_shared_startup_must_deliver_the_last_increase_before_doubling_again() {
+        let now = Instant::now();
+        let next = |other: u64, delay_ms| {
+            let mut w = Window::new(now, 1400);
+            w.min_rtt = Duration::from_millis(100);
+            w.base = w.min_rtt;
+            w.latest = w.base + Duration::from_millis(delay_ms);
+            w.ack_min = w.latest;
+            w.cwnd = 700_000;
+            w.delivered_rate = 5_000_000.;
+            w.batch = 28_000;
+            let f = Feedback {
+                queue_packets: 256,
+                ..Feedback::default()
+            };
+            f.receiver.store(4_500_000, Relaxed);
+            f.other_uploads.store(other, Relaxed);
+            assert!(w.feedback.set(f).is_ok());
+            w.startup_ack(now + w.base, w.cwnd);
+            w.cwnd
+        };
+        assert_eq!(next(0, 1), 728_000);
+        assert_eq!(next(15_000_000, 0), 728_000);
+        assert_eq!(next(15_000_000, 1), 701_750);
+    }
+
+    #[test]
+    fn a_shared_upload_cannot_rediscover_its_siblings_bandwidth() {
+        let now = Instant::now();
+        let mut w = Window::new(now, 1400);
+        w.min_rtt = Duration::from_millis(100);
+        w.base = w.min_rtt;
+        w.mean = w.base;
+        w.round_min = w.base;
+        w.startup = false;
+        w.clear_rounds = 2;
+        w.cwnd = 512_000;
+        w.acked = w.cwnd;
+        w.delivered_rate = 5_000_000.;
+        w.train.rate = 20_000_000.;
+        w.train.observations = 3;
+        let f = Feedback {
+            queue_packets: 256,
+            ..Feedback::default()
+        };
+        f.pending.store(w.cwnd, Relaxed);
+        f.receiver.store(5_000_000, Relaxed);
+        f.other_uploads.store(15_000_000, Relaxed);
+        assert!(w.feedback.set(f).is_ok());
+        let next = |w: &Window| w.shared_upload_step(now, 5_000_000., 0.006);
+        assert_eq!(next(&w), Some(30_000.));
+        w.mean += Duration::from_millis(7);
+        w.latest = w.mean;
+        assert_eq!(next(&w), Some(w.mtu as f64));
+        w.latest = w.base;
+        assert_eq!(next(&w), Some(30_000.));
+        w.mean = w.base;
+        w.train.observations = 0;
+        assert_eq!(next(&w), None);
+        w.loss_fraction = 0.03;
+        assert_eq!(next(&w), Some(30_000.));
+        w.loss_fraction = 0.;
+        w.train.observations = 3;
+        w.recheck_startup(now, true);
+        assert!(!w.startup && w.discovery == Discovery::Initial);
+        w.feedback.get().unwrap().other_uploads.store(0, Relaxed);
+        assert_eq!(next(&w), None);
+        w.recheck_startup(now, true);
+        assert!(w.startup);
     }
 
     #[test]

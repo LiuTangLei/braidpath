@@ -699,6 +699,7 @@ pub struct Path {
     pub pace: Arc<AtomicU64>,
     pub peer_rate: Arc<startup::PeerRate>,
     pub service: Arc<AtomicU64>,
+    pub other_uploads: Arc<AtomicU64>,
     pub floor_us: Arc<AtomicU64>,
     pub return_offset_us: Arc<AtomicI64>,
     recent_flight: AtomicU64,
@@ -762,6 +763,7 @@ impl Path {
             pace: Arc::default(),
             peer_rate: Arc::default(),
             service: Arc::default(),
+            other_uploads: Arc::default(),
             floor_us: Arc::default(),
             return_offset_us: Arc::new(AtomicI64::new(i64::MAX)),
             recent_flight: 0.into(),
@@ -1047,6 +1049,19 @@ impl Path {
                 && companions(&paths.0.read())
                     .is_some_and(|[primary, _]| primary.flight.load(Relaxed) >= wire::BLOCK as u64))
     }
+    fn other_upload_rate(&self, paths: &Paths) -> u64 {
+        paths
+            .0
+            .read()
+            .iter()
+            .filter(|p| {
+                p.group == self.group
+                    && !std::ptr::eq(p.as_ref(), self)
+                    && p.flight.load(Relaxed) >= wire::BLOCK as u64
+            })
+            .map(|p| p.service.load(Relaxed))
+            .fold(0, u64::saturating_add)
+    }
     fn record_download(&self, paths: &Paths, mut active: bool, mut rate: u64) {
         // A download on the standby also queues ACKs for the primary
         // upload. Only the primary combines samples, so each connection
@@ -1102,6 +1117,10 @@ impl Path {
             let bulk = received_bulk(&last, &next);
             let mut wire_bytes = bulk;
             if self.queue_packets > 0 {
+                if raw > MEASURE_INTERVAL {
+                    self.other_uploads
+                        .store(self.other_upload_rate(paths), Relaxed);
+                }
                 // Cache the current pipe without the idle peak or the 2 ms
                 // burst allowance. Querying Quinn per stripe locks its driver.
                 self.upload_flight
@@ -2155,6 +2174,27 @@ mod tests {
         p.estimate.write().rtt = Duration::from_millis(ms);
         p.window.store(256 << 10, Relaxed);
         p
+    }
+
+    #[test]
+    fn only_busy_siblings_use_the_same_uplink_budget() {
+        let path = test_file_path(1, 100, 256);
+        let sibling = test_file_path(2, 100, 256);
+        let mut separate = test_file_path(3, 100, 256);
+        Arc::get_mut(&mut separate).unwrap().group = 1;
+        for p in [&path, &sibling, &separate] {
+            p.service.store(5_000_000, Relaxed);
+            p.flight.store(512 << 10, Relaxed);
+        }
+        let paths = Paths::default();
+        paths
+            .0
+            .write()
+            .extend([path.clone(), sibling.clone(), separate.clone()]);
+        assert_eq!(path.other_upload_rate(&paths), 5_000_000);
+        assert_eq!(separate.other_upload_rate(&paths), 0);
+        sibling.flight.store(0, Relaxed);
+        assert_eq!(path.other_upload_rate(&paths), 0);
     }
 
     #[test]
