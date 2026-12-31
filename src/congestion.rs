@@ -1322,6 +1322,31 @@ impl Window {
             } else {
                 gain
             };
+            // Do not mistake our own reduced pace after a persistent cut
+            // for the capacity of the recovered path. A busy new flight
+            // below the delay target can use ordinary ACK-clocked growth
+            // up to half a stripe. Never reissue the cold-start probe.
+            let gain = if gain < bytes
+                && self.restart_bytes > 0
+                && self.cwnd < crate::wire::BLOCK as u64 / 2
+                && !loss
+                && queue < threshold
+                && self.standing < threshold
+                && bytes >= self.mtu
+                && raw <= now.saturating_duration_since(self.last_cut)
+                && raw <= self.min_rtt.saturating_add(crate::net::ACK_DELAY)
+                && !self.datagrams.load(Relaxed)
+                && self
+                    .feedback
+                    .get()
+                    .is_some_and(|f| f.pending.load(Relaxed) >= self.cwnd)
+            {
+                let refill = (bytes - gain).min(crate::wire::BLOCK as u64 / 2 - self.cwnd);
+                self.restart_bytes += refill;
+                gain + refill
+            } else {
+                gain
+            };
             // A narrow upload can be limited by its own opening pace.
             // Refill only below the service confirmed by separate trains.
             let gain = if long_upload
@@ -3235,6 +3260,47 @@ mod tests {
             pending.store(0, Relaxed);
             assert!(sample(w, 12) < full);
         }
+    }
+
+    #[test]
+    fn a_recovered_flight_grows_on_new_data_while_the_mean_is_still_elevated() {
+        let now = Instant::now();
+        let base = Duration::from_millis(55);
+        let mut w = Window::new(now, 1400);
+        w.base = base;
+        w.min_rtt = base;
+        w.latest = base + Duration::from_millis(5);
+        w.on_congestion_event(now, now, true, 64_000);
+        let pending = Arc::new(AtomicU64::new(64 << 10));
+        assert!(
+            w.feedback
+                .set(Feedback {
+                    pending: pending.clone(),
+                    ..Feedback::default()
+                })
+                .is_ok()
+        );
+        w.ack_min = base + Duration::from_millis(7);
+        w.batch = 6 * w.mtu;
+        w.startup_ack(now + 2 * base, 0);
+        assert_eq!(w.cwnd, w.initial_window());
+        w.standing = Duration::from_millis(3);
+        w.ack_min = base + Duration::from_millis(3);
+        w.batch = 3 * w.mtu;
+        let next = |mut x: Window| {
+            x.startup_ack(now + 3 * base, 7 * x.mtu);
+            x.cwnd
+        };
+        let full = w.cwnd + w.batch;
+        assert_eq!(next(w.clone()), full);
+        let mut queued = w.clone();
+        queued.standing = Duration::from_millis(8);
+        assert!(next(queued) < full);
+        let mut lost = w.clone();
+        lost.lost = w.mtu;
+        assert!(next(lost) < full);
+        pending.store(0, Relaxed);
+        assert!(next(w) < full);
     }
 
     #[test]
