@@ -369,13 +369,13 @@ func (c *renoSender) measuredOpening() protocol.ByteCount {
 	return min(768*c.maxDatagramSize, flight)
 }
 
-func (c *renoSender) mediumProbe(base time.Duration, service bandwidth) bandwidth {
+func mediumProbe(base time.Duration, service bandwidth, sharing bool) bandwidth {
 	// Start below the opening budget. If the sender itself is the
 	// bottleneck, each busy half round can earn one eighth more.
 	opening := bandwidthFromDelta(mediumOpening(base)*3/4, base)
 	// Leave half the unmeasured opening to a concurrent website.
 	// A sustained delivery sample can still earn the full rate.
-	if c.siteTransfer(monotime.Now()) {
+	if sharing {
 		opening /= 2
 	}
 	return max(service*9/8, opening)
@@ -390,7 +390,7 @@ func (c *renoSender) openingPace() bandwidth {
 	// transfer. Stop on a measured pace or a congestion cut.
 	if base := c.rttStats.MinRTT(); mediumRTT(base) &&
 		c.congestionWindow >= mediumMinWindow && c.largestSentAtLastCutback == protocol.InvalidPacketNumber {
-		return min(c.bandwidthEstimate()*5/4, c.mediumProbe(base, c.bulk.saturated))
+		return min(c.bandwidthEstimate()*5/4, mediumProbe(base, c.bulk.saturated, c.siteTransfer(monotime.Now())))
 	}
 	if c.congestionWindow < 512*c.maxDatagramSize || !c.inSlowStart() {
 		return 0
@@ -698,6 +698,7 @@ type bulkDelivery struct {
 	initialWindow    protocol.ByteCount
 	saturated        bandwidth
 	busyRate         bandwidth // medium-path delivery under a standing queue
+	sharedQueue      bool      // last busy sample overlapped a website response
 	prompt           protocol.ByteCount
 	reverse          time.Duration // measured upload delay in the last sample
 }
@@ -934,6 +935,16 @@ func (c *renoSender) mediumBulk(now monotime.Time, base time.Duration, bytes pro
 	smoothed := c.rttStats.SmoothedRTT() - base
 	drained := b.busyRate == 0 && smoothed < protocol.TimerGranularity
 	slower := min(previous, delivery)
+	// Before a second batch returns, the apparent spare capacity can
+	// still belong to the website's opening flight. Hold the shared
+	// pace for the other half of this round, even on a clear path.
+	if b.limit == 0 && previous == 0 && delay < target && c.congestionWindow >= mediumMinWindow &&
+		c.largestSentAtLastCutback == protocol.InvalidPacketNumber && c.siteTransfer(now) {
+		if probe := mediumProbe(base, 0, true); delivery > probe {
+			b.limit = probe
+			return
+		}
+	}
 	if b.limit == 0 && opening && c.congestionWindow >= mediumMinWindow &&
 		smoothed >= target/2 && delay < base/4 && delivery > fastDelivery &&
 		bandwidthFromDelta(c.congestionWindow, base) >= service {
@@ -949,6 +960,11 @@ func (c *renoSender) mediumBulk(now monotime.Time, base time.Duration, bytes pro
 			// pinning the first metered window to a trough. At the
 			// delay target, use the queue drain below instead.
 			b.limit = max(service, bandwidthFromDelta(mediumMinWindow, base)) * 5 / 4
+			// On a shared opening one compressed batch must not
+			// displace the website before its first window returns.
+			if c.siteTransfer(now) {
+				b.limit = min(b.limit, mediumProbe(base, slower, true))
+			}
 			return
 		}
 	}
@@ -974,8 +990,8 @@ func (c *renoSender) mediumBulk(now monotime.Time, base time.Duration, bytes pro
 			// Cap the ordinary Reno pace at the opening budget. A
 			// late first sample may already have a much larger window.
 			b.limit = bandwidthFromDelta(window, base) * 5 / 4
-			if (uploading || c.siteTransfer(now)) && c.largestSentAtLastCutback == protocol.InvalidPacketNumber {
-				b.limit = min(b.limit, c.mediumProbe(base, service))
+			if sharing := c.siteTransfer(now); (uploading || sharing) && c.largestSentAtLastCutback == protocol.InvalidPacketNumber {
+				b.limit = min(b.limit, mediumProbe(base, service, sharing))
 			}
 			// The opening window is a ceiling, not a delivery sample.
 			// Leave at most one ordinary pacing gain above the faster
@@ -1014,12 +1030,15 @@ func (c *renoSender) mediumBulk(now monotime.Time, base time.Duration, bytes pro
 				} else {
 					b.busyRate = (3*b.busyRate + current) / 4
 				}
+				b.sharedQueue = c.siteTransfer(now)
 			}
 			if b.busyRate != 0 && next > b.limit {
-				// Two prompt half-rounds above the old service rate
-				// show the bottleneck has moved. A compressed ACK
-				// batch alone cannot release this bound.
-				if slower > b.busyRate && max(previousLow, b.low) < base+base/32 &&
+				// A shared estimate can itself prevent the sender
+				// from exceeding it after the website finishes.
+				// Still require two busy, prompt half-rounds.
+				ended := b.sharedQueue && !c.siteTransfer(now) && slower >= b.limit*3/4 &&
+					current >= b.limit*7/8 && c.largestSentAtLastCutback == protocol.InvalidPacketNumber
+				if (slower > b.busyRate || ended) && max(previousLow, b.low) < base+base/32 &&
 					delay < target/2 && c.rttStats.SmoothedRTT() < base+base/16 {
 					b.busyRate = 0
 				} else {

@@ -1206,6 +1206,59 @@ func TestMediumOpeningSharesOnlyUnmeasuredService(t *testing.T) {
 	}
 }
 
+func TestSharedOpeningKeepsItsPaceThroughOneClearBatch(t *testing.T) {
+	const base = 20 * time.Millisecond
+	const acked = 214_000
+	var rtt utils.RTTStats
+	var stats utils.ConnectionStats
+	rtt.UpdateRTT(base, 0)
+	now := monotime.Now()
+	stats.BraidPathSessions.Store(1)
+	stats.BraidPathPaceEnd.Store(int64(now.Add(time.Second)))
+	stats.BraidPathSiteEnd.Store(int64(now.Add(time.Second)))
+	stats.BytesSent.Store(512 << 10)
+	c := NewRenoSender(&rtt, &stats, 1200, nil)
+	c.congestionWindow = mediumOpening(base)
+	c.OnDelivery(now, 1200)
+	opening := c.pacingRate()
+	c.OnDelivery(now.Add(base/2), acked)
+	if pace := c.pacingRate(); pace != opening {
+		t.Fatalf("first batch raised a shared opening from %d to %d", opening, pace)
+	}
+	c.OnDelivery(now.Add(base), acked)
+	if pace := c.pacingRate(); pace <= opening || pace > opening*9/8 {
+		t.Fatalf("unexpected first probe after a full round: %d", pace)
+	}
+}
+
+func TestSharedOpeningWaitsForTwoDeliverySamplesOnAQueue(t *testing.T) {
+	const base = 24 * time.Millisecond
+	const acked = 240_000
+	for _, previous := range []protocol.ByteCount{0, acked / 4, acked} {
+		var rtt utils.RTTStats
+		var stats utils.ConnectionStats
+		rtt.UpdateRTT(base+4*time.Millisecond, 0)
+		rtt.UpdateRTT(base, 0)
+		now := monotime.Now()
+		stats.BraidPathSessions.Store(1)
+		stats.BraidPathPaceEnd.Store(int64(now.Add(4 * base)))
+		stats.BraidPathSiteEnd.Store(int64(now.Add(2 * base)))
+		stats.BytesSent.Store(512 << 10)
+		c := NewRenoSender(&rtt, &stats, 1200, nil)
+		c.congestionWindow = mediumOpening(base)
+		c.OnDelivery(now, 1200)
+		c.bulk.saturated = bandwidthFromDelta(previous, base/2)
+		c.OnDelivery(now.Add(base/2), acked)
+		want := bandwidthFromDelta(mediumOpening(base)*3/8, base)
+		if previous == acked {
+			want = bandwidthFromDelta(acked, base/2) * 9 / 8
+		}
+		if c.bulk.limit != want {
+			t.Fatalf("previous %d, got %d, want %d", previous, c.bulk.limit, want)
+		}
+	}
+}
+
 func TestMediumOpeningPacesBusyFlightsWithQueue(t *testing.T) {
 	const base = 36 * time.Millisecond
 	const acked = 144_000 // exactly 8 MB/s per half-round
@@ -1606,6 +1659,45 @@ func TestMediumPaceOutlivesDispatchOnlyDuringDelivery(t *testing.T) {
 	stats.BraidPathBulkWrites.Store(0)
 	if c.bulkActive(now) {
 		t.Fatal("ordinary HTTP/3 traffic extended an expired transfer")
+	}
+}
+
+func TestSharedServiceCanRiseAfterTwoPromptBatches(t *testing.T) {
+	const base = 30 * time.Millisecond
+	const limit bandwidth = 64_000_000
+	const acked = 120_000
+	for _, overlap := range []bool{false, true} {
+		var rtt utils.RTTStats
+		var stats utils.ConnectionStats
+		rtt.UpdateRTT(base, 0)
+		now := monotime.Now()
+		stats.BraidPathSessions.Store(1)
+		stats.BraidPathPaceEnd.Store(int64(now.Add(5 * base)))
+		stats.BraidPathSiteEnd.Store(int64(now.Add(4 * base)))
+		c := NewRenoSender(&rtt, &stats, 1200, nil)
+		c.congestionWindow = mediumOpening(base)
+		for range 64 {
+			rtt.UpdateRTT(base+5*time.Millisecond, 0)
+		}
+		c.bulk = bulkDelivery{start: now, limit: limit, saturated: limit}
+		c.OnDelivery(now.Add(base/2), acked)
+		if c.bulk.busyRate != limit {
+			t.Fatalf("no standing queue: %+v", c.bulk)
+		}
+		if !overlap {
+			stats.BraidPathSiteEnd.Store(int64(now.Add(base)))
+		}
+		for range 64 {
+			rtt.UpdateRTT(base, 0)
+		}
+		c.OnDelivery(now.Add(base), acked)
+		if c.bulk.busyRate == 0 {
+			t.Fatal("one prompt batch released the service bound")
+		}
+		c.OnDelivery(now.Add(3*base/2), acked)
+		if (c.bulk.busyRate != 0) != overlap {
+			t.Fatalf("shared estimate expired incorrectly with overlap=%t: %+v", overlap, c.bulk)
+		}
 	}
 }
 
