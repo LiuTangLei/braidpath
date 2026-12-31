@@ -50,16 +50,37 @@ async fn udp_check(entry: SocketAddr, target: UdpSocket) -> Result<()> {
     let app = UdpSocket::bind(LOCAL).await?;
     app.connect(entry).await?;
     let request: [u8; 32] = rand::random();
-    app.send(&request).await?;
+    let mut expected = request;
+    expected.reverse();
     let mut buf = [0; 33];
-    let (n, peer) = target.recv_from(&mut buf).await?;
-    ensure!(buf[..n] == request, "incorrect UDP request");
-    buf[..n].reverse();
-    target.send_to(&buf[..n], peer).await?;
     let mut reply = [0; 33];
-    let size = app.recv(&mut reply).await?;
-    ensure!(reply[..size] == buf[..n], "incorrect UDP response");
-    Ok(())
+    // The real forwarding path may drop an isolated datagram. Keep the
+    // same challenge, sockets and overall deadline for delayed replies.
+    let mut probes = tokio::time::interval(Duration::from_millis(500));
+    probes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut sent = 0;
+    let mut echoed = false;
+    loop {
+        tokio::select! {
+            received = app.recv(&mut reply), if echoed => {
+                ensure!(reply[..received?] == expected, "incorrect UDP response");
+                return Ok(());
+            }
+            received = target.recv_from(&mut buf) => {
+                let (n, peer) = received?;
+                ensure!(buf[..n] == request, "incorrect UDP request");
+                target.send_to(&expected, peer).await?;
+                echoed = true;
+            }
+            _ = probes.tick(), if sent < 3 => {
+                sent += 1;
+                if sent > 1 {
+                    eprintln!("Waiting for loopback UDP response, sending probe {sent}/3");
+                }
+                app.send(&request).await?;
+            }
+        }
+    }
 }
 
 pub(crate) async fn run(tls: Option<WebTransportTls>) -> Result<()> {
@@ -123,4 +144,61 @@ pub(crate) async fn run(tls: Option<WebTransportTls>) -> Result<()> {
         result = fixed_udp(udp_entry, udp.clone()) => result.context("UDP listener")?,
     }
     bail!("local forwarding stopped before the self-test finished")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn udp_probe_survives_one_lost_request_and_one_lost_reply() -> Result<()> {
+        let entry = UdpSocket::bind(LOCAL).await?;
+        let target = UdpSocket::bind(LOCAL).await?;
+        let dest = target.local_addr()?;
+        let check = udp_check(entry.local_addr()?, target);
+        let forward = async {
+            let mut packet = [0; 33];
+            let (_, client) = entry.recv_from(&mut packet).await?;
+            for drop_reply in [true, false] {
+                let (n, peer) = entry.recv_from(&mut packet).await?;
+                assert_eq!(peer, client);
+                entry.send_to(&packet[..n], dest).await?;
+                let (n, peer) = entry.recv_from(&mut packet).await?;
+                assert_eq!(peer, dest);
+                if !drop_reply {
+                    entry.send_to(&packet[..n], client).await?;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(3), async {
+            tokio::try_join!(check, forward)
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn udp_probe_rejects_a_wrong_reply() -> Result<()> {
+        let entry = UdpSocket::bind(LOCAL).await?;
+        let target = UdpSocket::bind(LOCAL).await?;
+        let dest = target.local_addr()?;
+        let check = udp_check(entry.local_addr()?, target);
+        let forward = async {
+            let mut packet = [0; 33];
+            let (n, client) = entry.recv_from(&mut packet).await?;
+            entry.send_to(&packet[..n], dest).await?;
+            let (n, _) = entry.recv_from(&mut packet).await?;
+            packet[0] ^= 1;
+            entry.send_to(&packet[..n], client).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let error = timeout(Duration::from_secs(1), async {
+            tokio::try_join!(check, forward)
+        })
+        .await?
+        .unwrap_err();
+        assert!(error.to_string().contains("incorrect UDP response"));
+        Ok(())
+    }
 }
