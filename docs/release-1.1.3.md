@@ -15,14 +15,14 @@ cargo build --release --locked --bin braidpath
 需要安装到独立目录时，用本次构建得到的本地文件。运行前确认文件来源。Caddy 从 [h3](../h3/README.md) 构建，Chromium 握手客户端见[构建说明](../chromium/README.md)。客户端、网关和测试节点请使用同一版本，尤其是有序 UDP 的校验记录已更换编号和分组方式。
 
 ```sh
-bp="$HOME/.local/braidpath-1.1.3-rc5"
+bp="$HOME/.local/braidpath-1.1.3-rc6"
 sh install.sh --local ./target/release/braidpath --prefix "$bp" --self-test
 ```
 
 普通版和 Chromium 客户端可加 `--self-test`，让安装器在替换程序前验证本机 WebTransport、TCP 和 UDP。自检失败时，保留原程序、配置和安装记录。Caddy 使用单独的模块与版本检查。Windows 普通版在 PowerShell 中使用 `-SelfTest`，例如在已构建项目的根目录执行
 
 ```powershell
-$bp = Join-Path $env:LOCALAPPDATA BraidPath-1.1.3-rc5
+$bp = Join-Path $env:LOCALAPPDATA BraidPath-1.1.3-rc6
 .\install.ps1 -Local .\target\release\braidpath.exe -InstallDir $bp -SelfTest
 ```
 
@@ -31,6 +31,8 @@ $bp = Join-Path $env:LOCALAPPDATA BraidPath-1.1.3-rc5
 ## 传输变化
 
 - **一条 TCP 连接跨多个入口**。网关按各路径实际收讫或取消的字节释放预留。相同记录的不同副本分别结算。连续小响应后，长往返连接可用及时到达的确认延续已有的起步样本。过期样本、发生拥塞的样本和空闲连接都不能凭此增加额度。
+- **上传时的短暂停顿**。普通 WebTransport 客户端在同一路径上依次提交需要等待发送额度的文件块。前一块写入后，下一块即可开始，无需等到前一块传到对端。交互请求和补发不在这里排队。长往返线路会结合连续的确认间隔和实际收到的数据，分别处理回程短暂堵塞、持续降速与传播时延变化。
+- **网站和隧道同时下载**。中等往返线路上，网站正在下载时，隧道不会凭最初半轮内集中返回的一批确认就用完整的起步速率。网站下载结束且排队消退后，隧道可以根据后续确认逐步恢复。
 - **断线恢复**。已接入的 WebTransport 路径探测超时后，可直接尝试重新加入原会话。接收端报告文件缺块、原路径持续没有新确认时，可让有余量的独立主路径提前补齐。其他路径仍能转发流量时，应用继续使用原来的 TCP 连接。若连续丢包后发送窗口仍很小，可按新确认的字节恢复到普通初始窗口。
 - **Windows 普通版**。部分 Winsock 提供程序不支持 QUIC 所用的 IP 套接字选项。若初始化返回不支持选项或不支持操作，改用同一绑定的逐包收发，保持 QUIC、证书验证和加密。此时不使用 ECN、分段卸载或路径 MTU 探测，其他初始化错误仍会报告。
 - **Linux 普通版**。按所选接口和源地址读取路由 MTU，限制对端发来的 QUIC 数据报大小。查询使用独立套接字，不额外发送探测包。中继后的路径仍可能有更小的 MTU，测试时要同时查看分片与重组计数。
