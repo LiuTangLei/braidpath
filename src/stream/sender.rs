@@ -293,10 +293,21 @@ impl Write<'_> {
                 }));
                 return task.await?;
             }
-            Link::Direct(conn) => Some(
-                conn.start_uni(priority, self.data.parts(id, self.sequence, false, parity))
-                    .await?,
-            ),
+            Link::Direct(conn) => {
+                // Quinn wakes writers blocked on MAX_DATA newest first.
+                // Queue bulk submissions on this path in arrival order so
+                // a later stripe cannot repeatedly spend the next grant.
+                // Release before waiting for transport acknowledgement.
+                let _turn = if p.queue_packets != 0 && priority.is_none() && !self.ordered {
+                    Some(p.bulk_writer.lock().await)
+                } else {
+                    None
+                };
+                Some(
+                    conn.start_uni(priority, self.data.parts(id, self.sequence, false, parity))
+                        .await?,
+                )
+            }
         };
         p.data.fetch_add(n as u64, Relaxed);
         if self.replacement {

@@ -682,6 +682,7 @@ pub struct Path {
     pub downloading: Arc<std::sync::atomic::AtomicBool>,
     pub download_rate: Arc<AtomicU64>,
     pub received_bulk_stripe: std::sync::atomic::AtomicBool,
+    pub(crate) bulk_writer: tokio::sync::Mutex<()>,
     pub group: usize,
     pub label: String,
     pub window: Arc<AtomicU64>,
@@ -724,6 +725,7 @@ impl Path {
             .max(Duration::from_micros(100));
         Arc::new(Self {
             direction: direction::Direction::default(),
+            bulk_writer: Default::default(),
             startup: startup::Startup::default(),
             udp_empty: match &conn {
                 Link::Direct(s) => s.datagram_send_buffer_space(),
