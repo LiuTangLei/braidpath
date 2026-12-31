@@ -348,10 +348,23 @@ func (c *renoSender) measuredOpening() protocol.ByteCount {
 	return min(768*c.maxDatagramSize, flight)
 }
 
+func mediumProbe(base time.Duration, service bandwidth) bandwidth {
+	// Start below the opening budget. If the sender itself is the
+	// bottleneck, each busy half round can earn one eighth more.
+	return max(service*9/8, bandwidthFromDelta(mediumOpening(base)*3/4, base))
+}
+
 // Don't apply Reno's full pacing gain to a stretched flight. A
 // shorter pipe has no extra opening credit, so retain half the gain
 // to refill it while the first full delivery sample is pending.
 func (c *renoSender) openingPace() bandwidth {
+	// A few short responses can leave a full window with no current
+	// delivery sample. Don't spend it in half a round on the next
+	// transfer. Stop on a measured pace or a congestion cut.
+	if base := c.rttStats.MinRTT(); mediumRTT(base) &&
+		c.congestionWindow >= mediumMinWindow && c.largestSentAtLastCutback == protocol.InvalidPacketNumber {
+		return min(c.bandwidthEstimate()*5/4, mediumProbe(base, c.bulk.saturated))
+	}
 	if c.congestionWindow < 512*c.maxDatagramSize || !c.inSlowStart() {
 		return 0
 	}
@@ -917,6 +930,9 @@ func (c *renoSender) mediumBulk(now monotime.Time, base time.Duration, bytes pro
 			// Cap the ordinary Reno pace at the opening budget. A
 			// late first sample may already have a much larger window.
 			b.limit = bandwidthFromDelta(window, base) * 5 / 4
+			if uploading && c.largestSentAtLastCutback == protocol.InvalidPacketNumber {
+				b.limit = min(b.limit, mediumProbe(base, service))
+			}
 			// The opening window is a ceiling, not a delivery sample.
 			// Leave at most one ordinary pacing gain above the faster
 			// half-round when delay is already rising.

@@ -1090,9 +1090,11 @@ func TestPaceLargeOpeningFlight(t *testing.T) {
 	check(c.bandwidthEstimate() * 5 / 4)
 	rtt.UpdateRTT(18*time.Millisecond, 0)
 	check(c.bandwidthEstimate() * 5 / 4)
-	c.congestionWindow -= 1200
+	c.congestionWindow = mediumMinWindow
+	check(c.bandwidthEstimate() * 5 / 4)
+	c.congestionWindow--
 	check(2 * c.bandwidthEstimate())
-	c.congestionWindow += 1200
+	c.congestionWindow = 512 << 10
 	stats.BraidPathPaceEnd.Store(0)
 	check(2 * c.bandwidthEstimate())
 	stats.BraidPathPaceEnd.Store(int64(monotime.Now().Add(time.Second)))
@@ -1109,6 +1111,35 @@ func TestPaceLargeOpeningFlight(t *testing.T) {
 	check(c.bandwidthEstimate() * 5 / 4)
 	rtt.UpdateRTT(3*time.Millisecond, 0)
 	check(2 * c.bandwidthEstimate())
+}
+
+func TestMediumProbeTracksBusyDeliveryOnlyBeforeACut(t *testing.T) {
+	const base = 24 * time.Millisecond
+	var rtt utils.RTTStats
+	var stats utils.ConnectionStats
+	rtt.UpdateRTT(base, 0)
+	c := NewRenoSender(&rtt, &stats, 1200, nil)
+	c.congestionWindow = 1 << 20
+	stats.BraidPathSessions.Store(1)
+	stats.BraidPathPaceEnd.Store(int64(monotime.Now().Add(time.Second)))
+	opening := bandwidthFromDelta(768<<10, base)
+	if rate := c.pacingRate(); rate != opening*3/4 {
+		t.Fatalf("unmeasured opening: %d", rate)
+	}
+	c.bulk.saturated = opening
+	if rate := c.pacingRate(); rate != opening*9/8 {
+		t.Fatalf("measured opening: %d", rate)
+	}
+	c.bulk.saturated = 2 * opening
+	if rate := c.pacingRate(); rate != c.bandwidthEstimate()*5/4 {
+		t.Fatalf("exceeded ordinary pacing gain: %d", rate)
+	}
+	c.bulk.saturated = 0
+	c.largestSentAtLastCutback = 1
+	c.slowStartThreshold = c.congestionWindow
+	if rate := c.openingPace(); rate != 0 {
+		t.Fatalf("continued opening after a cut: %d", rate)
+	}
 }
 
 func TestMediumOpeningPacesBusyFlightsWithQueue(t *testing.T) {
