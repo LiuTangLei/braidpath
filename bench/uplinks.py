@@ -7,10 +7,13 @@ prefixes. The peer owns one target socket and one WebTransport listener.
 import argparse
 import hashlib
 import json
+import math
 import socket
+import struct
 import subprocess
 import sys
 import time
+from itertools import pairwise
 from pathlib import Path
 
 from lab import BIN, Lab, addr, exact, port, tcp, until
@@ -18,6 +21,9 @@ from measure import payload, utc
 
 EXIT = "203.0.113.7"
 TARGET = 41001
+SEGMENT = 256 << 10
+# Digest, first read, segment P95, slowest segment, longest inter-read gap.
+RECEIPT = struct.Struct("!32sQQQQ")
 PEER = ["ip", "netns", "exec", "peer"]
 # (prefix, one-way delay in ms, client upload and download rates in Mbps)
 LINKS = {"a": ("192.0.2", 6, 42, 100), "b": ("198.51.100", 10, 30, 72)}
@@ -93,13 +99,28 @@ def prepare():
 
 def receive(sock, size):
     digest = hashlib.sha256()
-    while size:
-        block = sock.recv(min(size, 256 << 10))
+    first = last = longest = received = 0
+    completed = []
+    while received < size:
+        block = sock.recv(min(size - received, SEGMENT))
         if not block:
-            raise EOFError(f"missing {size} bytes")
+            raise EOFError(f"missing {size - received} bytes")
+        now = time.monotonic_ns()
+        if last:
+            longest = max(longest, now - last)
+        else:
+            first = now
+        last = now
         digest.update(block)
-        size -= len(block)
-    return digest.digest()
+        received += len(block)
+        # A read can cross one boundary even if it did not start on it.
+        if received >= (len(completed) + 1) * SEGMENT:
+            completed.append(now)
+    # Transfers are whole MiB. Omit the first segment to separate startup
+    # from steady delivery, and use the same quantile for both directions.
+    spans = sorted(b - a for a, b in pairwise(completed))
+    p95 = spans[math.ceil(len(spans) * 0.95) - 1]
+    return digest.digest(), first, p95, spans[-1], longest
 
 
 def origin(down, up, ready):
@@ -117,7 +138,7 @@ def origin(down, up, ready):
                     for block in payload(down):
                         conn.sendall(block)
                 elif op == b"U":
-                    conn.sendall(receive(conn, up))
+                    conn.sendall(RECEIPT.pack(*receive(conn, up)))
                 elif op == b"E":
                     conn.sendall(exact(conn, 64))
                 elif op == b"X":
@@ -154,17 +175,22 @@ def transfer(lab, sock, op, size, names):
     for block in payload(size):
         digest.update(block)
     before = counters()
-    start = time.monotonic()
+    start = time.monotonic_ns()
     sock.sendall(op)
     if op == b"D":
-        actual = receive(sock, size)
+        receipt = receive(sock, size)
     else:
         for block in payload(size):
             sock.sendall(block)
-        actual = exact(sock, 32)
-    elapsed = time.monotonic() - start
+        receipt = RECEIPT.unpack(exact(sock, RECEIPT.size))
+    end = time.monotonic_ns()
+    elapsed = (end - start) / 1e9
+    actual, first, p95, slowest, gap = receipt
     if actual != digest.digest():
         raise ValueError("content mismatch")
+    # Both network namespaces share the host monotonic clock.
+    if not start <= first <= end:
+        raise ValueError("first byte outside transfer interval")
     after = counters()
     delta = {
         i: {k: v - before[i][k] for k, v in row.items()} for i, row in after.items()
@@ -188,6 +214,11 @@ def transfer(lab, sock, op, size, names):
         "sha256": actual.hex(),
         "seconds": elapsed,
         "mbps": size * 8e-6 / elapsed,
+        "first_byte_ms": (first - start) / 1e6,
+        "segment_bytes": SEGMENT,
+        "segment_p95_ms": p95 / 1e6,
+        "segment_max_ms": slowest / 1e6,
+        "max_read_gap_ms": gap / 1e6,
         "interfaces": delta,
         "paths": paths,
     }
