@@ -923,6 +923,23 @@ impl Window {
         // train, measured in bytes so ACK coalescing does not alter the rule.
         let sustained = (self.cwnd / 6).clamp(6 * self.mtu, 24 * self.mtu);
         if self.rising_bytes >= sustained && self.cwnd >= 16 * self.mtu {
+            // Delayed ACKs from the first paced flight can arrive in
+            // one burst. Freeze credit while the smoothed RTT is still
+            // clear, at most until half that opening has returned.
+            if self.probe_bytes >= self.cwnd / 2
+                && self.probe_acked < self.cwnd / 2
+                && self.train.observations < 3
+                && smoothed < threshold
+                && self.standing < threshold
+                && self.lost + self.loss_missing == 0
+                && self.loss_fraction < 0.01
+                && self.min_rtt > crate::path::MEASURE_INTERVAL
+                && self.long_gateway_path()
+                && !self.datagrams.load(Relaxed)
+                && self.solo_backlog(now)
+            {
+                return;
+            }
             self.startup = false;
             self.last_cut = now;
             // A modest overshoot after a measured, clean flight does not
@@ -5342,6 +5359,45 @@ mod tests {
         w.startup_ack(t + w.base * 3, large);
         assert!(w.cwnd <= large + 6 * w.mtu);
     }
+    #[test]
+    fn delayed_first_batches_hold_credit_until_the_opening_is_confirmed() {
+        let t = Instant::now();
+        let mut w = Window::new(t, 1400);
+        w.min_rtt = Duration::from_millis(100);
+        w.base = Duration::from_millis(102);
+        w.latest = Duration::from_millis(107);
+        w.ack_min = Duration::from_millis(114);
+        w.cwnd = 96 * w.mtu;
+        w.probe_bytes = w.cwnd - w.initial_window();
+        w.probe_acked = 40 * w.mtu;
+        w.rising_bytes = 16 * w.mtu;
+        w.batch = 10 * w.mtu;
+        w.feedback.get_or_init(|| Feedback {
+            queue_packets: 256,
+            pending: Arc::new(AtomicU64::new(w.cwnd * 2)),
+            ..Default::default()
+        });
+        let before = w.cwnd;
+        let mut sustained = w.clone();
+        sustained.probe_acked = before / 2;
+        let mut loss = w.clone();
+        loss.lost = w.mtu;
+        let mut queued = w.clone();
+        queued.latest = w.ack_min;
+        for path in [&mut w, &mut sustained, &mut loss, &mut queued] {
+            path.startup_ack(t + path.base, before);
+        }
+        assert!(w.startup && w.cwnd == before);
+        for path in [sustained, loss, queued] {
+            assert!(!path.startup && path.cwnd < before);
+        }
+        w.ack_min = w.base;
+        w.batch = 10 * w.mtu;
+        w.probe_acked += w.batch;
+        w.startup_ack(t + w.base, before);
+        assert!(w.startup && w.rising_bytes == 0);
+    }
+
     #[test]
     fn loss_and_delay_temper_startup_even_before_train_estimates() {
         let t = Instant::now();
