@@ -1518,9 +1518,9 @@ impl Window {
         // whole round must be close to the propagation floor.
         let delay = self.mean.saturating_sub(self.base).as_secs_f64();
         let headroom = (1. - 2.5 * delay / goal).max(0.);
-        // The download may delay upload ACKs enough to stop probing.
-        // Allow a smaller step only if the peer received almost a
-        // full window and there is at least another waiting to send.
+        // Return traffic may delay ACKs enough to stop probing. Without
+        // a concurrent download, require two clear rounds, a recent
+        // return to the raw floor and delivery on both clocks.
         let mut step = window * 0.22 * headroom.powi(2);
         if self.min_rtt > crate::path::SHORT_RTT
             && self.lost == 0
@@ -1530,11 +1530,22 @@ impl Window {
             && delay < goal * 1.5
             && let Some(f) = self.feedback.get()
             && f.queue_packets > 0
-            && f.downloading.load(Relaxed)
             && f.pending.load(Relaxed) >= self.cwnd
-            && f.receiver.load(Relaxed) as f64 * self.mean.as_secs_f64() >= window * 0.9
         {
-            step = step.max(window * margin / 12.);
+            let remote = f.receiver.load(Relaxed) as f64;
+            if f.downloading.load(Relaxed) && remote * self.mean.as_secs_f64() >= window * 0.9 {
+                step = step.max(window * margin / 12.);
+            } else if self.min_rtt > crate::path::MEASURE_INTERVAL
+                && self.clear_rounds >= 2
+                && self.acked >= self.cwnd * 3 / 4
+                && self.round_min <= self.min_rtt + Duration::from_millis(2)
+                && rate.min(remote) * self.mean.as_secs_f64() >= window * 0.70
+                && self.solo_backlog(self.last_ack)
+            {
+                // A delayed return can split the ACKs across adjacent
+                // rounds. Count the bytes as well as the measured rates.
+                step = step.max(window * margin / 8.);
+            }
         }
         let minimum = if self.lost == 0 { self.mtu as f64 } else { 0. };
         next.max(window + step.max(minimum))
@@ -3268,6 +3279,39 @@ mod tests {
         assert_eq!(low.observe(now + epoch * 2, previous, epoch), previous);
         // An idle connection must not retain a sample from before the pause.
         assert_eq!(low.observe(now + epoch * 5, current, epoch), current);
+    }
+
+    #[test]
+    fn a_paced_upload_needs_two_clear_rounds_and_both_delivery_clocks() {
+        let mut w = Window::new(Instant::now(), 1400);
+        w.min_rtt = Duration::from_millis(98);
+        w.base = Duration::from_millis(99);
+        w.mean = Duration::from_millis(102);
+        w.round_min = w.base;
+        w.cwnd = 1_100_000;
+        w.acked = w.cwnd;
+        let f = w.feedback.get_or_init(|| Feedback {
+            queue_packets: 256,
+            pending: Arc::new(AtomicU64::new(w.cwnd)),
+            receiver: Arc::new(AtomicU64::new(10_000_000)),
+            ..Default::default()
+        });
+        let next = |w: &Window, rate| w.delivery_window(1_050_000., rate, rate, 0.0015, 0.006);
+        let ordinary = (w.cwnd + w.mtu) as f64;
+        w.clear_rounds = 1;
+        assert_eq!(next(&w, 10_000_000.), ordinary);
+        w.clear_rounds = 2;
+        assert!(next(&w, 10_000_000.) > ordinary);
+        assert!(next(&w, 8_000_000.) > ordinary);
+        assert_eq!(next(&w, 7_000_000.), ordinary);
+        w.acked = w.cwnd * 2 / 3;
+        assert_eq!(next(&w, 10_000_000.), ordinary);
+        w.acked = w.cwnd;
+        w.round_min += Duration::from_millis(3);
+        assert_eq!(next(&w, 10_000_000.), ordinary);
+        w.round_min = w.base;
+        f.receiver.store(6_000_000, Relaxed);
+        assert_eq!(next(&w, 10_000_000.), ordinary);
     }
 
     #[test]
