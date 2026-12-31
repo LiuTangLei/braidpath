@@ -1658,11 +1658,23 @@ impl Window {
                 // The ordered lane is marked at attach. Its handshake
                 // and MTU probes have no application data.
                 let ordered = self.feedback.get().and_then(|f| f.ordered_payload.as_ref());
-                if ordered.is_none_or(|total| {
+                let payload = ordered.map(|total| {
                     let sent = total.load(Relaxed);
-                    sent != std::mem::replace(&mut self.last_payload, sent)
-                }) {
+                    sent.wrapping_sub(std::mem::replace(&mut self.last_payload, sent))
+                });
+                if payload != Some(0) {
                     *service.realtime.lock() = Some(now);
+                    // An ordered stream can lose data without ever sending
+                    // a repair DATAGRAM. Report pressure only when at least
+                    // one packet of application traffic was in this round.
+                    if payload.is_some_and(|n| n >= self.mtu)
+                        && (self.lost >= self.mtu
+                            || (self.min_rtt <= crate::path::SHORT_RTT
+                                && self.round_min != Duration::MAX
+                                && self.round_min > self.min_rtt + self.min_rtt / 4))
+                    {
+                        *service.datagram_pressure.lock() = Some(now);
+                    }
                 }
             }
             // Low demand on an interactive stream says nothing about
@@ -1710,11 +1722,15 @@ impl Window {
         // On a slow shared uplink, a burst of file packets can displace
         // the datagrams already arriving between ACKs. Budget roughly one
         // packet of serialization while both lanes are in use.
-        let shared_upload = short_gateway
-            && narrow
-            && self.cwnd <= 32 * self.mtu
-            && self.delivered_rate > 0.
-            && self.service.get().is_some_and(|s| s.narrow_realtime(now));
+        let load =
+            if short_gateway && narrow && self.cwnd <= 32 * self.mtu && self.delivered_rate > 0. {
+                self.service
+                    .get()
+                    .map_or(GameLoad::Quiet, |s| s.game_load(now))
+            } else {
+                GameLoad::Quiet
+            };
+        let shared_upload = load != GameLoad::Quiet;
         let ceiling = if shared_upload {
             (mtu / self.delivered_rate).clamp(0.0008, 0.0015)
         } else if medium && self.delivered_rate > SHARED_QUEUE_RATE {
@@ -2354,7 +2370,13 @@ impl Window {
             // On a short shared uplink ten queued packets can displace a
             // full flight of interactive traffic. Space pairs at the
             // normal window pace without capping delivery at a stale rate.
-            emit as u64
+            // Recent pressure on the real-time socket removes the 25%
+            // pacing gain for the file, without shrinking its window.
+            if load == GameLoad::Congested {
+                (emit / 1.25) as u64
+            } else {
+                emit as u64
+            }
         } else if !self.datagrams.load(Relaxed)
             && !self.startup
             && bulk >= 4 * self.mtu
@@ -4410,8 +4432,11 @@ mod tests {
             w.acked = 2 * w.mtu;
             w.mean = base;
             w.round_min = base;
-            if i == 2 || i == 4 {
+            w.lost = w.mtu;
+            if i == 2 {
                 sent.fetch_add(128, Relaxed);
+            } else if i == 4 {
+                sent.fetch_add(2 * w.mtu, Relaxed);
             }
             w.finish_round(start + i * base);
             let last = match i {
@@ -4420,6 +4445,21 @@ mod tests {
                 _ => Some(start + 4 * base),
             };
             assert_eq!(*service.realtime.lock(), last);
+            assert_eq!(*service.datagram_pressure.lock(), last.filter(|_| i == 4));
+        }
+
+        // A busy round never returning to the propagation floor matters,
+        // but a single delayed ACK or a lone probe cannot trigger it.
+        w.min_rtt = Duration::from_millis(12);
+        w.base = w.min_rtt;
+        for i in 5..=6 {
+            w.mean = w.min_rtt * 2;
+            w.round_min = if i == 5 { w.min_rtt } else { w.mean };
+            w.acked = 4 * w.mtu;
+            sent.fetch_add(w.acked, Relaxed);
+            w.finish_round(start + i * base);
+            let at = if i == 5 { 4 } else { 6 };
+            assert_eq!(*service.datagram_pressure.lock(), Some(start + at * base));
         }
     }
 
@@ -5451,7 +5491,7 @@ mod tests {
     fn a_busy_sibling_does_not_restart_a_short_upload_on_queueing() {
         let begin = Instant::now();
         let now = begin + Duration::from_secs(2);
-        let assess = |age: Duration, excess: u64| {
+        let assess = |age: Duration, excess: u64, loss_age: Option<Duration>| {
             let mut w = Window::new(begin, 1200);
             w.base = Duration::from_millis(12);
             w.min_rtt = w.base;
@@ -5463,6 +5503,7 @@ mod tests {
             w.acked = w.cwnd;
             let route = Arc::new(Service::default());
             *route.realtime.lock() = Some(now - age);
+            *route.datagram_pressure.lock() = loss_age.map(|t| now - t);
             assert!(w.service.set(route).is_ok());
             assert!(
                 w.feedback
@@ -5476,14 +5517,19 @@ mod tests {
             w
         };
 
-        let busy = assess(Duration::ZERO, 4);
+        let busy = assess(Duration::ZERO, 4, None);
         assert!(!busy.startup && busy.delivered_rate > 0.);
         assert!(busy.socket_rate > 0 && busy.socket_rate < SHARED_QUEUE_RATE as u64);
         assert_eq!(busy.feedback.get().unwrap().pace.load(Relaxed), 0);
-        let expired = assess(Duration::from_millis(500), 4);
+        let loss = assess(Duration::ZERO, 4, Some(Duration::ZERO));
+        assert_eq!(loss.cwnd, busy.cwnd);
+        assert!(0 < loss.socket_rate && loss.socket_rate < busy.socket_rate);
+        let clear = assess(Duration::ZERO, 4, Some(3 * crate::path::MEASURE_INTERVAL));
+        assert_eq!(clear.socket_rate, busy.socket_rate);
+        let expired = assess(Duration::from_millis(500), 4, None);
         assert!(expired.startup);
         assert_eq!(expired.socket_rate, 0);
-        assert!(assess(Duration::ZERO, 12).startup);
+        assert!(assess(Duration::ZERO, 12, None).startup);
     }
 
     #[test]
