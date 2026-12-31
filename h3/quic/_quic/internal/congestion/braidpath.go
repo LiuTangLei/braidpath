@@ -198,8 +198,11 @@ func (c *renoSender) startupIncrement(flight protocol.ByteCount) protocol.ByteCo
 	}
 	// A full slow-start doubling at this size can fill a shallow
 	// queue before the next group of ACKs reaches the sender.
-	if base > 3*time.Millisecond && base <= 16*time.Millisecond && (c.congestionWindow >= 256*mtu || c.siteTransfer(monotime.Now())) && c.bulkActive(monotime.Now()) {
-		return mtu / 4
+	if base > 3*time.Millisecond && base <= 16*time.Millisecond && c.congestionWindow >= 96*mtu {
+		now := monotime.Now()
+		if c.bulkActive(now) && (c.congestionWindow >= 256*mtu || now < monotime.Time(c.connStats.BraidPathSiteEnd.Load())) {
+			return mtu / 4
+		}
 	}
 	if mediumRTT(base) {
 		return c.mediumIncrement(flight, base, delay)
@@ -502,10 +505,12 @@ func (c *renoSender) recoveryDelay(base time.Duration) time.Duration {
 }
 
 // The ACK clock, not the receiver timestamp, earns each extra packet.
-// Never grow inside recovery or beyond a recently busy window.
+// Reno holds growth during recovery. On short routes a single round
+// can overfill a shallow queue, so end the bonus at the pre-cut window.
 func (c *renoSender) clearRefill(base time.Duration) bool {
 	// Longer paths use the separate bulk refill check.
 	return c.lossEnd != 0 && base <= 50*time.Millisecond && c.congestionWindow < 1<<20 &&
+		(base > 16*time.Millisecond || c.congestionWindow < c.undoState.congestionWindow) &&
 		c.recoveryFlight(base, monotime.Now()) &&
 		max(c.rttStats.LatestRTT(), c.rttStats.SmoothedRTT())-base <= min(base/4, c.recoveryDelay(base))
 }
@@ -540,7 +545,7 @@ func (c *renoSender) acksPerIncrement() uint64 {
 	// of the minimum RTT, only away from an ongoing website transfer.
 	if base > 8*time.Millisecond && base <= 16*time.Millisecond &&
 		now >= monotime.Time(c.connStats.BraidPathSiteEnd.Load()) {
-		delay -= min(c.returnDelay(), base/4)
+		delay -= c.shortReturnDelay(base)
 		// Restore a small window quickly after the competing transfer
 		// leaves. A loss or an ECN cut still uses normal recovery.
 		if delay < min(base/8, 1500*time.Microsecond) && c.bulkActive(now) &&
@@ -1458,6 +1463,17 @@ func (b *bulkDelivery) probe(prev, delivery bandwidth, queue time.Duration) band
 	}
 }
 
+func (c *renoSender) shortReturnDelay(base time.Duration) time.Duration {
+	// On a small flight, even one loss can be a full forward queue.
+	// A large flight can still tolerate isolated loss, but a burst
+	// outweighs any estimate of delay on the return path.
+	if c.undoState.numCongestionEvents > 3 ||
+		(c.undoState.IsActive() && c.congestionWindow < 128*c.maxDatagramSize) {
+		return 0
+	}
+	return min(c.returnDelay(), base/4)
+}
+
 // Two established senders on one short path can hold several flights
 // at the shared bottleneck. Track the lowest smoothed sample, so a
 // single late ACK or a short scheduler pause cannot shrink the window.
@@ -1501,7 +1517,7 @@ func (c *renoSender) shortBulk(now monotime.Time, base time.Duration, bytes prot
 			if sharing {
 				delay = min(delay, base/8)
 			} else {
-				delay += min(c.returnDelay(), base/4)
+				delay += c.shortReturnDelay(base)
 			}
 		}
 		// When the standing queue exceeds the propagation delay,

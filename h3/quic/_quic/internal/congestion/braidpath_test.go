@@ -2079,8 +2079,49 @@ func TestShortBulkStartup(t *testing.T) {
 	}
 }
 
-// High-rate short links need several busy flights to distinguish a
-// standing queue from a late ACK and must stop adjusting at detach.
+func TestShortRecoveryEndsAtPreLossWindow(t *testing.T) {
+	const mtu = 1200
+	const base = 12 * time.Millisecond
+	var rtt utils.RTTStats
+	var stats utils.ConnectionStats
+	rtt.UpdateRTT(base, 0)
+	stats.BraidPathSessions.Store(1)
+	stats.BraidPathPaceEnd.Store(int64(monotime.Now().Add(time.Second)))
+	stats.BraidPathReturnUS.Store(4000)
+	c := NewRenoSender(&rtt, &stats, mtu, nil)
+	c.congestionWindow = 120 * mtu
+	c.largestSentPacketNumber = 120
+	c.OnPacketLost(50)
+	c.OnPacketAcked(115, c.congestionWindow)
+	if c.congestionWindow != 84*mtu || c.shortReturnDelay(base) != 0 {
+		t.Fatal("small flight must hold the cut and count the full queue")
+	}
+	c.largestSentPacketNumber = 180
+	c.OnPacketAcked(130, c.congestionWindow)
+	if !c.clearRefill(base) {
+		t.Fatal("isolated loss did not permit recovery")
+	}
+	c.congestionWindow = 120 * mtu
+	if c.clearRefill(base) {
+		t.Fatal("refilling past the previous window")
+	}
+	c.congestionWindow = 128 * mtu
+	for pn := protocol.PacketNumber(51); pn <= 53; pn++ {
+		c.OnPacketLost(pn)
+	}
+	if c.shortReturnDelay(base) != 0 {
+		t.Fatal("discounted queue after a burst of losses")
+	}
+	c.OnSpuriousLoss(53)
+	if c.shortReturnDelay(base) != base/4 {
+		t.Fatal("spurious loss counted against the return path")
+	}
+	c.OnCongestionEvent(150)
+	if c.openingPace() != 0 || c.clearRefill(base) {
+		t.Fatal("ECN should revoke the recent loss allowance")
+	}
+}
+
 func TestShortBulkOnlyDiscountsLimitedReturnDelayAwayFromTheWebsite(t *testing.T) {
 	const base = 12 * time.Millisecond
 	const window = 256 << 10
@@ -2120,6 +2161,8 @@ func TestShortBulkOnlyDiscountsLimitedReturnDelayAwayFromTheWebsite(t *testing.T
 	}
 }
 
+// High-rate short links need several busy flights to distinguish a
+// standing queue from a late ACK and must stop adjusting at detach.
 func TestShortBulkNeedsSustainedQueue(t *testing.T) {
 	t.Run("local", func(t *testing.T) {
 		checkShortBulkQueue(t, 2*time.Millisecond, 6*time.Millisecond)
@@ -2849,9 +2892,13 @@ func TestSharedSiteBoundsTunnelRefillOnlyWhileQueued(t *testing.T) {
 	now := monotime.Now()
 	stats.BraidPathPaceEnd.Store(int64(now.Add(4 * base)))
 	c := NewRenoSender(&rtt, &stats, mtu, nil)
-	c.congestionWindow = 160 * mtu
+	c.congestionWindow = 96 * mtu
 	normal := c.startupIncrement(c.congestionWindow)
 	stats.BraidPathSiteEnd.Store(int64(now.Add(4 * base)))
+	if c.startupIncrement(c.congestionWindow) != mtu/4 || c.siteTransfer(now) {
+		t.Fatal("the startup adjustment must precede the usual queue check")
+	}
+	c.congestionWindow = 160 * mtu
 	if normal != mtu || c.startupIncrement(c.congestionWindow) != mtu/4 || c.acksPerIncrement() >= 160 {
 		t.Fatal("unexpected opening or refill on a clear shared path")
 	}
