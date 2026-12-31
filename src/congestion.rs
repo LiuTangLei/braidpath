@@ -784,7 +784,6 @@ impl Window {
         threshold: Duration,
     ) -> Option<u64> {
         if self.cwnd > 128 * self.mtu
-            || self.clear_rounds == 0
             || self.standing.max(queue) >= threshold / 4
             || self.probe_acked < 8 * self.mtu
             || self.train.last != now
@@ -793,7 +792,16 @@ impl Window {
         {
             return None;
         }
-        let rate = self.train.service_with_margin(self.min_rtt, Train::SPAN);
+        let mut rate = self.train.service_with_margin(self.min_rtt, Train::SPAN);
+        if self.clear_rounds == 0 {
+            // A paced opening can take an entire RTT to send. Once three
+            // quarters have returned, require agreement from both previous
+            // trains and the current one before the round timer catches up.
+            if self.probe_bytes == 0 || self.probe_acked < self.cwnd * 3 / 4 {
+                return None;
+            }
+            rate = rate.min(self.train.hints[0]).min(self.train.hints[1]);
+        }
         (rate > SHARED_QUEUE_RATE).then_some((rate * self.min_rtt.as_secs_f64()) as u64)
     }
 
@@ -5114,6 +5122,39 @@ mod tests {
         assert!(run(10, 0, 0, false, false) < flight * 2);
         assert!(run(10, 0, flight, true, false) < flight * 2);
         assert!(run(10, 0, flight, false, true) < flight * 2);
+    }
+
+    #[test]
+    fn a_busy_first_flight_needs_two_other_trains_before_the_round_closes() {
+        let t = Instant::now();
+        let base = Duration::from_millis(100);
+        let now = t + base;
+        let mut w = Window::new(t, 1200);
+        w.min_rtt = base;
+        w.base = base;
+        w.cwnd = 96 * w.mtu;
+        w.probe_bytes = w.cwnd - 10 * w.mtu;
+        w.train.sent = t;
+        w.train.last = now;
+        w.train.delivered = 10 * w.mtu;
+        let f = Feedback {
+            queue_packets: 256,
+            ..Feedback::default()
+        };
+        f.pending.store(w.cwnd, Relaxed);
+        assert!(w.feedback.set(f).is_ok());
+        let target =
+            |w: &Window| w.clear_upload_target(now, Duration::ZERO, Duration::from_millis(7));
+        w.train.hints = [8e6, 6e6];
+        w.probe_acked = w.cwnd / 2;
+        assert_eq!(target(&w), None);
+        w.probe_acked = w.cwnd * 3 / 4;
+        assert_eq!(target(&w), Some(600_000));
+        w.train.hints[0] = 0.;
+        assert_eq!(target(&w), None);
+        w.train.hints[0] = 8e6;
+        w.probe_bytes = 0;
+        assert_eq!(target(&w), None);
     }
 
     #[test]
