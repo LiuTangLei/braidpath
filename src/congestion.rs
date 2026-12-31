@@ -1659,7 +1659,39 @@ impl Window {
         .then_some(low.min(self.mean))
     }
 
+    // A large, fixed propagation change can look like a queue until
+    // both RTT epochs turn over. Require two nearly flat flights on
+    // either side of a cut and fresh spacing at the old window rate.
+    fn upload_delay_step(&self, now: Instant) -> Option<Duration> {
+        let (before, mean) = self.previous_flight?;
+        let tolerance = crate::net::ACK_DELAY / 4;
+        let low = self.round_min.min(self.previous_min);
+        (self.cwnd < before
+            && !self.startup
+            && self.min_rtt > crate::path::MEASURE_INTERVAL
+            && self.long_gateway_path()
+            && !self.datagrams.load(Relaxed)
+            && self.lost + self.loss_missing == 0
+            && self.loss_fraction < 0.01
+            && self.acked >= self.cwnd / 2
+            && self.acked - self.small_acked >= 48 * self.mtu
+            && low.saturating_sub(self.base) >= self.base / 4
+            && self.round_min.abs_diff(self.previous_min) <= tolerance
+            && self.mean.abs_diff(self.round_min) <= tolerance
+            && mean.abs_diff(self.previous_min) <= tolerance
+            && self.train.observations >= 3
+            && self.train.sampled >= self.start
+            && self.train.rate * self.base.as_secs_f64() >= before as f64
+            && self.solo_backlog(now))
+        .then_some(low.min(mean).min(self.mean))
+    }
+
     fn finish_round(&mut self, now: Instant) {
+        if let Some(low) = self.upload_delay_step(now) {
+            self.low = RttLow::new(now);
+            self.low.current_low = low;
+            self.base = low;
+        }
         // The receive grant uses the same evidence as this round, without
         // taking Quinn's connection lock for an extra controller snapshot.
         if let Some(f) = self.feedback.get().filter(|f| f.queue_packets > 0) {
@@ -6192,6 +6224,47 @@ mod tests {
         let before = w.cwnd;
         w.finish_round(now + w.mean);
         assert!(w.cwnd > before / 2);
+    }
+
+    #[test]
+    fn a_fixed_delay_step_on_a_fast_upload_survives_a_window_cut() {
+        let t = Instant::now();
+        let mut w = Window::new(t, 1400);
+        w.min_rtt = Duration::from_millis(94);
+        w.base = Duration::from_millis(95);
+        w.low.current_low = w.base;
+        w.cwnd = 1_140_000;
+        w.startup = false;
+        w.peak = w.cwnd;
+        w.acked = 820_000;
+        w.mean = Duration::from_millis(141);
+        w.round_min = Duration::from_micros(140_500);
+        w.previous_min = Duration::from_micros(140_600);
+        w.previous_flight = Some((1_215_000, w.mean));
+        w.delivered_rate = 16_000_000.;
+        w.train.rate = 14_000_000.;
+        w.train.observations = 20;
+        w.train.sampled = t + w.base;
+        w.feedback.get_or_init(|| Feedback {
+            queue_packets: 256,
+            pending: Arc::new(AtomicU64::new(w.cwnd * 2)),
+            ..Default::default()
+        });
+        let mut draining = w.clone();
+        draining.previous_min += Duration::from_millis(10);
+        let mut slow = w.clone();
+        slow.train.rate /= 2.;
+        let mut steady = w.clone();
+        steady.previous_flight = Some((w.cwnd, w.mean));
+        let initial = w.cwnd;
+        for p in [&mut w, &mut draining, &mut slow, &mut steady] {
+            p.finish_round(t + p.base);
+        }
+        assert_eq!(w.low.minimum(), Duration::from_micros(140_500));
+        assert!(w.cwnd >= initial && !w.startup);
+        for p in [draining, slow, steady] {
+            assert!(p.cwnd < initial && p.low.minimum() == Duration::from_millis(95));
+        }
     }
 
     #[test]
