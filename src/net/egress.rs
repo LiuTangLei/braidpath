@@ -20,6 +20,8 @@ use std::{
 use tokio::time::Sleep;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(windows)]
+mod windows;
 #[derive(Debug, Default, Copy, Clone)]
 struct Clock {
     rate: u64,
@@ -103,7 +105,9 @@ impl Runtime for Driver {
                 .is_some_and(|r| r.0.is_some());
             Arc::new(linux::Linux::new(t, dedicated)?)
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        let socket = windows::wrap(t)?;
+        #[cfg(not(any(target_os = "linux", windows)))]
         let socket = TokioRuntime.wrap_udp_socket(t)?;
         Ok(Arc::new(Socket(socket)))
     }
