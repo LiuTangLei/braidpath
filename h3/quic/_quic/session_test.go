@@ -32,6 +32,20 @@ func testBulkServer(t *testing.T) *Conn {
 	return c
 }
 
+func TestBraidPathSiteTiming(t *testing.T) {
+	for _, ms := range []time.Duration{3, 12, 24, 48, 50, 73} {
+		c := testBulkServer(t)
+		c.rttStats.UpdateRTT(ms*time.Millisecond, 0)
+		c.NoteBraidPathSite()
+		if marked := c.connStats.BraidPathSiteEnd.Load() != 0; marked != (ms > 3 && ms <= 50) {
+			t.Fatalf("website at %d ms: marked=%v", ms, marked)
+		}
+		if c.connStats.BraidPathSessions.Load() != 0 || c.connStats.BraidPathPaceEnd.Load() != 0 {
+			t.Fatal("website gained tunnel state")
+		}
+	}
+}
+
 func TestBraidPathBulkAckFrequency(t *testing.T) {
 	c := testBulkServer(t)
 	c.rttStats.UpdateRTT(500*time.Microsecond, 0)

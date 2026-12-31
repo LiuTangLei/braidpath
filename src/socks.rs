@@ -483,7 +483,9 @@ impl CatchUp {
         if idle < Duration::from_millis(8) {
             return false;
         }
-        self.until = now + idle.min(Duration::from_millis(24));
+        // A second, shorter stall can occur while draining the same
+        // backlog. It must not shorten the first catch-up interval.
+        self.until = self.until.max(now + idle.min(Duration::from_millis(24)));
         true
     }
 
@@ -544,6 +546,20 @@ pub async fn udp_bridge(app: DuplexStream, udp: UdpSocket) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_shorter_second_stall_cannot_end_catch_up_early() {
+        let mut burst = CatchUp::new();
+        let resume = burst.last + Duration::from_millis(58);
+        assert!(!burst.pause(resume, 1200));
+        for ms in [9, 14] {
+            for _ in 0..20 {
+                assert!(!burst.pause(resume + Duration::from_millis(ms), 1200));
+            }
+        }
+        // The second gap must not shorten the original 24 ms window.
+        assert!(burst.pause(resume + Duration::from_millis(20), 1200));
+    }
+
     #[test]
     fn delayed_batch_wakeup_keeps_the_rest_of_the_ordered_burst_bounded() {
         let mut burst = CatchUp::new();

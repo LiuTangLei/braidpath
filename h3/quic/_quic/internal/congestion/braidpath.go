@@ -1243,6 +1243,7 @@ func (c *renoSender) OnDelivery(now monotime.Time, bytes protocol.ByteCount) {
 	b.received = received
 	prev := b.limit
 	prompt := b.prompt >= max(32*c.maxDatagramSize, b.bytes/4)
+	promptFlight := b.prompt >= c.congestionWindow*3/4
 	b.start, b.bytes, b.limit, b.prompt = now, 0, 0, 0
 	// Leave a queue allowance even on a consistently longer path.
 	floor := max(c.routeFloor(base), min(b.low, b.previousLow, base+base/4)-2*time.Millisecond)
@@ -1335,10 +1336,10 @@ func (c *renoSender) OnDelivery(now monotime.Time, bytes protocol.ByteCount) {
 		c.congestionWindow >= 512<<10 && span >= base && prompt && delivery >= prev*7/8 &&
 		max(c.rttStats.LatestRTT(), rtt)-base <= min(base/48, 2*time.Millisecond):
 		// A clear full round at the opening pace measures our own limit.
-		// Use the higher gain only below two MiB, after a nearly full
-		// delivery interval with both RTT samples within one millisecond.
+		// On a large flight require prompt ACKs for three quarters of
+		// the window, not just a full interval at a low opening pace.
 		b.limit = max(prev, min(delivery, prev)*5/4)
-		if delivery >= prev*15/16 && c.congestionWindow < 2<<20 &&
+		if delivery >= prev*15/16 && (c.congestionWindow < 2<<20 || promptFlight) &&
 			max(rtt, c.rttStats.LatestRTT()) <= base+time.Millisecond {
 			b.limit = min(delivery, prev) * 11 / 8
 		}

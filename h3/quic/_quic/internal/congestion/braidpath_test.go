@@ -1771,6 +1771,34 @@ func TestClearOpeningPaceNeedsFullDelivery(t *testing.T) {
 	}
 }
 
+func TestLargeOpeningNeedsPromptDeliveryOfTheWindow(t *testing.T) {
+	const base = 100 * time.Millisecond
+	const window = 4 << 20
+	const flight = window * 7 / 8
+	pace := bandwidthFromDelta(flight, base)
+	for _, early := range []protocol.ByteCount{flight / 2, window * 3 / 4} {
+		var stats utils.ConnectionStats
+		var rtt utils.RTTStats
+		now := monotime.Now()
+		rtt.UpdateRTT(base, 0)
+		c := NewRenoSender(&rtt, &stats, 1200, nil)
+		stats.BraidPathSessions.Store(1)
+		stats.BraidPathPaceEnd.Store(int64(now.Add(time.Second)))
+		stats.BytesSent.Store(12 << 20)
+		c.congestionWindow = window
+		c.bulk = bulkDelivery{start: now, epoch: now, limit: pace, low: base, previousLow: base}
+		c.OnDelivery(now.Add(7*base/8), early)
+		c.OnDelivery(now.Add(base), flight-early)
+		want := pace * 5 / 4
+		if early >= window*3/4 {
+			want = pace * 11 / 8
+		}
+		if c.bulk.limit != want {
+			t.Fatalf("early=%d, pace=%d, want %d", early, c.bulk.limit, want)
+		}
+	}
+}
+
 func TestBusyOpeningLeavesRoomForDelayedACKs(t *testing.T) {
 	const mtu = 1200
 	var rtt utils.RTTStats

@@ -12,7 +12,7 @@ import (
 // busy gateway route. This never admits a session or changes the ACK policy.
 func (c *Conn) NoteBraidPathSite() {
 	base := c.rttStats.MinRTT()
-	if base > 3*time.Millisecond && base <= 16*time.Millisecond {
+	if base > 3*time.Millisecond && base <= 50*time.Millisecond {
 		c.connStats.BraidPathSiteEnd.Store(int64(monotime.Now().Add(2 * base)))
 	}
 }
