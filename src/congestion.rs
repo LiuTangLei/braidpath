@@ -1863,7 +1863,19 @@ impl Window {
             && self.lost * 3 > self.acked
             && rate * base < w * 0.5
             && queue > goal * 1.75;
+        // File and ordered UDP senders can keep the same short uplink
+        // full across both RTT epochs. Neither then fills its old window,
+        // so check the raw minimum and fresh losses before the idle path.
+        let shared_overflow = !active
+            && short_gateway
+            && self.min_rtt > crate::net::ACK_DELAY
+            && self.lost >= 2 * self.mtu
+            && self.lost * 3 > self.acked
+            && self.acked + self.lost >= 8 * self.mtu
+            && self.mean > self.min_rtt + 2 * crate::path::FLOOR_MARGIN
+            && self.service.get().is_some_and(|s| s.narrow_realtime(now));
         let mut next = if collapse
+            || shared_overflow
             || (active
                 && severe
                 && self.lost > self.acked
@@ -2333,7 +2345,14 @@ impl Window {
         }
         self.cwnd = (next as u64).clamp(4 * self.mtu, 32 << 20);
         let emit = self.cwnd as f64 * 1.25 / rtt.max(0.001);
-        self.socket_rate = if !self.datagrams.load(Relaxed)
+        let spread_pairs =
+            shared_upload && active && bulk >= 4 * self.mtu && emit < SHARED_QUEUE_RATE;
+        self.socket_rate = if spread_pairs {
+            // On a short shared uplink ten queued packets can displace a
+            // full flight of interactive traffic. Space pairs at the
+            // normal window pace without capping delivery at a stale rate.
+            emit as u64
+        } else if !self.datagrams.load(Relaxed)
             && !self.startup
             && bulk >= 4 * self.mtu
             && self.train.observations >= 2
@@ -4410,6 +4429,53 @@ mod tests {
         assert!(w.window() < 128 * w.mtu);
     }
     #[test]
+    fn overloaded_shared_flights_drain_even_below_the_previous_window() {
+        let begin = Instant::now();
+        let now = begin + Duration::from_millis(20);
+        let assess = |lost: u64, lag: u64, shared: bool, ordered: bool| {
+            let mut w = Window::new(begin, 1200);
+            w.min_rtt = Duration::from_millis(12);
+            // A long queue can fill both epochs of the RTT minimum.
+            w.base = w.min_rtt + Duration::from_millis(lag);
+            w.mean = w.base;
+            w.round_min = w.base;
+            w.cwnd = 44 * w.mtu;
+            w.acked = 12 * w.mtu;
+            w.lost = lost * w.mtu;
+            w.datagrams.store(ordered, Relaxed);
+            let route = Arc::new(Service::default());
+            *route.realtime.lock() = shared.then_some(now);
+            *route.narrow.lock() = Some(now);
+            assert!(w.service.set(route).is_ok());
+            assert!(
+                w.feedback
+                    .set(Feedback {
+                        queue_packets: 256,
+                        ordered_payload: ordered.then(|| Arc::new(AtomicU64::new(0))),
+                        ..Feedback::default()
+                    })
+                    .is_ok()
+            );
+            w.finish_round(now);
+            w
+        };
+        for ordered in [true, false] {
+            let congested = assess(10, 7, true, ordered);
+            assert!(!congested.startup);
+            assert!(congested.cwnd <= 36 * congested.mtu);
+            for clear in [
+                assess(0, 7, true, ordered),
+                assess(1, 7, true, ordered),
+                assess(10, 0, true, ordered),
+                assess(10, 7, false, ordered),
+            ] {
+                // Fragmented stream trains may still pace temporarily.
+                assert!(clear.startup);
+            }
+        }
+    }
+
+    #[test]
     fn a_loss_burst_cannot_keep_cutting_subsequent_clean_rounds() {
         let now = Instant::now();
         let mut w = Window::new(now, 1200);
@@ -5353,7 +5419,11 @@ mod tests {
 
         let busy = assess(Duration::ZERO, 4);
         assert!(!busy.startup && busy.delivered_rate > 0.);
-        assert!(assess(Duration::from_millis(500), 4).startup);
+        assert!(busy.socket_rate > 0 && busy.socket_rate < SHARED_QUEUE_RATE as u64);
+        assert_eq!(busy.feedback.get().unwrap().pace.load(Relaxed), 0);
+        let expired = assess(Duration::from_millis(500), 4);
+        assert!(expired.startup);
+        assert_eq!(expired.socket_rate, 0);
         assert!(assess(Duration::ZERO, 12).startup);
     }
 
