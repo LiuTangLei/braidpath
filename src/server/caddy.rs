@@ -168,6 +168,9 @@ pub struct Channel {
     uploading_until: AtomicU64,
     gap_until: AtomicU64,
     loss_until: AtomicU64,
+    // Reservations held until a receipt or cancellation, including
+    // records that have already left the gateway writer.
+    pub(crate) reserved: AtomicU64,
     // Original ordered UDP bytes still awaiting a receiver report.
     pub(crate) ordered_pending: AtomicU64,
     pub uploaded: AtomicU64,
@@ -366,6 +369,7 @@ impl Ingress {
             uploading_until: 0.into(),
             gap_until: 0.into(),
             loss_until: 0.into(),
+            reserved: 0.into(),
             ordered_pending: 0.into(),
             uploaded: 0.into(),
             solo_rate: 0.into(),
@@ -575,26 +579,27 @@ mod tests {
         a.channel.uploading_until.store(u64::MAX, Relaxed);
         assert!(matches!(assign(), Err(Wait::Capacity)));
         a.channel.uploading_until.store(0, Relaxed);
-        standby.data.store(2 * BLOCK as u64, Relaxed);
+        b.channel.reserved.store(2 * BLOCK as u64, Relaxed);
         assert!(matches!(assign(), Err(Wait::Capacity)));
         primary.received(1, 1 << 20);
         // In-flight accounting includes writes already accepted by Go.
         primary.service.store(40_000_000, Relaxed);
-        standby.data.store(5 * BLOCK as u64, Relaxed);
+        b.channel.reserved.store(5 * BLOCK as u64, Relaxed);
         assert!(matches!(assign(), Err(Wait::Capacity)));
-        standby.received(1, 4 * BLOCK);
+        b.channel.reserved.store(BLOCK as u64, Relaxed);
         assert!(Arc::ptr_eq(&assign().unwrap().path, &standby));
         primary.service.store(30_000_000, Relaxed);
         assert!(matches!(assign(), Err(Wait::Capacity)));
         a.complete(0, true, true);
         a.channel.record_gap();
+        b.channel.reserved.store(4 * BLOCK as u64, Relaxed);
         assert!(matches!(assign(), Err(Wait::Capacity)));
-        standby.received(2, BLOCK);
+        b.channel.reserved.store(0, Relaxed);
         primary.service.store(2_000_000, Relaxed);
         assert!(matches!(assign(), Err(Wait::Capacity)));
         primary.service.store(5_000_000, Relaxed);
         assert!(Arc::ptr_eq(&assign().unwrap().path, &standby));
-        standby.data.fetch_add(BLOCK as u64, Relaxed);
+        b.channel.reserved.store(2 * BLOCK as u64, Relaxed);
         assert!(matches!(assign(), Err(Wait::Capacity)));
     }
 
@@ -641,9 +646,9 @@ mod tests {
         standby.estimate.write().loss = 0.01;
         assert!(Arc::ptr_eq(&assign().unwrap().path, &primary));
         standby.estimate.write().loss = 0.;
-        standby.data.store(BLOCK as u64, Relaxed);
+        b.channel.reserved.store(BLOCK as u64, Relaxed);
         assert!(Arc::ptr_eq(&assign().unwrap().path, &primary));
-        standby.received(1, BLOCK);
+        b.channel.reserved.store(0, Relaxed);
         assert!(Arc::ptr_eq(&assign().unwrap().path, &standby));
         primary.estimate.write().loss = 0.;
         a.channel.uploading_until.store(0, Relaxed);

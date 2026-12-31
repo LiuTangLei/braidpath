@@ -70,6 +70,11 @@ struct Record {
 
 impl Drop for Record {
     fn drop(&mut self) {
+        for path in std::iter::once(&self.path).chain(&self.copies) {
+            if let Link::Caddy(channel) = &path.conn {
+                channel.reserved.fetch_sub(self.data.len() as u64, Relaxed);
+            }
+        }
         if self.ordered
             && let Link::Caddy(c) = &self.path.conn
         {
@@ -91,6 +96,11 @@ struct Write<'a> {
 
 impl Record {
     fn write<'a>(&self, sequence: u64, flight: Flight<'a>, replacement: bool) -> Write<'a> {
+        // A raced copy cannot earn service on either channel. Keep
+        // its reservation independent of the delivery-rate counters.
+        if let Link::Caddy(channel) = &flight.path.conn {
+            channel.reserved.fetch_add(self.data.len() as u64, Relaxed);
+        }
         Write {
             ordered: self.ordered,
             end: self.end,
@@ -1039,11 +1049,19 @@ mod tests {
                 .copy(&s, 0, other.clone(), None),
         );
         assert_eq!(b.channel.ordered_pending.load(Relaxed), 0);
+        assert_eq!(a.channel.reserved.load(Relaxed), 2400);
+        assert_eq!(b.channel.reserved.load(Relaxed), 1200);
         let mut report = Report::default();
         report.through = 1;
         ledger.apply(&report, 2, false, now)?;
         assert_eq!(a.channel.ordered_pending.load(Relaxed), 1200);
+        // Neither copy earns delivery credit. Both leave the scheduler.
+        assert_eq!(first.status()["accepted_bytes"], 0);
+        assert_eq!(other.status()["accepted_bytes"], 0);
+        assert_eq!(a.channel.reserved.load(Relaxed), 1200);
+        assert_eq!(b.channel.reserved.load(Relaxed), 0);
         drop(ledger);
+        assert_eq!(a.channel.reserved.load(Relaxed), 0);
         assert_eq!(a.channel.ordered_pending.load(Relaxed), 0);
         assert!(Arc::ptr_eq(&chosen(), &first));
         Ok(())

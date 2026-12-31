@@ -1404,10 +1404,7 @@ fn companion_limit([primary, other]: [&Path; 2]) -> Option<u64> {
             let block = wire::BLOCK as u64;
             // The standby owns a record until the peer confirms delivery,
             // even when the gateway has already accepted the entire write.
-            let posted = other
-                .flight
-                .load(Relaxed)
-                .saturating_add(other.data.load(Relaxed));
+            let pending = spare.reserved.load(Relaxed).max(other.flight.load(Relaxed));
             let accepted = primary.accepted.load(Relaxed);
             if accepted >= OPENING_BYTES {
                 // A single receive queue can fill before a large flight
@@ -1417,8 +1414,7 @@ fn companion_limit([primary, other]: [&Path; 2]) -> Option<u64> {
                 if base <= MEASURE_INTERVAL && skew <= base / 8 && rate >= SHARE_RATE {
                     let pipe = (rate as f64 * base.as_secs_f64()) as u64;
                     if pipe >= OPENING_BYTES
-                        && posted.saturating_sub(other.accepted.load(Relaxed))
-                            < (pipe / 4).min(8 * block)
+                        && pending < (pipe / 4).min(8 * block)
                         && other.estimate.read().loss == 0.
                     {
                         return Some(128);
@@ -1430,11 +1426,13 @@ fn companion_limit([primary, other]: [&Path; 2]) -> Option<u64> {
                     return None;
                 }
                 if base <= MEASURE_INTERVAL {
-                    // Let a stalled transfer use one additional record at
-                    // a time without filling the access queue twice.
+                    // Cover at most half a confirmed flight, up to four
+                    // records. Leave one opportunity on a slower path.
                     return (rate > startup::MAX_RATE
-                        && posted.saturating_sub(other.accepted.load(Relaxed)) < block)
-                        .then_some(32);
+                        && pending
+                            < ((rate as f64 * base.as_secs_f64() / 2.) as u64)
+                                .clamp(block, 4 * block))
+                    .then_some(32);
                 }
                 return Some(128);
             }
@@ -1446,7 +1444,7 @@ fn companion_limit([primary, other]: [&Path; 2]) -> Option<u64> {
             // record on the standby before the first receipts arrive.
             return (primary.estimate.read().loss > 0.
                 && other.estimate.read().loss == 0.
-                && posted.saturating_sub(other.accepted.load(Relaxed)) < block)
+                && pending < block)
                 .then_some(32);
         }
     }
@@ -1649,10 +1647,8 @@ impl Paths {
                 // On measured long paths, a cut can leave most of a
                 // flight inside quic-go. Keep one record ready on the
                 // affected sender while its companion can still progress.
-                let outstanding = if shared_window {
-                    p.data
-                        .load(Relaxed)
-                        .saturating_sub(p.accepted.load(Relaxed))
+                let outstanding = if shared_window && let Link::Caddy(c) = &p.conn {
+                    c.reserved.load(Relaxed).saturating_sub(flight)
                 } else {
                     0
                 };
@@ -2427,7 +2423,7 @@ mod tests {
             (ingress, path)
         };
         let block = wire::BLOCK as u64;
-        let (_a, primary) = open(false, 2 * block);
+        let (a, primary) = open(false, 2 * block);
         let (_b, spare) = open(true, 8 * block);
         let paths = Paths::default();
         paths.0.write().extend([primary.clone(), spare.clone()]);
@@ -2441,15 +2437,13 @@ mod tests {
         spare.flight.store(block / 2, Relaxed);
         assert!(Arc::ptr_eq(&assign().path, &primary));
         // A completed gateway write still occupies the slower socket.
-        primary.data.store(block, Relaxed);
+        a.channel.reserved.store(block, Relaxed);
         assert!(Arc::ptr_eq(&assign().path, &spare));
-        primary.received(1, wire::BLOCK);
+        a.channel.reserved.store(0, Relaxed);
         assert!(Arc::ptr_eq(&assign().path, &primary));
         // Never add work to a full standby even after a primary cut.
         // The next receipt can release it for another repair.
-        primary.data.store(3 * block, Relaxed);
-        spare.data.store(block, Relaxed);
-        spare.received(1, wire::BLOCK);
+        a.channel.reserved.store(2 * block, Relaxed);
         spare.estimate.write().cwnd = 4 * block;
         spare.flight.store(10 * block, Relaxed);
         assert!(Arc::ptr_eq(&assign().path, &primary));
