@@ -212,6 +212,10 @@ function Invoke-BraidPathInstaller {
         $reported = & $stage --version
         if ($LASTEXITCODE -ne 0 -or -not (Test-BraidPathExecutableVersion $reported)) { throw 'Expected a working BraidPath 1.1.x executable' }
         if ($desired -and $reported -ne "braidpath $($desired.Substring(1))") { throw 'Binary version does not match release tag' }
+        $helpText = & $stage --help
+        if ($LASTEXITCODE -ne 0 -or -not ($helpText -clike 'BraidPath build *')) {
+            throw 'Expected the BraidPath 1.1.3 or newer client. Use the installer from the requested release.'
+        }
         # Do not silently stop an active user session during an upgrade.
         $running = @(Get-Process -Name braidpath -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $binary })
         if ($running.Count) { throw 'BraidPath is running from this directory. Stop it before upgrading.' }
@@ -260,8 +264,8 @@ function Invoke-BraidPathInstaller {
         }
         Write-Output "Installed $reported ($asset) at $binary"
         $quoted = $directory.Replace("'", "''")
-        if (-not $SelfTest -and $reported -ne 'braidpath 1.1.0') { Write-Output "Local test: & '$quoted\braidpath.exe' self-test" }
-        if (-not $taskName -and $reported -match '^braidpath 1\.1\.(\d+)' -and [int]$Matches[1] -ge 3) {
+        if (-not $SelfTest) { Write-Output "Local test: & '$quoted\braidpath.exe' self-test" }
+        if (-not $taskName) {
             Write-Output "Try a local proxy: & '$quoted\braidpath.exe' local-proxy --port 0"
             Write-Output 'Use the printed address in one app. Press Ctrl+C to stop.'
         }

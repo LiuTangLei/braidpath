@@ -153,7 +153,7 @@ class Lab(contextlib.ExitStack):
         self.identity = self.path / "identity"
         self.cmd("init", "--dir", self.identity)
         self.token = self.identity / "token"
-        self.trust = ["--ca", self.identity / "cert.pem", "--server-name", "localhost"]
+        self.trust = ["--ca", self.identity / "ca.pem", "--server-name", "localhost"]
         self.entry = port(True)
         server = [
             "server",

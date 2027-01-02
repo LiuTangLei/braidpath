@@ -1,0 +1,30 @@
+name: BraidPath build tools
+description: Install the native compiler dependencies and the static Linux toolchain.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        rustup toolchain install stable --profile minimal
+        rustup default stable
+        python -m pip install cmake==3.31.10 ninja
+        case "$RUNNER_OS" in
+          Linux)
+            python -m pip install ziglang==0.15.2
+            python -c 'import ziglang, pathlib; print(pathlib.Path(ziglang.__file__).parent)' >> "$GITHUB_PATH"
+            rustup target add "$(uname -m)-unknown-linux-musl"
+            ;;
+          macOS)
+            echo "LIBCLANG_PATH=$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib" >> "$GITHUB_ENV"
+            ;;
+        esac
+    - if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        if (!(Get-Command nasm -ErrorAction SilentlyContinue) -and $env:RUNNER_ARCH -ne 'ARM64') {
+          choco install nasm -y --no-progress
+          "$env:ProgramFiles\NASM" >> $env:GITHUB_PATH
+        }
+        $llvm = "$env:ProgramFiles\LLVM\bin"
+        if (!(Test-Path "$llvm\libclang.dll")) { choco install llvm -y --no-progress }
+        "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV

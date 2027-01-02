@@ -268,7 +268,7 @@ def trial(args):
             endpoint,
             "--webtransport",
             "--ca",
-            identity / "cert.pem",
+            identity / "ca.pem",
             "--server-name",
             "localhost",
             "--token-file",

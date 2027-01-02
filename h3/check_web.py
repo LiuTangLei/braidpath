@@ -51,7 +51,7 @@ async def verify():
         prepare(f)
         start(f, False)
         cfg = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, server_name="localhost")
-        cfg.load_verify_locations(str(f.site / "cert.pem"))
+        cfg.load_verify_locations(str(f.site / "ca.pem"))
         previous = b"home"
         for enable, home in [(True, "active"), (False, "deactivated")]:
             # Caddy drains its old HTTP/3 server on reload. A started request

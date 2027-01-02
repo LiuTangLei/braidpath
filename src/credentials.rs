@@ -76,16 +76,23 @@ pub fn init(dir: &Path, name: String) -> Result<()> {
         !dir.exists(),
         "refusing to replace existing identity directory"
     );
-    let cert = rcgen::generate_simple_self_signed(vec![name])?;
+    // This issuer signs only this identity. Discard its key after init.
+    let mut ca = ca_params();
+    ca.distinguished_name
+        .push(rcgen::DnType::CommonName, "BraidPath local CA");
+    ca.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+    let issuer = rcgen::CertifiedIssuer::self_signed(ca, KeyPair::generate()?)?;
+    let key = KeyPair::generate()?;
+    let mut leaf = CertificateParams::new(vec![name])?;
+    leaf.use_authority_key_identifier_extension = true;
+    let cert = leaf.signed_by(&key, &issuer)?;
     if let Some(parent) = dir.parent() {
         directory(parent)?;
     }
     private_dir().create(dir)?;
-    save(&dir.join("cert.pem"), cert.cert.pem().as_bytes())?;
-    save(
-        &dir.join("key.pem"),
-        cert.signing_key.serialize_pem().as_bytes(),
-    )?;
+    save(&dir.join("ca.pem"), issuer.pem().as_bytes())?;
+    save(&dir.join("cert.pem"), cert.pem().as_bytes())?;
+    save(&dir.join("key.pem"), key.serialize_pem().as_bytes())?;
     save(&dir.join("token"), secret().as_bytes())
 }
 

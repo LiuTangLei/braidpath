@@ -62,9 +62,9 @@ async fn discover(
     Err(error)
 }
 
-pub async fn query(args: cli::Discovery, health: bool) -> Result<()> {
+pub async fn query(args: cli::Discovery, health: bool, tls: WebTransportTls) -> Result<()> {
     let key: ClientKey = credentials::read(&args.connection_key)?;
-    let dialer = Dialer::with_protocol(&key.trust, net::Traffic::Stream, true)?;
+    let dialer = Dialer::chrome(&net::peer_profile(tls, &key.trust)?, net::Traffic::Stream)?;
     let (nodes, stats) = discover(&dialer, &key.access, &args.connect, health).await?;
     credentials::directory(&args.dir)?;
     credentials::save(
@@ -152,10 +152,10 @@ impl Setup {
             latency: Arc::default(),
         })
     }
-    fn mesh(d: cli::Discovery, net: &cli::Network) -> Result<Self> {
+    fn mesh(d: cli::Discovery, net: &cli::Network, tls: WebTransportTls) -> Result<Self> {
         let key: ClientKey = credentials::read(&d.connection_key)?;
-        let roots = net::pem_roots(&key.trust)?;
-        let dial = Dialer::with_roots(roots.clone(), net::Traffic::Stream, true)?;
+        let profile = net::peer_profile(tls, &key.trust)?;
+        let dial = Dialer::chrome(&profile, net::Traffic::Stream)?;
         let secret = key.access.clone();
         credentials::directory(&d.dir)?;
         let file = d.dir.join("directory.json");
@@ -167,7 +167,7 @@ impl Setup {
         let (tx, rx) = watch::channel(cached);
         let setup = Self::new(
             Network::Mesh(rx.clone()),
-            Trust::Roots(roots),
+            Trust::Chrome(profile),
             key.access,
             net,
         )?;
@@ -390,9 +390,7 @@ impl Link {
             net::Traffic::Stream
         };
         let dial = match &setup.trust {
-            Trust::Roots(roots) => {
-                Dialer::with_roots(roots.clone(), traffic, setup.webtransport())?
-            }
+            Trust::Roots(roots) => Dialer::native(roots.clone(), traffic)?,
             Trust::Chrome(profile) => Dialer::chrome(profile, traffic)?,
         };
         let current = watch::channel(None).0;
@@ -972,7 +970,7 @@ fn named(value: &str) -> Result<(String, SocketAddr)> {
     ensure!(!id.is_empty(), "empty exit");
     Ok((id.into(), addr.parse()?))
 }
-pub async fn proxy(args: cli::Proxy) -> Result<()> {
+pub async fn proxy(args: cli::Proxy, tls: WebTransportTls) -> Result<()> {
     let mut listeners = Vec::<Binding>::new();
     for (game, start, exits, specific) in [
         (false, args.listen, args.exit, args.socks5),
@@ -1022,18 +1020,18 @@ pub async fn proxy(args: cli::Proxy) -> Result<()> {
         });
     }
     serve(
-        Setup::mesh(args.discovery, &args.net)?,
+        Setup::mesh(args.discovery, &args.net, tls)?,
         listeners,
         &args.net,
     )
     .await
 }
-pub async fn fixed(args: cli::MeshClient) -> Result<()> {
+pub async fn fixed(args: cli::MeshClient, tls: WebTransportTls) -> Result<()> {
     let listeners = bindings(&args.forward, &args.exit, None);
     let net = &args.forward.net;
-    serve(Setup::mesh(args.discovery, net)?, listeners, net).await
+    serve(Setup::mesh(args.discovery, net, tls)?, listeners, net).await
 }
-pub async fn standalone(args: cli::Client, tls: Option<WebTransportTls>) -> Result<()> {
+pub async fn standalone(args: cli::Client, tls: WebTransportTls) -> Result<()> {
     let listeners = bindings(&args.forward, "standalone", args.proxy_listen);
     let net = &args.forward.net;
     let mut entrances = Vec::new();
@@ -1043,11 +1041,13 @@ pub async fn standalone(args: cli::Client, tls: Option<WebTransportTls>) -> Resu
         ensure!(!addresses.is_empty(), "no entrance addresses");
         entrances.push(addresses);
     }
-    let trust = match tls {
-        Some(build) if args.webtransport => {
-            Trust::Chrome(build(&args.server_name, args.ca.as_deref())?)
-        }
-        _ => Trust::Roots(net::trust_roots(args.ca.as_deref())?),
+    let trust = if args.webtransport {
+        Trust::Chrome(tls(WebTransportTrust::Origin {
+            name: &args.server_name,
+            ca: args.ca.as_deref(),
+        })?)
+    } else {
+        Trust::Roots(net::trust_roots(args.ca.as_deref())?)
     };
     let config = Setup::new(
         Network::Fixed {

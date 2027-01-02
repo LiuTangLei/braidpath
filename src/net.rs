@@ -393,14 +393,24 @@ pub struct Dialer {
     endpoint: quinn::EndpointConfig,
     pub early_data: Arc<wire::EarlyData>,
 }
+pub fn peer_profile(tls: WebTransportTls, pem: &str) -> Result<WebTransportProfile> {
+    tls(WebTransportTrust::Authority(pem_roots(pem)?))
+}
+
 impl Dialer {
+    pub fn native(roots: rustls::RootCertStore, traffic: Traffic) -> Result<Self> {
+        Self::with_roots(roots, traffic, false)
+    }
+
+    #[cfg(test)]
     pub fn new(trust: &str, traffic: Traffic) -> Result<Self> {
         Self::with_protocol(trust, traffic, traffic == Traffic::Web)
     }
+    #[cfg(test)]
     pub fn with_protocol(trust: &str, traffic: Traffic, h3: bool) -> Result<Self> {
         Self::with_roots(pem_roots(trust)?, traffic, h3)
     }
-    pub fn with_roots(roots: rustls::RootCertStore, traffic: Traffic, h3: bool) -> Result<Self> {
+    fn with_roots(roots: rustls::RootCertStore, traffic: Traffic, h3: bool) -> Result<Self> {
         let mut tls = rustls::ClientConfig::builder_with_provider(
             rustls::crypto::ring::default_provider().into(),
         )
@@ -700,8 +710,19 @@ pub async fn web(conn: Connection) -> Result<()> {
     }
     Ok(())
 }
-pub async fn get(entrance: SocketAddr, name: String, ca: PathBuf) -> Result<()> {
-    let config = Dialer::new(&fs::read_to_string(ca)?, Traffic::Web)?;
+pub async fn get(
+    entrance: SocketAddr,
+    name: String,
+    ca: PathBuf,
+    tls: WebTransportTls,
+) -> Result<()> {
+    let config = Dialer::chrome(
+        &tls(WebTransportTrust::Origin {
+            name: &name,
+            ca: Some(&ca),
+        })?,
+        Traffic::Web,
+    )?;
     let conn = config.dial(entrance, &name, &Uplink::default()).await?;
     let (mut driver, mut client) = h3::client::new(h3_quinn::Connection::new(conn)).await?;
     tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });

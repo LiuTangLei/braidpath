@@ -40,8 +40,8 @@ class Downlink(Lane):
         super().enqueue(now, packet, to, sock)
 
 
-def exercise(f, native, boringssl, scenario):
-    site, ca = file_site(f, native, boringssl)
+def exercise(f, native, scenario):
+    site, ca = file_site(f, native)
     archive = f.docroot / "archive"
     with archive.open("wb") as out:
         out.writelines(payload(SIZE))
@@ -51,7 +51,7 @@ def exercise(f, native, boringssl, scenario):
     route.channels[1] = down
     f.client([route.port], extra=tunnel(native))
     state = f.ready()
-    if boringssl:
+    if not native:
         assert all(x["transport"] == "webtransport" and x["tls"] == "boringssl" for x in state["links"])
     partial = f.path / "download"
     curl = ["curl", "-q", "-fsS", "--noproxy", "", "--http2", "--cacert", ca,
@@ -101,5 +101,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with Lab() as fixture:
         report("start", label="window_a" if args.native else "window_b", scenario=args.scenario,
-               version=fixture.cmd("--version").strip(), boringssl=args.boringssl)
-        exercise(fixture, args.native, args.boringssl, args.scenario)
+               version=fixture.cmd("--version").strip())
+        exercise(fixture, args.native, args.scenario)

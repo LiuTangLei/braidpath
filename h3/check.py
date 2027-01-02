@@ -68,7 +68,7 @@ def pebble(f, executable):
             stdout=log, stderr=log, env=env,
         )
     f.callback(f.kill, proc)
-    context = ssl.create_default_context(cafile=str(ca / "cert.pem"))
+    context = ssl.create_default_context(cafile=str(ca / "ca.pem"))
 
     def fetch_root():
         assert proc.poll() is None
@@ -141,7 +141,7 @@ https://{DOMAIN}:{f.entry} {{
     tls {{
         issuer acme {{
             dir {directory}
-            trusted_roots "{(f.path / 'directory' / 'cert.pem').as_posix()}"
+            trusted_roots "{(f.path / 'directory' / 'ca.pem').as_posix()}"
             disable_http_challenge
             alt_tlsalpn_port {f.entry}
         }}

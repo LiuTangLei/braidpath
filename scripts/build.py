@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Build the BoringSSL handshake client without building a browser."""
+"""Build the BraidPath CLI."""
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import platform
@@ -10,9 +11,11 @@ import shutil
 import subprocess
 import tempfile
 
-HERE = Path(__file__).resolve().parent
-REPO = HERE.parent
+REPO = Path(__file__).resolve().parents[1]
+HERE = REPO / "chromium"
 WORK = REPO / "target" / "chromium"
+TARGETS = {row["asset"].removeprefix("braidpath-").removesuffix(".exe"): row["target"]
+           for row in json.loads((REPO / "scripts/release-targets.json").read_text())}
 
 # Chromium 154.0.8037.49, third_party/boringssl/README.chromium in
 # klzgrad/naiveproxy@6acbded5dc48d0c5abcb08364c6bcdbf451329b1.
@@ -57,7 +60,9 @@ def sources(dep):
             src.mkdir()
             run("tar", "-xf", archive, "-C", src, "--strip-components=1")
             if dep != BORINGSSL:
-                run("patch", "-s", "-f", "-p1", "-i", patch, cwd=src)
+                # These are zero-context patches in a generated, ignored tree.
+                run("git", "apply", "--no-index", "--unidiff-zero", "--whitespace=nowarn", patch,
+                    cwd=src, env={**os.environ, "GIT_CEILING_DIRECTORIES": str(tmp)})
             (src / ".source").write_text(stamp)
             if folder.exists():
                 folder.rename(tmp / "previous")
@@ -70,14 +75,14 @@ def sources(dep):
     return folder
 
 
-def wrapper(path, command, target=None):
+def wrapper(path, command, compiler=False):
     # cc-rs may pass Rust's four-part target to the compiler. Zig expects a
     # three-part target and has already received it in the wrapper.
     strip = ""
-    if target:
-        strip = f"""for arg do
+    if compiler:
+        strip = """for arg do
   shift
-  if [ "$arg" != "--target={target}" ]; then set -- "$@" "$arg"; fi
+  case "$arg" in --target=*-unknown-linux-*) ;; *) set -- "$@" "$arg" ;; esac
 done
 """
     script = f'#!/bin/sh\n{strip}exec zig {command} "$@"\n'
@@ -87,16 +92,19 @@ done
     return path
 
 
-def linux(arch, src, env, jobs):
+def linux(target, src, env, jobs):
     """Build static Linux clients with the target C++ runtime from Zig."""
-    system = f"{arch}-linux-musl"
-    target = f"{arch}-unknown-linux-musl"
+    arch = target.split("-")[0]
+    system = target.replace("-unknown", "").replace("i686", "x86").replace("armv7", "arm")
+    cpu = {"arm": "arm1176jzf_s", "armv7": "generic+v7a+vfp3d16-neon"}.get(arch)
+    cpu_args = [f"-mcpu={cpu}"] if cpu else []
+    options = " ".join(["-target", system, *cpu_args, "-fno-sanitize=all"])
     key = target.replace("-", "_")
-    output = WORK / system
+    output = WORK / target.replace("-unknown", "")
     output.mkdir(exist_ok=True)
     tools = {
-        "C_COMPILER": wrapper(output / "cc", f"cc -target {system} -fno-sanitize=all", target),
-        "CXX_COMPILER": wrapper(output / "c++", f"c++ -target {system} -fno-sanitize=all", target),
+        "C_COMPILER": wrapper(output / "cc", f"cc {options}", compiler=True),
+        "CXX_COMPILER": wrapper(output / "c++", f"c++ {options}", compiler=True),
         "AR": wrapper(output / "ar", "ar"),
         "RANLIB": wrapper(output / "ranlib", "ranlib"),
     }
@@ -104,13 +112,14 @@ def linux(arch, src, env, jobs):
     run("cmake", "-S", src, "-B", output, "-G", "Ninja", "-DCMAKE_SYSTEM_NAME=Linux",
         f"-DCMAKE_SYSTEM_PROCESSOR={arch}", "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_TESTING=OFF",
         "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY", "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
+        *(["-DOPENSSL_NO_ASM=ON"] if arch == "arm" else []),
         *(f"-DCMAKE_{k}={v}" for k, v in tools.items()))
     run("cmake", "--build", output, "--target", "ssl", "crypto", "-j", str(jobs))
 
     # Ask Zig for this target's headers and runtime. Keep Rust's own musl
     # startup files, unwind handling and LLD target-specific linker flags.
     def verbose(*args, source=""):
-        return subprocess.run(["zig", *args, "-target", system, "-v", "-"], input=source,
+        return subprocess.run(["zig", *args, "-target", system, *cpu_args, "-v", "-"], input=source,
                               check=True, text=True, capture_output=True).stderr
 
     includes = verbose("cc", "-E", "-x", "c")
@@ -122,7 +131,7 @@ def linux(arch, src, env, jobs):
         "CC_" + key: str(tools["C_COMPILER"]),
         "AR_" + key: str(tools["AR"]),
         "BINDGEN_EXTRA_CLANG_ARGS_" + key: shlex.join(
-            ["--target=" + system] + [f"-isystem{d}" for d in dirs]),
+            ["--target=" + target.replace("-unknown", "")] + [f"-isystem{d}" for d in dirs]),
         "BORING_BSSL_PATH": str(output),
         "BORING_BSSL_INCLUDE_PATH": str(src / "include"),
         "BORING_BSSL_RUST_CPPLIB": "c++",
@@ -134,21 +143,28 @@ def linux(arch, src, env, jobs):
     flags = ["-C", "linker=rust-lld"]
     for name in ("c++", "c++abi", "unwind"):
         flags.append(f"-Lnative={libs[f'lib{name}.a']}")
-    return target, [*flags, "-lstatic=c++abi", "-lstatic=unwind"]
+    return [*flags, "-lstatic=c++abi", "-lstatic=unwind"]
 
 
 def build():
-    default = {("Darwin", "arm64"): "mac-arm64", ("Linux", "aarch64"): "linux-arm64",
-               ("Linux", "x86_64"): "linux-x64"}.get((platform.system(), platform.machine()))
+    host = platform.system().lower()
+    machine = platform.machine().lower()
+    arch = {"x86_64": "amd64", "aarch64": "arm64", "i386": "386", "i686": "386"}.get(machine, machine)
+    default = f"{host}-{arch}"
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--target", choices=["mac-arm64", "linux-arm64", "linux-x64"], default=default)
+    parser.add_argument("--target", choices=TARGETS, help="defaults to the host platform")
     parser.add_argument("-j", "--jobs", type=int, default=4)
     parser.add_argument("--test", action="store_true", help="run the native handshake unit tests")
     args = parser.parse_args()
-    if not args.target or args.jobs < 1:
+    explicit = args.target is not None
+    args.target = args.target or default
+    if args.target not in TARGETS or args.jobs < 1:
         parser.error("select a target and at least one job")
-    if (args.test or args.target == "mac-arm64") and args.target != default:
-        parser.error("use a native build host for macOS or --test")
+    target = TARGETS[args.target]
+    if args.test and args.target != default:
+        parser.error("use a native host for --test")
+    if not args.target.startswith(("linux-", host + "-")):
+        parser.error("use a matching host for non-Linux builds")
 
     WORK.mkdir(parents=True, exist_ok=True)
     quinn = sources(QUINN)
@@ -156,25 +172,32 @@ def build():
     provider = sources(PROVIDER)
     src = sources(BORINGSSL)
     env = os.environ.copy()
+    if (REPO / ".git").exists():
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()
+        env["BRAIDPATH_CLIENT_BUILD"] = f"BraidPath build {revision}"
     cargo = WORK / "cargo"
     env.update(CARGO_TARGET_DIR=str(cargo), BORING_BSSL_ASSUME_PATCHED="1",
-               CARGO_BUILD_JOBS=str(args.jobs), CMAKE_GENERATOR="Ninja")
+               CARGO_BUILD_JOBS=str(args.jobs))
+    if host != "windows":
+        env["CMAKE_GENERATOR"] = "Ninja"
     command = ["cargo", "test" if args.test else "rustc", "--release", "--locked",
                "--manifest-path", HERE / "Cargo.toml"]
-    if args.target.startswith("linux") and not args.test:
-        arch = "aarch64" if args.target == "linux-arm64" else "x86_64"
-        target, flags = linux(arch, src, env, args.jobs)
-        command += ["--target", target, "--", *flags]
+    if args.target.startswith("linux-") and not args.test:
+        command += ["--target", target, "--", *linux(target, src, env, args.jobs)]
         cargo /= target
     else:
         env["BORING_BSSL_SOURCE_PATH"] = str(src)
+        if args.target != default or host == "windows":
+            command += ["--target", target]
+            cargo /= target
     run(*command, cwd=REPO, env=env)
     if args.test:
         return
 
-    result = WORK / args.target / "braidpath-chromium"
+    program = "braidpath.exe" if args.target.startswith("windows-") else "braidpath"
+    result = REPO / "target" / ("release" if args.target == default and not explicit else args.target) / program
     result.parent.mkdir(exist_ok=True)
-    shutil.copy2(cargo / "release" / result.name, result)
+    shutil.copy2(cargo / "release" / program, result)
     licenses = [HERE / "NOTICE", src / "LICENSE"]
     for project in (provider, quinn, proto):
         licenses.extend([project / "LICENSE-MIT", project / "LICENSE-APACHE"])

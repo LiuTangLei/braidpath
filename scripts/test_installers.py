@@ -32,7 +32,7 @@ class InstallerTests(unittest.TestCase):
         self.command('getconf', 'echo "$TEST_BITS"')
         self.command('sysctl', 'echo 0')
         self.binary = self.root / 'fixture'
-        self.binary.write_text('#!/bin/sh\nif [ "$1" = --version ]; then echo "braidpath 1.1.0"; else printf "%s\\n" "$@"; fi\n')
+        self.binary.write_text('#!/bin/sh\nif [ "$1" = --version ]; then echo "braidpath 1.1.3"; elif [ "$1" = --help ]; then echo "BraidPath build fixture"; else printf "%s\\n" "$@"; fi\n')
         self.binary.chmod(0o755)
 
     def command(self, name, body):
@@ -50,7 +50,7 @@ class InstallerTests(unittest.TestCase):
         (self.root / asset).write_bytes(self.binary.read_bytes())
         digest = hashlib.sha256(self.binary.read_bytes()).hexdigest()
         (self.root / 'SHA256SUMS').write_text(f'{digest}  {asset}\n')
-        (self.root / 'latest').write_text('{"tag_name":"v1.1.0"}')
+        (self.root / 'latest').write_text('{"tag_name":"v1.1.3"}')
         self.command('curl', '''url=; output=
 while [ "$#" -gt 0 ]; do
  case "$1" in https://*) url=$1; shift;; -o) output=$2; shift 2;; *) shift;; esac
@@ -58,21 +58,18 @@ done
 [ -n "$url" ] && [ -n "$output" ]
 cp "$TEST_PAYLOAD/${url##*/}" "$output"''')
 
-    def archive_fixture(self, kind, version='1.1.1', revision='a' * 40):
-        name = f'braidpath-{kind}-{version}-linux-amd64'
+    def archive_fixture(self, version='1.1.4', revision='a' * 40):
+        name = f'braidpath-caddy-{version}-linux-amd64'
         path = self.root / (name + '.tar.gz')
         files = {'revision': revision + '\n'}
-        if kind == 'caddy':
-            files['Caddyfile'] = 'local site\n'
-            files['caddy'] = """#!/bin/sh
+        files['Caddyfile'] = 'local site\n'
+        files['caddy'] = """#!/bin/sh
 case "$1" in
   list-modules) echo http.handlers.braidpath; echo http.handlers.forward_proxy;;
   build-info) echo vcs.revision=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;;
   *) exit 1;;
 esac
 """
-        else:
-            files['braidpath-chromium'] = f'#!/bin/sh\necho "braidpath {version}"\n'
         with tarfile.open(path, 'w:gz') as tar:
             for filename, value in files.items():
                 entry = tarfile.TarInfo(f'{name}/{filename}')
@@ -83,17 +80,17 @@ esac
         return path
 
     def test_components_use_published_platforms_and_reject_unsupported_before_writes(self):
-        for kind in release.PROGRAMS:
-            for platform in release.H3_PLATFORMS:
-                system, arch = platform.split('-')
-                self.env.update(TEST_OS=system.title(), TEST_ARCH=arch)
-                result = self.run_install('--print-target', '--component', kind,
-                                          '--version', 'v' + release.package_version())
-                self.assertEqual(result.stdout.strip(), release.archive_name(kind, platform))
-            self.env.update(TEST_OS='Darwin', TEST_ARCH='x86_64')
-            self.run_install('--component', kind, success=False)
-            self.env.update(TEST_OS='Linux', TEST_ARCH='arm64')
-            self.run_install('--component', kind, '--service', 'systemd', success=False)
+        for platform in release.H3_PLATFORMS:
+            system, arch = platform.split('-')
+            self.env.update(TEST_OS=system.title(), TEST_ARCH=arch)
+            result = self.run_install('--print-target', '--component', 'caddy',
+                                      '--version', 'v' + release.package_version())
+            self.assertEqual(result.stdout.strip(), release.archive_name(platform))
+        self.env.update(TEST_OS='Darwin', TEST_ARCH='x86_64')
+        self.run_install('--component', 'caddy', success=False)
+        self.env.update(TEST_OS='Linux', TEST_ARCH='arm64')
+        self.run_install('--component', 'caddy', '--service', 'systemd', success=False)
+        self.run_install('--component', 'chromium', success=False)
         self.assertFalse(self.prefix.exists())
 
     def test_components_coexist_and_upgrade_without_touching_other_programs_or_secrets(self):
@@ -102,29 +99,25 @@ esac
         original = self.prefix / 'bin/caddy'
         original.write_text('existing Caddy')
         gateway = self.prefix / 'bin/braidpath-caddy'
-        client = self.prefix / 'bin/braidpath-chromium'
+        client = self.prefix / 'bin/braidpath'
         config = self.prefix / 'etc/braidpath-caddy/Caddyfile'
         token = config.parent / 'local/token'
-        for kind in ('caddy', 'chromium'):
-            self.archive_fixture(kind, '1.1.0')
-            self.run_install('--component', kind)
-        self.assertIn('braidpath-caddy 1.1.0', self.run_install('--component', 'caddy', '--check').stdout)
+        self.archive_fixture('1.1.3')
+        self.run_install('--component', 'caddy')
+        self.assertIn('braidpath-caddy 1.1.3', self.run_install('--component', 'caddy', '--check').stdout)
         self.assertEqual(config.read_text(), 'local site\n')
         self.assertEqual(token.stat().st_mode & 0o777, 0o600)
         self.assertRegex(token.read_text().strip(), '^[a-f0-9]{64}$')
         saved = token.read_bytes()
         config.write_text('my site')
-        for kind in ('caddy', 'chromium'):
-            archive = self.archive_fixture(kind)
-            self.run_install('--component', kind, '--local', archive, '--sha256',
-                             hashlib.sha256(archive.read_bytes()).hexdigest())
-            self.assertIn('1.1.1', self.run_install('--component', kind, '--check').stdout)
-        self.assertEqual(subprocess.check_output([str(client), '--version'], text=True).strip(), 'braidpath 1.1.1')
+        archive = self.archive_fixture()
+        self.run_install('--component', 'caddy', '--local', archive, '--sha256',
+                         hashlib.sha256(archive.read_bytes()).hexdigest())
+        self.assertIn('1.1.4', self.run_install('--component', 'caddy', '--check').stdout)
+        self.assertEqual(client.read_bytes(), self.binary.read_bytes())
         self.run_install('--remove', '--component', 'caddy')
         self.assertFalse(gateway.exists())
         self.assertTrue(client.exists())
-        self.run_install('--remove', '--component', 'chromium')
-        self.assertFalse(client.exists())
         self.assertEqual(config.read_text(), 'my site')
         self.assertEqual(token.read_bytes(), saved)
         self.assertEqual(original.read_text(), 'existing Caddy')
@@ -132,12 +125,12 @@ esac
         self.assertTrue((self.prefix / 'bin/braidpath').exists())
 
     def test_failed_archive_update_preserves_installation(self):
-        archive = self.archive_fixture('caddy')
+        archive = self.archive_fixture()
         self.run_install('--component', 'caddy', '--local', archive)
         gateway = self.prefix / 'bin/braidpath-caddy'
         receipt = self.prefix / 'lib/braidpath-caddy/installed'
         saved = (gateway.read_bytes(), receipt.read_bytes())
-        wrong = self.archive_fixture('caddy', '1.1.2', 'b' * 40)
+        wrong = self.archive_fixture('1.1.5', 'b' * 40)
         for args in [('--local', wrong), ('--local', archive, '--sha256', '0' * 64)]:
             self.run_install('--component', 'caddy', *args, success=False)
             self.assertEqual((gateway.read_bytes(), receipt.read_bytes()), saved)
@@ -177,9 +170,9 @@ esac
         self.run_install('--remove', prefix=False)
         self.run_install('--local', self.binary, '--service', 'auto', prefix=False)
         self.assertTrue(unit.exists())
-        self.binary.write_text(self.binary.read_text().replace('1.1.0', '1.1.1'))
+        self.binary.write_text(self.binary.read_text().replace('1.1.3', '1.1.4'))
         self.run_install('--local', self.binary, prefix=False)
-        self.assertIn('launchd\nbraidpath 1.1.1', (home / '.local/lib/braidpath/installed').read_text())
+        self.assertIn('launchd\nbraidpath 1.1.4', (home / '.local/lib/braidpath/installed').read_text())
         self.run_install('--remove', prefix=False)
         self.assertFalse(unit.exists())
         self.assertTrue((home / '.config/braidpath/args').exists())
@@ -200,10 +193,10 @@ esac
         key = state / 'server-key.json'
         key.write_text('keep this secret')
         config.write_text('get\n--entrance\n127.0.0.1:9001\n')
-        self.binary.write_text(self.binary.read_text().replace('1.1.0', '1.1.1'))
+        self.binary.write_text(self.binary.read_text().replace('1.1.3', '1.1.4'))
         update = self.run_install('--local', self.binary)
         self.assertIn('self-test', update.stdout)
-        self.assertIn('braidpath 1.1.1', (self.prefix / 'lib/braidpath/installed').read_text())
+        self.assertIn('braidpath 1.1.4', (self.prefix / 'lib/braidpath/installed').read_text())
         self.assertEqual(config.read_text(),'get\n--entrance\n127.0.0.1:9001\n')
         self.run_install('--remove')
         self.assertFalse((self.prefix/'bin/braidpath').exists())
@@ -211,18 +204,24 @@ esac
         self.assertTrue(config.exists())
 
     def test_local_trial_prints_a_copyable_command_for_supported_manual_installs(self):
-        for version in ('1.1.2', '1.1.3-rc.1', '1.1.10'):
+        for version in ('1.1.3', '1.1.3-rc.1', '1.1.10'):
             with self.subTest(version=version):
                 fixture = self.binary.read_text()
                 self.binary.write_text(re.sub(r'braidpath 1\.1\.[\w.-]+', f'braidpath {version}', fixture))
                 output = self.run_install('--local', self.binary).stdout
                 hints = [line for line in output.splitlines() if 'local-proxy' in line]
-                if version == '1.1.2':
-                    self.assertFalse(hints)
-                else:
-                    command, = hints
-                    self.assertEqual(shlex.split(command.split(': ', 1)[1]),
-                                     [str(self.prefix / 'bin/braidpath'), 'local-proxy', '--port', '0'])
+                command, = hints
+                self.assertEqual(shlex.split(command.split(': ', 1)[1]),
+                                 [str(self.prefix / 'bin/braidpath'), 'local-proxy', '--port', '0'])
+
+    def test_old_client_cannot_replace_managed_install(self):
+        self.run_install('--local', self.binary)
+        client = self.prefix / 'bin/braidpath'
+        saved = client.read_bytes()
+        self.binary.write_text(self.binary.read_text().replace('BraidPath build fixture', 'USAGE'))
+        result = self.run_install('--local', self.binary, success=False)
+        self.assertIn('1.1.3 or newer', result.stderr)
+        self.assertEqual(client.read_bytes(), saved)
 
     def test_runner_does_not_evaluate_configuration(self):
         self.run_install('--local',self.binary)
@@ -252,7 +251,7 @@ esac
     def test_reject_wrong_series_before_installing(self):
         result = self.run_install('--version', 'v1.0.1', success=False)
         self.assertIn('1.1.x release', result.stderr)
-        self.binary.write_text(self.binary.read_text().replace('1.1.0', '1.0.1'))
+        self.binary.write_text(self.binary.read_text().replace('1.1.3', '1.0.1'))
         result = self.run_install('--local', self.binary, success=False)
         self.assertIn('1.1.x executable', result.stderr)
         self.assertFalse((self.prefix/'bin/braidpath').exists())
@@ -266,6 +265,7 @@ esac
         self.binary.write_text(
             '#!/bin/sh\ncase "$1" in\n'
             '  --version) echo "braidpath 1.1.3";;\n'
+            '  --help) echo "BraidPath build fixture";;\n'
             '  self-test) echo "fixture self-test"; exit 42;;\n'
             '  *) exit 1;;\nesac\n'
         )
@@ -297,8 +297,8 @@ esac
         self.download_fixture()
         self.run_install()
         result=self.run_install('--check')
-        self.assertIn('Installed: braidpath 1.1.0',result.stdout)
-        self.assertIn('Latest: v1.1.0',result.stdout)
+        self.assertIn('Installed: braidpath 1.1.3',result.stdout)
+        self.assertIn('Latest: v1.1.3',result.stdout)
 
     def test_duplicate_missing_and_corrupt_downloads_fail_closed(self):
         self.download_fixture()
@@ -356,6 +356,8 @@ class ReleaseTests(unittest.TestCase):
             data = bytearray(64)
             data[:6] = b'\x7fELF\x02\x01'
             struct.pack_into('<H', data, 18, 183)
+            data.extend(b'BraidPath build ' + release.release_revision().strip())
+            data.extend(b'WebTransport leaf validity must not exceed 14 days')
             binary.write_bytes(data)
             subprocess.run([sys.executable, str(ROOT/'scripts/release.py'), 'package', '--target', 'aarch64-unknown-linux-musl', '--source', str(binary), '--output', str(root/'dist')], check=True)
             self.assertEqual((root/'dist/braidpath-linux-arm64').read_bytes(), data)
@@ -369,7 +371,7 @@ class ReleaseTests(unittest.TestCase):
             data[:6]=b'\x7fELF\x02\x01'
             struct.pack_into('<H',data,18,183)
             path.write_bytes(data)
-            release.validate_binary(path,'braidpath-linux-arm64')
+            release.validate_header(data,'braidpath-linux-arm64')
             with self.assertRaises(ValueError): release.validate_binary(path,'braidpath-linux-amd64')
             with self.assertRaises(FileNotFoundError): release.checksums(directory)
 

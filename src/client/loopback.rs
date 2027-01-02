@@ -1,7 +1,7 @@
-//! Local trial and self-test. Only the public certificate may touch disk.
+//! Local trial and self-test. Certificate material stays in memory.
 use super::*;
 use rcgen::{CertificateParams, CertifiedIssuer, KeyPair};
-use std::{io::Write, net::Ipv4Addr};
+use std::net::Ipv4Addr;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
@@ -10,20 +10,12 @@ use tokio::{
 const NAME: &str = "localhost";
 const LOCAL: (Ipv4Addr, u16) = (Ipv4Addr::LOCALHOST, 0);
 
-fn identity(tls: Option<WebTransportTls>) -> Result<(net::Listener, Trust)> {
+fn identity(tls: WebTransportTls) -> Result<(net::Listener, Trust)> {
     let issuer = CertifiedIssuer::self_signed(credentials::ca_params(), KeyPair::generate()?)?;
     let key = KeyPair::generate()?;
     let leaf = CertificateParams::new(vec![NAME.to_owned()])?.signed_by(&key, &issuer)?;
     let server = net::server_tls(&leaf.pem(), &key.serialize_pem())?;
-    let trust = match tls {
-        Some(build) => {
-            // The Chromium client expects a file. Only the public CA leaves memory.
-            let mut ca = tempfile::NamedTempFile::new()?;
-            ca.write_all(issuer.pem().as_bytes())?;
-            Trust::Chrome(build(NAME, Some(ca.path()))?)
-        }
-        None => Trust::Roots(net::pem_roots(&issuer.pem())?),
-    };
+    let trust = Trust::Chrome(net::peer_profile(tls, &issuer.pem())?);
     Ok((
         net::listen(net::socket(LOCAL.into(), None)?, server, true)?,
         trust,
@@ -83,7 +75,7 @@ async fn udp_check(entry: SocketAddr, target: UdpSocket) -> Result<()> {
     }
 }
 
-pub(crate) async fn run(tls: Option<WebTransportTls>, proxy_port: Option<u16>) -> Result<()> {
+pub(crate) async fn run(tls: WebTransportTls, proxy_port: Option<u16>) -> Result<()> {
     let port = proxy_port.unwrap_or(0);
     let entry = TcpListener::bind((LOCAL.0, port)).await.with_context(|| {
         if port == 0 {
@@ -129,10 +121,7 @@ pub(crate) async fn run(tls: Option<WebTransportTls>, proxy_port: Option<u16>) -
     };
     let forward = async {
         tokio::try_join!(tcp.get(), udp.get()).context("local WebTransport handshake")?;
-        println!(
-            "OK  WebTransport on 127.0.0.1 ({})",
-            if tls.is_some() { "BoringSSL" } else { "rustls" }
-        );
+        println!("OK  WebTransport on 127.0.0.1");
         let Some((tcp_target, udp_target)) = targets else {
             println!("SOCKS5 / HTTP CONNECT  {tcp_addr}");
             println!("Local exit. Only apps configured to use this proxy will connect through it.");

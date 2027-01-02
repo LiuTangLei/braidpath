@@ -72,7 +72,11 @@ fn fresh(seen: Option<Instant>) -> bool {
 }
 
 impl Mesh {
-    pub fn new(args: &cli::MeshServer, cluster: Cluster) -> Result<Arc<Self>> {
+    pub fn new(
+        args: &cli::MeshServer,
+        cluster: Cluster,
+        tls: WebTransportTls,
+    ) -> Result<Arc<Self>> {
         let (start, end) = args
             .relay_ports
             .split_once('-')
@@ -112,7 +116,10 @@ impl Mesh {
             .take(31)
             .map(|n| (n.id.clone(), (n, None)))
             .collect();
-        let dialer = Dialer::with_protocol(&cluster.client.trust, net::Traffic::Stream, true)?;
+        let dialer = Dialer::chrome(
+            &net::peer_profile(tls, &cluster.client.trust)?,
+            net::Traffic::Stream,
+        )?;
         Ok(Arc::new(Self {
             me,
             listen: args.endpoint.listen,

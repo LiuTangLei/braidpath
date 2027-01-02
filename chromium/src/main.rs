@@ -21,7 +21,7 @@ use rustls::{
 use std::{collections::VecDeque, fs::File, io, path::Path, sync::Arc};
 
 fn main() -> Result<()> {
-    braidpath::run_cli(Some(client))
+    braidpath::run_cli(client)
 }
 
 struct Brotli;
@@ -106,12 +106,14 @@ impl Trust {
         Ok(())
     }
 
-    fn verify(&self, ssl: &SslRef, name: &ServerName<'_>) -> Result<()> {
+    fn verify(&self, ssl: &SslRef, expected: Option<&ServerName<'_>>) -> Result<()> {
         let sni = ssl.servername(NameType::HOST_NAME).context("missing SNI")?;
-        ensure!(
-            &ServerName::try_from(sni)? == name,
-            "unexpected server name"
-        );
+        // BoringSSL stores the requested client-side SNI before the handshake.
+        // Mesh bootstrap and node names use the same CA but distinct SANs.
+        let name = ServerName::DnsName(DnsName::try_from(sni)?);
+        if let Some(expected) = expected {
+            ensure!(&name == expected, "unexpected server name");
+        }
         let chain = ssl.peer_cert_chain().context("missing peer certificate")?;
         let mut certs = chain.iter();
         let leaf = certs.next().context("empty certificate chain")?;
@@ -124,7 +126,7 @@ impl Trust {
                 verifier.verify_server_cert(
                     &CertificateDer::from(der),
                     &issuers,
-                    name,
+                    &name,
                     &[],
                     UnixTime::now(),
                 )?;
@@ -140,7 +142,7 @@ impl Trust {
     }
 }
 
-// One fixed origin per client. Both traffic classes can have eight parallel
+// Tickets are keyed by server name. Both traffic classes can have eight parallel
 // paths. Consume each ticket on checkout, even if the actual dial fails
 // (RFC 8446 Appendix C.4). No tickets are persisted.
 #[derive(Default)]
@@ -215,20 +217,27 @@ fn configure(
     Ok(())
 }
 
-fn client(domain: &str, ca: Option<&Path>) -> Result<braidpath::WebTransportProfile> {
-    let name = ServerName::DnsName(DnsName::try_from(domain)?.to_owned());
-    ensure!(
-        !domain.contains('_') && !domain.ends_with('.'),
-        "invalid DNS host name"
-    );
-    let trust = Trust::new(&name, ca)?;
+fn client(policy: braidpath::WebTransportTrust<'_>) -> Result<braidpath::WebTransportProfile> {
+    use braidpath::WebTransportTrust::*;
+    let (name, trust) = match policy {
+        Origin { name: domain, ca } => {
+            let name = ServerName::DnsName(DnsName::try_from(domain)?.to_owned());
+            ensure!(
+                !domain.contains('_') && !domain.ends_with('.'),
+                "invalid DNS host name"
+            );
+            let trust = Trust::new(&name, ca)?;
+            (Some(name), trust)
+        }
+        Authority(roots) => (None, Trust::roots(roots)?),
+    };
     let build = |tickets| -> Result<Arc<dyn quinn::crypto::ClientConfig>> {
         let name = name.clone();
         let trust = trust.clone();
         let mut builder = SslContextBuilder::new(SslMethod::tls())?;
         builder.set_custom_verify_callback(SslVerifyMode::PEER, move |ssl| {
             trust
-                .verify(ssl, &name)
+                .verify(ssl, name.as_ref())
                 .map_err(|_| SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE))
         });
         builder.set_permute_extensions(true);

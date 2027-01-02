@@ -44,7 +44,7 @@ def echoed(data):
 
 
 def check_h2(f, auth):
-    ctx = ssl.create_default_context(cafile=str(f.site / "cert.pem"))
+    ctx = ssl.create_default_context(cafile=str(f.site / "ca.pem"))
     ctx.set_alpn_protocols(["h2"])
     with ctx.wrap_socket(tcp(f.entry, 5), server_hostname="localhost") as conn:
         assert conn.selected_alpn_protocol() == "h2"
@@ -125,7 +125,7 @@ class Proxy(QuicConnectionProtocol):
 
 async def check_h3(f, auth):
     cfg = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN, server_name="localhost")
-    cfg.load_verify_locations(str(f.site / "cert.pem"))
+    cfg.load_verify_locations(str(f.site / "ca.pem"))
     async with connect(IP, f.entry, configuration=cfg, create_protocol=Proxy) as conn:
         await conn.tunnel(headers(f, auth))
     log("HTTP/3 authenticated CONNECT echoed application data")

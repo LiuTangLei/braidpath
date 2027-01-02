@@ -8,7 +8,7 @@ import os
 import subprocess
 import time
 
-from test_gateway import IP, Lab, addr, caddy, prepare, replace_config, short_leaf, until
+from test_gateway import IP, Lab, addr, caddy, prepare, replace_config, until
 
 
 def report(action, **data):
@@ -17,19 +17,15 @@ def report(action, **data):
 
 
 def transport_options(parser):
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument("--native", action="store_true", help="compare with the native server")
-    group.add_argument("--boringssl", action="store_true", help="use the BoringSSL handshake client")
+    parser.add_argument("--native", action="store_true", help="compare with the native server")
 
 
 def tunnel(native):
     return [] if native else ["--webtransport"]
 
 
-def file_site(f, native, boringssl):
+def file_site(f, native):
     prepare(f)
-    if boringssl:
-        short_leaf(f)
     # The site and tunnel share one Caddy listener. Keep keys outside the site.
     plugin = "" if native else f"""
     braidpath {{
@@ -53,17 +49,17 @@ https://localhost:{f.entry} {{
 """)
     caddy(f, "run")
     site = f"https://localhost:{f.entry}"
-    ca = f.site / "cert.pem"
+    ca = f.site / "ca.pem"
     if native:
         f.single()
     return site, ca
 
 
-def exercise(f, native, boringssl):
-    site, ca = file_site(f, native, boringssl)
+def exercise(f, native):
+    site, ca = file_site(f, native)
     f.client(extra=tunnel(native))
     state = f.ready()
-    if boringssl:
+    if not native:
         assert all(x["transport"] == "webtransport" and x["tls"] == "boringssl" for x in state["links"])
     proxy = "http://" + addr(f.socks)
     # Ignore personal credentials, proxy exclusions, Git hooks and user config.
@@ -164,6 +160,5 @@ if __name__ == "__main__":
     transport_options(parser)
     args = parser.parse_args()
     with Lab() as lab:
-        report("start", label="window_a" if args.native else "window_b", version=lab.cmd("--version").strip(),
-               boringssl=args.boringssl)
-        exercise(lab, args.native, args.boringssl)
+        report("start", label="window_a" if args.native else "window_b", version=lab.cmd("--version").strip())
+        exercise(lab, args.native)

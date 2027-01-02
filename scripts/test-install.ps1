@@ -86,7 +86,8 @@ try {
 using System;
 public class InstallerFixture {
     public static int Main(string[] args) {
-        if (args.Length == 1 && args[0] == "--version") Console.WriteLine("braidpath 1.1.1");
+        if (args.Length == 1 && args[0] == "--version") Console.WriteLine("braidpath 1.1.3");
+        else if (args.Length == 1 && args[0] == "--help") Console.WriteLine("BraidPath build fixture");
         else if (args.Length == 1 && args[0] == "self-test") return 43;
         else if (args.Length == 1 && args[0] == "--exit") return 42;
         else foreach (string arg in args) Console.WriteLine(arg);
@@ -151,10 +152,10 @@ public class InstallerFixture {
         $heldLock.Dispose()
         Remove-Item -LiteralPath (Join-Path $destination 'install.lock')
     }
-    $previous.version = 'braidpath 1.1.0'
+    $previous.version = 'braidpath 1.1.2'
     $previous | ConvertTo-Json | Set-Content -LiteralPath $receiptPath -Encoding UTF8
     Run-Installer @('-Local', $fixture)
-    if ((Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json).version -ne 'braidpath 1.1.1') { throw 'Upgrade did not update receipt' }
+    if ((Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json).version -ne 'braidpath 1.1.3') { throw 'Upgrade did not update receipt' }
     if ((Get-Content $configPath -Raw | ConvertFrom-Json) -join '|' -ne ($arguments -join '|')) { throw 'Upgrade replaced configuration' }
     $state = Join-Path $destination 'state'
     [IO.Directory]::CreateDirectory($state) | Out-Null

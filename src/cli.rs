@@ -5,7 +5,12 @@ use std::{
 };
 
 #[derive(Parser)]
-#[command(name = "braidpath", version, about)]
+#[command(
+    name = "braidpath",
+    version,
+    about,
+    after_help = option_env!("BRAIDPATH_CLIENT_BUILD").unwrap_or("BraidPath build from source")
+)]
 pub struct Options {
     #[command(subcommand)]
     pub command: Command,
@@ -21,7 +26,7 @@ pub enum Command {
         #[arg(long, default_value_t = 11080)]
         port: u16,
     },
-    /// Create an identity for a standalone server in a new directory
+    /// Create a server identity. Give clients only ca.pem and token
     Init {
         #[arg(long)]
         dir: PathBuf,
@@ -207,7 +212,7 @@ pub struct Client {
     pub entrance: Vec<String>,
     #[arg(long)]
     pub server_name: String,
-    /// Trust this PEM bundle, or pin a short-lived leaf in the BoringSSL build. WebTransport defaults to public roots.
+    /// Trust this PEM bundle, or pin a short-lived WebTransport leaf. WebTransport defaults to public roots.
     #[arg(long, required_unless_present = "webtransport")]
     pub ca: Option<PathBuf>,
     #[arg(long)]

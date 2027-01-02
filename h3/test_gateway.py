@@ -111,7 +111,7 @@ def prepare(f):
     f.cmd("init", "--dir", f.site)
     f.cmd("init", "--dir", f.other, "--name", "static.test")
     f.token = f.site / "token"
-    f.trust = ["--server-name", "localhost", "--ca", f.site / "cert.pem"]
+    f.trust = ["--server-name", "localhost", "--ca", f.site / "ca.pem"]
     f.docroot = f.path / "public"
     f.docroot.mkdir()
     (f.docroot / "index.html").write_bytes(b"static site")
@@ -137,7 +137,7 @@ extendedKeyUsage = serverAuth
     subprocess.run(["openssl", "req", "-x509", "-new", "-days", "10", "-sha256",
                     "-key", path / "key.pem", "-out", path / "cert.pem", "-config", conf],
                    check=True, capture_output=True)
-
+    (path / "ca.pem").write_bytes((path / "cert.pem").read_bytes())
 
 
 def config(f, enabled=True, text="home"):
@@ -201,14 +201,14 @@ def replace_config(f, data, valid=True):
 
 
 def tls(f, other=False, protocols=("http/1.1",)):
-    ca = (f.other if other else f.site) / "cert.pem"
+    ca = (f.other if other else f.site) / "ca.pem"
     ctx = ssl.create_default_context(cafile=str(ca))
     ctx.set_alpn_protocols(list(protocols))
     return ctx.wrap_socket(tcp(f.entry), server_hostname="static.test" if other else "localhost")
 
 
 def h3(f, other=False):
-    trust = ["--server-name", "static.test", "--ca", f.other / "cert.pem"] if other else f.trust
+    trust = ["--server-name", "static.test", "--ca", f.other / "ca.pem"] if other else f.trust
     return f.cmd("get", "--entrance", addr(f.entry), *trust)
 
 
@@ -248,7 +248,7 @@ def frame(sock, data):
 def denied(f, other=False, token=None):
     trust = f.trust
     if other:
-        f.trust = ["--server-name", "static.test", "--ca", f.other / "cert.pem"]
+        f.trust = ["--server-name", "static.test", "--ca", f.other / "ca.pem"]
     proc = f.client(extra=["--webtransport", "--paths", "1"], token=token)
     until(lambda: all(link["errors"] for link in f.state()["links"]))
     assert all(not link["session"] for link in f.state()["links"])
@@ -313,10 +313,11 @@ class Gateway(unittest.TestCase):
             caddy(f, "run")
             trust = f.trust
             for name, root in (("localhost", f.other), ("unknown.test", f.site)):
-                f.trust = ["--server-name", name, "--ca", root / "cert.pem"]
+                f.trust = ["--server-name", name, "--ca", root / "ca.pem"]
                 denied(f)
                 for link in f.state()["links"]:
-                    self.assertTrue(all("invalid peer certificate" in e for e in link["errors"].values()), link)
+                    self.assertEqual(link["tls"], "boringssl")
+                    self.assertTrue(link["errors"] and all("bad certificate" in e for e in link["errors"].values()), link)
             f.trust = trust
             f.client(extra=["--webtransport", "--paths", "1"])
             f.ready()
@@ -366,7 +367,7 @@ class Gateway(unittest.TestCase):
             f.client(extra=["--webtransport", "--paths", "1"])
             f.ready()
             dest = f.other / "cert.pem"
-            ctx = ssl.create_default_context(cafile=str(dest))
+            ctx = ssl.create_default_context(cafile=str(f.other / "ca.pem"))
             with ctx.wrap_socket(tcp(f.fixed), server_hostname="static.test") as page:
                 self.assertEqual(page.getpeercert(binary_form=True), ssl.PEM_cert_to_DER_cert(dest.read_text()))
                 self.assertEqual(request(page, "/", "static.test")[2], b"static site")
@@ -383,7 +384,7 @@ class Gateway(unittest.TestCase):
             start(f)
             f.client(extra=["--webtransport", "--paths", "1"])
             f.ready()
-            ctx = ssl.create_default_context(cafile=str(f.other / "cert.pem"))
+            ctx = ssl.create_default_context(cafile=str(f.other / "ca.pem"))
 
             def connect():
                 return f.enter_context(ctx.wrap_socket(tcp(f.fixed), server_hostname="static.test"))
@@ -744,7 +745,7 @@ http://localhost:{f.entry} {{
             response = f.path / "post"
             version = subprocess.check_output(
                 [curl, "-q", "--noproxy", "*", "--resolve", f"localhost:{f.entry}:{IP}",
-                 "--max-time", "8", "-sS", "--http2", "--cacert", f.site / "cert.pem", "-o", response,
+                 "--max-time", "8", "-sS", "--http2", "--cacert", f.site / "ca.pem", "-o", response,
                  "-w", "%{http_code} %{http_version}", "--data-binary", "@-", f"https://localhost:{f.entry}/api/post?q=h2"],
                 input=data,
             )

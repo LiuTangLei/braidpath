@@ -36,14 +36,14 @@ trap 'exit 143' TERM
 usage() {
     cat <<'HELP'
 Usage: sh install.sh [options]
-  --component NAME      braidpath (default), chromium or caddy
+  --component NAME      braidpath (default) or caddy
   --version vX.Y.Z      Install a specific release (default: latest stable)
   --local FILE          Use a trusted local binary or named component .tar.gz
   --sha256 HEX          Expected SHA-256 for --local (downloads always verify)
   --prefix DIR          Install into DIR/bin (user default: $HOME/.local/bin)
   --arch ARCH           amd64, arm64, 386, armv7 or armv6
   --service MODE        none (default), auto, systemd, openrc, procd, rc, launchd
-  --self-test           Test braidpath or chromium on loopback before replacement
+  --self-test           Test braidpath on loopback before replacement
   --check               Show installed and latest stable version; change nothing
   --remove              Remove installed program/service; retain all config/keys
   --dry-run             Print the plan without downloads or system changes
@@ -52,9 +52,8 @@ Usage: sh install.sh [options]
 
 First install: no startup service unless requested. Run braidpath self-test.
 Re-run with the same prefix and component to upgrade. Config and keys are kept.
-Caddy and Chromium: Linux amd64/arm64 and macOS arm64. No service integration.
+Caddy: Linux amd64/arm64 and macOS arm64. No service integration.
   sh install.sh --component caddy       # installs braidpath-caddy, never caddy
-  sh install.sh --component chromium    # installs braidpath-chromium
 Windows: use install.ps1. No automatic package-manager or firewall changes.
 HELP
 }
@@ -80,7 +79,7 @@ done
 [ -z "$expected_hash" ] || [ -n "$local_file" ] || fail '--sha256 requires --local'
 if [ "$self_test" = 1 ]; then
     [ "$operation" = install ] || fail '--self-test requires an install or upgrade'
-    [ "$component" != caddy ] || fail '--self-test is available for braidpath and chromium'
+    [ "$component" != caddy ] || fail '--self-test is available for braidpath'
 fi
 if [ "$operation" = print-target ]; then
     [ -z "$local_file" ] || fail '--print-target cannot be used with --local'
@@ -131,16 +130,14 @@ case "$os/$architecture" in
 esac
 platform=$os-$architecture
 case "$component" in
-    braidpath) program=braidpath; member=braidpath;;
-    chromium|caddy)
+    braidpath) program=braidpath;;
+    caddy)
         case "$platform" in
             linux-amd64|linux-arm64|darwin-arm64) ;;
             *) fail "No $component package for $platform. Use --component braidpath or build from source.";;
         esac
         case "$service" in ''|none) ;; *) fail "Use --service none with --component $component";; esac
-        program=braidpath-$component
-        member=$program
-        [ "$component" != caddy ] || member=caddy
+        program=braidpath-caddy
         if [ -n "$local_file" ]; then
             file=${local_file##*/}
             release=${file#"$program-"}
@@ -148,7 +145,7 @@ case "$component" in
             validate_version "$version"
             [ "$file" = "$program-${version#v}-$platform.tar.gz" ] || fail "Expected $program-VERSION-$platform.tar.gz"
         fi;;
-    *) fail "Unknown component: $component. Choose braidpath, chromium or caddy.";;
+    *) fail "Unknown component: $component. Choose braidpath or caddy.";;
 esac
 asset_name() {
     if [ "$component" = braidpath ]; then asset=$program-$platform
@@ -340,7 +337,7 @@ archive_file() {
 if [ "$component" = braidpath ]; then
     cp "$work/download" "$staged"
 else
-    archive_file "$member" "$staged"
+    archive_file caddy "$staged"
     archive_file revision "$work/revision"
     revision=$(cat "$work/revision")
     [ "${#revision}" -eq 40 ] || fail "Missing revision in $asset"
@@ -358,7 +355,9 @@ else
     reported=$("$staged" --version) || fail "Cannot run $asset. Check the OS, architecture and execute permissions on $prefix/bin."
     case "$reported" in 'braidpath 1.1.'[0-9]*) ;; *) fail 'Expected a BraidPath 1.1.x executable';; esac
     [ -z "$version" ] || [ "$reported" = "braidpath ${version#v}" ] || fail 'Binary version does not match release tag'
-    binary_version="$program ${reported#braidpath }"
+    "$staged" --help > "$work/help" && grep -q '^BraidPath build ' "$work/help" ||
+        fail 'Expected the BraidPath 1.1.3 or newer client. Use the installer from the requested release.'
+    binary_version=$reported
     if [ "$self_test" = 1 ]; then
         say "Testing $binary_version on loopback before installation..."
         "$staged" self-test || fail 'Self-test failed. The installed program and configuration are unchanged.'
@@ -373,13 +372,9 @@ finish_install() {
     created_bin=
     printf 'BraidPath installer v1\n%s\n%s\n' "$service" "$binary_version" > "$receipt"
     say "Installed $binary_version at $binary"
-    case "$binary_version" in
-        'braidpath-caddy '*|*' 1.1.0') ;;
-        *) if [ "$self_test" = 0 ]; then say "Local test: $(quote "$binary") self-test"; fi;;
-    esac
-    if [ "$component" != caddy ] && [ "$service" = none ]; then
-        patch=${reported#braidpath 1.1.}
-        if [ "${patch%%[!0-9]*}" -ge 3 ]; then
+    if [ "$component" = braidpath ]; then
+        if [ "$self_test" = 0 ]; then say "Local test: $(quote "$binary") self-test"; fi
+        if [ "$service" = none ]; then
             say "Try a local proxy: $(quote "$binary") local-proxy --port 0"
             say 'Use the printed address in one app. Press Ctrl+C to stop.'
         fi
@@ -388,11 +383,6 @@ finish_install() {
         say "Use in this shell: export PATH=$(quote "$prefix/bin"):\$PATH"
     fi
 }
-if [ "$component" = chromium ]; then
-    finish_install
-    say "Client help: $(quote "$binary") client --webtransport --help"
-    exit 0
-fi
 if [ "$component" = caddy ]; then
     archive_file Caddyfile "$work/Caddyfile"
     (umask 077; mkdir -p "$config/local")

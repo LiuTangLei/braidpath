@@ -32,10 +32,10 @@ pub async fn standalone(args: cli::Server) -> Result<()> {
     run(args.endpoint, tls, token, None, args.webtransport_domain).await
 }
 
-pub async fn mesh(args: cli::MeshServer) -> Result<()> {
+pub async fn mesh(args: cli::MeshServer, tls: WebTransportTls) -> Result<()> {
     mesh::Node::validate_id(&args.id)?;
     let (cluster, identity, _lock) = Cluster::load(&args)?;
-    let state = Mesh::new(&args, cluster)?;
+    let state = Mesh::new(&args, cluster, tls)?;
     let tls = net::server_tls(&identity.cert, &identity.key)?;
     run(args.endpoint, tls, identity.token, Some(state), None).await
 }

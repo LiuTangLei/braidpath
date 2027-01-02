@@ -8,7 +8,7 @@ case "$1" in
   *) echo "Expected linux-amd64 or linux-arm64" >&2; exit 2 ;;
 esac
 
-# chromium/build.py supplies the Zig toolchain wrappers for this exact target.
+# scripts/build.py supplies the Zig toolchain wrappers for this exact target.
 target="$arch-unknown-linux-musl"
 tools="$PWD/target/chromium/$arch-linux-musl"
 export "CC_${target//-/_}=$tools/cc" "AR_${target//-/_}=$tools/ar"

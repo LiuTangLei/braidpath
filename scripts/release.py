@@ -15,18 +15,15 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = json.loads((ROOT / 'scripts/release-targets.json').read_text())
-H3_PLATFORMS = {
-    'linux-amd64': ('ubuntu-24.04', 'linux-x64'),
-    'linux-arm64': ('ubuntu-24.04-arm', 'linux-arm64'),
-    'darwin-arm64': ('macos-15', 'mac-arm64'),
-}
 GO_LICENSES = {
     'caddy': 'github.com/caddyserver/caddy/v2',
     'forwardproxy': 'github.com/caddyserver/forwardproxy',
     'quic-go': 'github.com/quic-go/quic-go',
     'webtransport-go': 'github.com/quic-go/webtransport-go',
 }
-PROGRAMS = {'caddy': 'caddy', 'chromium': 'braidpath-chromium'}
+for item in TARGETS:
+    item['platform'] = item['asset'].removeprefix('braidpath-').removesuffix('.exe')
+H3_PLATFORMS = [item['platform'] for item in TARGETS if item['kind'] == 'h3']
 
 
 def require(condition, message):
@@ -45,7 +42,12 @@ def package_version():
 
 
 def validate_binary(path, asset):
-    validate_header(Path(path).read_bytes(), asset)
+    data = Path(path).read_bytes()
+    validate_header(data, asset)
+    if asset in {item['asset'] for item in TARGETS}:
+        require(b'BraidPath build ' + release_revision().strip() in data
+                and b'WebTransport leaf validity must not exceed 14 days' in data,
+                f'{asset}: missing Chrome client or wrong revision')
 
 
 def validate_header(data, asset):
@@ -69,28 +71,30 @@ def validate_header(data, asset):
 def package(target, output, source=None):
     item = next(item for item in TARGETS if item['target'] == target)
     executable = 'braidpath.exe' if item['asset'].endswith('.exe') else 'braidpath'
-    source = Path(source) if source else ROOT / 'target' / target / 'release' / executable
+    source = Path(source) if source else ROOT / 'target' / item['platform'] / executable
     validate_binary(source, item['asset'])
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, output / item['asset'])
+    if item['platform'] == 'linux-amd64':
+        shutil.copy2(source.with_name('LICENSES.txt'), output / 'LICENSES.txt')
 
 
-def archive_name(kind, platform):
-    return f'braidpath-{kind}-{package_version()}-{platform}.tar.gz'
+def archive_name(platform):
+    return f'braidpath-caddy-{package_version()}-{platform}.tar.gz'
 
 
-def write_archive(output, kind, platform, binary, files):
-    name = archive_name(kind, platform)
+def write_archive(output, platform, binary, files):
+    name = archive_name(platform)
     prefix = name.removesuffix('.tar.gz')
     validate_binary(binary, prefix)
     output.mkdir(parents=True, exist_ok=True)
     with (output / name).open('wb') as raw, gzip.GzipFile(filename='', fileobj=raw, mode='wb', mtime=0) as gz:
         with tarfile.open(fileobj=gz, mode='w') as tar:
-            for path, data in {**files, PROGRAMS[kind]: binary.read_bytes()}.items():
+            for path, data in {**files, 'caddy': binary.read_bytes()}.items():
                 member = tarfile.TarInfo(f'{prefix}/{path}')
                 member.size = len(data)
-                member.mode = 0o755 if path == PROGRAMS[kind] else 0o644
+                member.mode = 0o755 if path == 'caddy' else 0o644
                 tar.addfile(member, io.BytesIO(data))
 
 
@@ -98,7 +102,7 @@ def release_revision():
     return subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT).strip() + b'\n'
 
 
-def package_h3(platform, output, gateway, client):
+def package_h3(platform, output, gateway):
     revision = release_revision()
     build = subprocess.check_output(['go', 'version', '-m', gateway], text=True)
     require(f'vcs.revision={revision.decode().strip()}' in build and 'vcs.modified=false' in build,
@@ -112,21 +116,15 @@ def package_h3(platform, output, gateway, client):
             module], cwd=ROOT / 'h3', text=True).strip()
         require(folder, f'Missing source for {module}')
         caddy['licenses/' + name] = (Path(folder) / 'LICENSE').read_bytes()
-    write_archive(output, 'caddy', platform, gateway, {**shared, **caddy})
-    write_archive(output, 'chromium', platform, client, {
-        **shared, 'LICENSES.txt': client.with_name('LICENSES.txt').read_bytes()})
+    write_archive(output, platform, gateway, {**shared, **caddy})
 
 
-def validate_archive(directory, kind, platform):
-    name = archive_name(kind, platform)
+def validate_archive(directory, platform):
+    name = archive_name(platform)
     prefix = name.removesuffix('.tar.gz')
-    program = PROGRAMS[kind]
-    files = {'LICENSE', 'NOTICE', 'revision', 'README.md', program}
-    if kind == 'caddy':
-        files.add('Caddyfile')
-        files.update('licenses/' + module for module in GO_LICENSES)
-    else:
-        files.add('LICENSES.txt')
+    program = 'caddy'
+    files = {'LICENSE', 'NOTICE', 'revision', 'README.md', program, 'Caddyfile'}
+    files.update('licenses/' + module for module in GO_LICENSES)
     with tarfile.open(directory / name, 'r:gz') as tar:
         require(sorted(tar.getnames()) == sorted(f'{prefix}/{p}' for p in files),
                 f'{name}: unexpected archive contents')
@@ -144,7 +142,7 @@ def validate_archive(directory, kind, platform):
 def checksums(directory, *, verify=False):
     directory = Path(directory)
     # An incomplete matrix must never be presented as a complete release.
-    names = [item['asset'] for item in TARGETS] + ['install.sh', 'install.ps1', 'LICENSE', 'NOTICE']
+    names = [item['asset'] for item in TARGETS] + ['install.sh', 'install.ps1', 'LICENSE', 'NOTICE', 'LICENSES.txt']
     manifest = directory / 'SHA256SUMS'
     # The workflow uploads dist/*, not just the files in the manifest.
     files = list(directory.iterdir())
@@ -152,7 +150,9 @@ def checksums(directory, *, verify=False):
         require(not file.is_symlink() and file.is_file(), f'Not a regular release file: {file.name}')
     for item in TARGETS:
         validate_binary(directory / item['asset'], item['asset'])
-    names.extend(validate_archive(directory, kind, platform) for platform in H3_PLATFORMS for kind in PROGRAMS)
+    names.extend(validate_archive(directory, platform) for platform in H3_PLATFORMS)
+    require((directory / 'LICENSES.txt').read_bytes().startswith((ROOT / 'chromium/NOTICE').read_bytes()),
+            'Missing client dependency notices')
     extras = {file.name for file in files} - set(names) - {manifest.name}
     require(not extras, f'Unexpected release files: {sorted(extras)}')
     lines = []
@@ -178,7 +178,6 @@ def main():
     h3 = commands.add_parser('package-h3')
     h3.add_argument('--platform', required=True, choices=H3_PLATFORMS)
     h3.add_argument('--gateway', type=Path, required=True)
-    h3.add_argument('--client', type=Path, required=True)
     h3.add_argument('--output', type=Path, default=Path('dist'))
     sums = commands.add_parser('checksums')
     sums.add_argument('directory')
@@ -189,14 +188,10 @@ def main():
     tag.add_argument('tag')
     args = parser.parse_args()
     if args.command == 'matrix':
-        if args.kind == 'h3':
-            rows = [dict(platform=key, runner=runner, client=client)
-                    for key, (runner, client) in H3_PLATFORMS.items()]
-        else:
-            rows = [item for item in TARGETS if item['kind'] == args.kind]
+        rows = [item for item in TARGETS if item['kind'] == args.kind]
         print(json.dumps({'include': rows}, separators=(',', ':')))
     elif args.command == 'package-h3':
-        package_h3(args.platform, args.output, args.gateway, args.client)
+        package_h3(args.platform, args.output, args.gateway)
     elif args.command == 'package':
         package(args.target, args.output, args.source)
     elif args.command == 'checksums':

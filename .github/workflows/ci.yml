@@ -28,13 +28,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: cargo +stable build --release --locked
+      - uses: ./.github/actions/cli-tools
+      - run: python scripts/build.py
       - run: python -m unittest discover -s bench -v
 
   gateway:
     runs-on: ubuntu-latest
     env:
-      BRAIDPATH_BIN: ${{ github.workspace }}/target/debug/braidpath
+      BRAIDPATH_BIN: ${{ github.workspace }}/target/release/braidpath
       CADDY_BIN: ${{ github.workspace }}/target/release/caddy
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
@@ -46,8 +47,8 @@ jobs:
         with:
           go-version-file: h3/go.mod
           cache-dependency-path: h3/go.sum
-      - run: rustup toolchain install stable --profile minimal
-      - run: cargo +stable build --locked
+      - uses: ./.github/actions/cli-tools
+      - run: python3 scripts/build.py
       - name: Link the Rust data plane into Caddy and test the native boundary
         run: make -C h3 caddy test
       - name: Caddy virtual hosts, WebSocket, reverse proxy and live module changes
