@@ -9,7 +9,9 @@ use std::{
     name = "braidpath",
     version,
     about,
-    after_help = option_env!("BRAIDPATH_CLIENT_BUILD").unwrap_or("BraidPath build from source")
+    // Keep the release identity contiguous for cross-platform package checks.
+    // LLVM can otherwise embed the help string in separate x86 instructions.
+    after_help = std::hint::black_box(option_env!("BRAIDPATH_CLIENT_BUILD").unwrap_or("BraidPath build from source"))
 )]
 pub struct Options {
     #[command(subcommand)]

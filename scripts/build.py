@@ -180,6 +180,14 @@ def build():
                CARGO_BUILD_JOBS=str(args.jobs))
     if host != "windows":
         env["CMAKE_GENERATOR"] = "Ninja"
+    elif args.target == default == "windows-arm64":
+        # boring-sys disables unsupported MSVC assembly for cross builds
+        # only. Use the same settings on a native Windows ARM64 runner.
+        toolchain = WORK / "windows-arm64.cmake"
+        runtime = "MultiThreaded" if "+crt-static" in env.get("RUSTFLAGS", "") else "MultiThreadedDLL"
+        toolchain.write_text('set(OPENSSL_NO_ASM ON CACHE BOOL "")\n'
+                             f'set(CMAKE_MSVC_RUNTIME_LIBRARY "{runtime}")\n')
+        env["CMAKE_TOOLCHAIN_FILE_aarch64_pc_windows_msvc"] = str(toolchain)
     command = ["cargo", "test" if args.test else "rustc", "--release", "--locked",
                "--manifest-path", HERE / "Cargo.toml"]
     if args.target.startswith("linux-") and not args.test:

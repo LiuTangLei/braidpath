@@ -406,8 +406,9 @@ class Transport(unittest.TestCase):
         args = ["relay", "--listen", addr(relay), "--target", addr(lab.entry), "--allow-source", IP]
         proc = lab.start(*args)
         lab.client([relay], extra=["--webtransport", "--paths", "1"])
-        lab.ready()
+        state = lab.ready()
         for result in ("accepted", "rejected"):
+            before = {link["traffic"]: link["zero_rtt"] for link in state["links"]}
             time.sleep(0.2)
             lab.kill(proc)
             until(lambda: all(not link["session"] for link in lab.state()["links"]), 12)
@@ -416,7 +417,16 @@ class Transport(unittest.TestCase):
                 lab.start(*lab.server_cmd)
             proc = lab.start(*args)
             state = lab.ready()
-            self.assertTrue(all(link["zero_rtt"][result] for link in state["links"]), state)
+            after = {link["traffic"]: link["zero_rtt"] for link in state["links"]}
+            self.assertEqual(before.keys(), after.keys())
+            for traffic, counts in after.items():
+                self.assertGreater(counts["attempted"], before[traffic]["attempted"], state)
+                self.assertEqual(counts["attempted"], counts["accepted"] + counts["rejected"])
+            # Both links consume single-use tickets from the same server-name
+            # pool. After restart the first rejection can issue a fresh ticket
+            # before the second link reconnects.
+            observed = [counts[result] > before[k][result] for k, counts in after.items()]
+            self.assertTrue(all(observed) if result == "accepted" else any(observed), state)
             with tcp(lab.fixed) as sock:
                 self.exchange(sock, 4096)
 
