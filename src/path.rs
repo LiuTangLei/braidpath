@@ -700,6 +700,7 @@ pub struct Path {
     pub peer_rate: Arc<startup::PeerRate>,
     pub service: Arc<AtomicU64>,
     pub other_uploads: Arc<AtomicU64>,
+    pub other_openings: Arc<AtomicU64>,
     pub floor_us: Arc<AtomicU64>,
     pub return_offset_us: Arc<AtomicI64>,
     recent_flight: AtomicU64,
@@ -764,6 +765,7 @@ impl Path {
             peer_rate: Arc::default(),
             service: Arc::default(),
             other_uploads: Arc::default(),
+            other_openings: Arc::default(),
             floor_us: Arc::default(),
             return_offset_us: Arc::new(AtomicI64::new(i64::MAX)),
             recent_flight: 0.into(),
@@ -1049,7 +1051,7 @@ impl Path {
                 && companions(&paths.0.read())
                     .is_some_and(|[primary, _]| primary.flight.load(Relaxed) >= wire::BLOCK as u64))
     }
-    fn other_upload_rate(&self, paths: &Paths) -> u64 {
+    fn sibling_uploads(&self, paths: &Paths) -> (u64, u64) {
         paths
             .0
             .read()
@@ -1059,8 +1061,13 @@ impl Path {
                     && !std::ptr::eq(p.as_ref(), self)
                     && p.flight.load(Relaxed) >= wire::BLOCK as u64
             })
-            .map(|p| p.service.load(Relaxed))
-            .fold(0, u64::saturating_add)
+            .fold((0u64, 0), |(rate, opening), p| {
+                let delivered = p.service.load(Relaxed);
+                (
+                    rate.saturating_add(delivered),
+                    opening + u64::from(delivered == 0),
+                )
+            })
     }
     fn record_download(&self, paths: &Paths, mut active: bool, mut rate: u64) {
         // A download on the standby also queues ACKs for the primary
@@ -1118,8 +1125,9 @@ impl Path {
             let mut wire_bytes = bulk;
             if self.queue_packets > 0 {
                 if raw > MEASURE_INTERVAL {
-                    self.other_uploads
-                        .store(self.other_upload_rate(paths), Relaxed);
+                    let (rate, openings) = self.sibling_uploads(paths);
+                    self.other_uploads.store(rate, Relaxed);
+                    self.other_openings.store(openings, Relaxed);
                 }
                 // Cache the current pipe without the idle peak or the 2 ms
                 // burst allowance. Querying Quinn per stripe locks its driver.
@@ -2191,10 +2199,13 @@ mod tests {
             .0
             .write()
             .extend([path.clone(), sibling.clone(), separate.clone()]);
-        assert_eq!(path.other_upload_rate(&paths), 5_000_000);
-        assert_eq!(separate.other_upload_rate(&paths), 0);
+        assert_eq!(path.sibling_uploads(&paths), (5_000_000, 0));
+        assert_eq!(separate.sibling_uploads(&paths), (0, 0));
+        sibling.service.store(0, Relaxed);
+        assert_eq!(path.sibling_uploads(&paths), (0, 1));
+        assert_eq!(separate.sibling_uploads(&paths), (0, 0));
         sibling.flight.store(0, Relaxed);
-        assert_eq!(path.other_upload_rate(&paths), 0);
+        assert_eq!(path.sibling_uploads(&paths), (0, 0));
     }
 
     #[test]
