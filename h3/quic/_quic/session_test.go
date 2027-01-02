@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/quic-go/quic-go/internal/monotime"
 	"github.com/quic-go/quic-go/internal/protocol"
 	"github.com/quic-go/quic-go/internal/utils"
 	"github.com/quic-go/quic-go/internal/wire"
@@ -526,5 +527,37 @@ func TestOnlyAdmittedSmallOrderedWritesMarkFlight(t *testing.T) {
 	c.changeBraidPathSessions(-1)
 	if c.connStats.BraidPathOrderedEnd.Load() != 0 {
 		t.Fatal("mark survived end of session")
+	}
+}
+
+func TestBraidPathUploadUsesOnlyRecentApplicationReads(t *testing.T) {
+	const base = 100 * time.Millisecond
+	const window = protocol.DefaultInitialMaxData
+	now := monotime.Now()
+	for _, tc := range []struct {
+		delta, limit protocol.ByteCount
+		elapsed      time.Duration
+		allow, grow  bool
+	}{
+		{window / 6, 2 * window, base / 2, true, true},
+		{window / 6, 2 * window, base, true, false},
+		{window / 3, 2 * window, base, true, true},
+		{window / 3, 2 * window, 2 * base, true, false},
+		{window / 3, 2 * window, base, false, false},
+		{window / 3, window, base, true, false},
+	} {
+		c := testBulkServer(t)
+		f := newConnectionFlowController(window, tc.limit, func(protocol.ByteCount) bool { return tc.allow }, c.rttStats, utils.DefaultLogger)
+		c.connFlowController = f
+		var u braidPathUpload
+		f.AddBytesRead(window / 4)
+		if !u.observe(c, now, base) || f.receiveWindowSize != window {
+			t.Fatal("granted credit on a single read")
+		}
+		f.AddBytesRead(tc.delta)
+		more := u.observe(c, now.Add(tc.elapsed), base)
+		if (f.receiveWindowSize > window) != tc.grow || tc.grow && more {
+			t.Errorf("unexpected window %d for %+v", f.receiveWindowSize, tc)
+		}
 	}
 }

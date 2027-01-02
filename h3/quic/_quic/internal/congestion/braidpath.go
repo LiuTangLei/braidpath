@@ -406,6 +406,19 @@ func (c *renoSender) openingPace() bandwidth {
 	return c.bandwidthEstimate()
 }
 
+// A returning upload can end slow start before a long download
+// sustains the pace earned by fresh delivery. Stop at that pace,
+// or as soon as either RTT sample shows a queue.
+func (c *renoSender) pacedRefill(base time.Duration) bool {
+	if c.congestionWindow <= 2<<20 || base <= 50*time.Millisecond || !c.hybridSlowStart.hystartFound ||
+		c.largestSentAtLastCutback != protocol.InvalidPacketNumber || c.bulk.saturated != 0 ||
+		c.bulk.limit <= c.bandwidthEstimate() || !c.clearLongFlight(base) {
+		return false
+	}
+	now := monotime.Now()
+	return !c.bulk.start.IsZero() && now.Sub(c.bulk.start) <= base && c.bulkActive(now)
+}
+
 // Count batches that are still busy when a window jump or cut
 // would otherwise make a continuously sending stream appear idle.
 func (c *renoSender) batchLimited(available protocol.ByteCount) bool {
@@ -440,6 +453,9 @@ func (c *renoSender) batchLimited(available protocol.ByteCount) bool {
 	}
 	base := c.rttStats.MinRTT()
 	if base > 16*time.Millisecond {
+		if c.pacedRefill(base) {
+			return true
+		}
 		return c.connStats.BraidPathSessions.Load() > 0 && c.congestionWindow >= 64*c.maxDatagramSize &&
 			c.refilling(base, max(c.rttStats.LatestRTT(), c.rttStats.SmoothedRTT())-base)
 	}
@@ -671,6 +687,9 @@ func (c *renoSender) acksPerIncrement() uint64 {
 		if delay > min(base/12, 5*time.Millisecond) {
 			return packets
 		}
+		if c.pacedRefill(base) {
+			return max(3, (packets+511)/512)
+		}
 		// After recovery, refill up to the pre-cut window while both
 		// RTT samples show even less queueing than a normal probe.
 		if c.refilling(base, delay) {
@@ -688,6 +707,7 @@ func (c *renoSender) acksPerIncrement() uint64 {
 }
 
 type bulkDelivery struct {
+	returnBusy       bool
 	start            monotime.Time
 	bytes            protocol.ByteCount
 	received         uint64
@@ -884,6 +904,11 @@ func (c *renoSender) mediumBulk(now monotime.Time, base time.Duration, bytes pro
 	incoming := c.connStats.BytesReceived.Load()
 	inbound := incoming - b.received
 	b.received = incoming
+	// On a narrow uplink two busy half rounds can each deliver
+	// less than one 16 KiB batch. Require a full round of data,
+	// well above the volume of ACKs alone.
+	previousBusy := b.returnBusy
+	b.returnBusy = inbound >= max(8<<10, uint64(acked)/8) && acked >= 10*c.maxDatagramSize && span <= base
 	outgoing := c.connStats.BytesSent.Load()
 	sent := protocol.ByteCount(outgoing - b.sent)
 	b.sent = outgoing
@@ -914,7 +939,7 @@ func (c *renoSender) mediumBulk(now monotime.Time, base time.Duration, bytes pro
 		}
 		return
 	}
-	uploading := inbound >= max(16<<10, uint64(acked)/16)
+	uploading := inbound >= max(16<<10, uint64(acked)/16) || (previousBusy && b.returnBusy)
 	if delay < base/4 {
 		reverse := c.returnDelay()
 		if uploading {
@@ -1342,6 +1367,15 @@ func (c *renoSender) OnDelivery(now monotime.Time, bytes protocol.ByteCount) {
 			threshold = min(base/4, 20*time.Millisecond)
 		}
 		if queue < threshold || c.refilling(base, queue) {
+			// Return traffic can mask the growth of the forward queue.
+			// Start from a full delivery round when two return samples
+			// agree or a recent loss burst has cleared the old pace.
+			if duplex && downstream && !prompt && span >= base &&
+				inbound <= uint64(fastBytes*span/time.Second) &&
+				((previousReverse > 0 && b.reverse > 0) ||
+					(now < c.lossEnd && c.undoState.numCongestionEvents >= 4)) {
+				b.limit = delivery * 9 / 8
+			}
 			return
 		}
 	}
@@ -1445,9 +1479,18 @@ func (c *renoSender) OnDelivery(now monotime.Time, bytes protocol.ByteCount) {
 			}
 			b.limit = min(b.limit, prev+step)
 		} else if duplex && (!c.inSlowStart() || b.reverse > 0 || (downstream && delivery <= prev*9/8)) {
-			// Bound each step near the last busy flight. A full, faster
-			// sample after a cut can still restore a stale limit.
-			b.limit = min(b.limit, prev+prev/16)
+			step := prev / 16
+			// The upload can be busy without delaying the download.
+			// Grow only on a full delivery round close to the current
+			// pace, with prompt ACKs before the final batch. Require
+			// both raw clocks to be clear without a return allowance.
+			if downstream && span >= base && prompt && c.inSlowStart() && b.saturated == 0 &&
+				c.largestSentAtLastCutback == protocol.InvalidPacketNumber &&
+				delivery >= prev*7/8 && delivery <= prev*17/16 &&
+				max(rtt, c.rttStats.LatestRTT()) <= base+min(base/48, 2*time.Millisecond) {
+				step = prev / 8
+			}
+			b.limit = min(b.limit, prev+step)
 		}
 		if downstream && c.inSlowStart() && !prompt && delivery < prev && queue > base/24 {
 			// A whole flight of late deliveries with excess forward

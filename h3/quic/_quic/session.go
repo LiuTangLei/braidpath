@@ -153,12 +153,48 @@ func (c *Conn) NewBraidPathLossReader() func() bool {
 	}
 }
 
+// Small requests can precede the first upload by seconds. Use two
+// recent application reads to measure a busy opening on an admitted
+// connection. The normal auto-tuner takes over after the first window.
+type braidPathUpload struct {
+	at   monotime.Time
+	read protocol.ByteCount
+}
+
+func (u *braidPathUpload) observe(c *Conn, now monotime.Time, base time.Duration) bool {
+	const window = protocol.DefaultInitialMaxData
+	f := c.connFlowController
+	f.mutex.Lock()
+	read, size := f.bytesRead, f.receiveWindowSize
+	f.mutex.Unlock()
+	if size != window || read >= window {
+		return false
+	}
+	span, delta := now.Sub(u.at), read-u.read
+	// Match QUIC's rate threshold of a quarter-window per round
+	// trip. Count neither a single burst nor an old sample.
+	if u.at != 0 && span > 0 && span <= base && delta >= window/8 &&
+		float64(delta)*4*float64(base) >= float64(window)*float64(span) {
+		// This checks the configured maximum and allocation callback.
+		f.EnsureMinimumWindowSize(2*window, now)
+		c.scheduleSending()
+		return false
+	}
+	u.at, u.read = now, read
+	return true
+}
+
 // NewBraidPathSampler reports packet counters since this admission and
 // the window, minimum RTT and datagram capacity. It returns ACK queue time in µs.
 func (c *Conn) NewBraidPathSampler(report func(sent, lost, cwnd, rttUS, datagramLimit uint64) uint64) func() {
 	origin := c.ConnectionStats()
+	var opening braidPathUpload
+	measure := c.config.InitialConnectionReceiveWindow == protocol.DefaultInitialMaxData
 	return func() {
 		now := c.ConnectionStats()
+		if measure && now.MinRTT > 50*time.Millisecond && now.BytesReceived-origin.BytesReceived >= 64<<10 {
+			measure = opening.observe(c, monotime.Now(), now.MinRTT)
+		}
 		// A spurious loss can be undone even across admission.
 		lost := max(now.PacketsLost, origin.PacketsLost) - origin.PacketsLost
 		delay := report(now.PacketsSent-origin.PacketsSent, lost, now.CongestionWindow, uint64(now.MinRTT.Microseconds()), c.braidPathDatagramLimit())

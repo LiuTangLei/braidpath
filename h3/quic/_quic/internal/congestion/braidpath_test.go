@@ -2042,6 +2042,98 @@ func TestDownloadPacingWithConcurrentUpload(t *testing.T) {
 	}
 }
 
+func TestLongDuplexProbeNeedsEarlyACKsAndAQuietRound(t *testing.T) {
+	const base = 100 * time.Millisecond
+	const flight = 1_000_000
+	pace := bandwidthFromDelta(flight, base)
+	for _, tc := range []struct {
+		early     protocol.ByteCount
+		delay     time.Duration
+		saturated bandwidth
+		bonus     bool
+	}{
+		{flight / 2, time.Millisecond, 0, true},
+		{0, time.Millisecond, 0, false},
+		{flight / 2, 4 * time.Millisecond, 0, false},
+		{flight / 2, time.Millisecond, pace, false},
+	} {
+		now := monotime.Now()
+		var stats utils.ConnectionStats
+		var rtt utils.RTTStats
+		stats.BraidPathSessions.Store(1)
+		stats.BraidPathPaceEnd.Store(int64(now.Add(5 * base)))
+		stats.BytesSent.Store(5 << 20)
+		rtt.UpdateRTT(base, 0)
+		for range 48 {
+			rtt.UpdateRTT(base+tc.delay, 0)
+		}
+		c := NewRenoSender(&rtt, &stats, 1200, nil)
+		c.congestionWindow = flight * 9 / 8
+		c.bulk.limit = pace
+		c.OnDelivery(now, 1200)
+		c.bulk.saturated = tc.saturated
+		stats.BytesReceived.Add(flight / 4)
+		if tc.early > 0 {
+			c.OnDelivery(now.Add(base/2), tc.early)
+		}
+		c.OnDelivery(now.Add(base), flight-tc.early)
+		if got := c.bulk.limit; (tc.bonus && got != pace+pace/8) || (!tc.bonus && got > pace+pace/16) {
+			t.Fatalf("probe %+v: pace changed from %d to %d", tc, pace, got)
+		}
+	}
+}
+
+func TestLongDuplexPacesTheFirstFullFlightAfterSharedPressure(t *testing.T) {
+	const base = 84 * time.Millisecond
+	const flight = 640000
+	const delay = 8 * time.Millisecond
+	pace := bandwidthFromDelta(flight, base)
+	for _, tc := range []struct {
+		hint    time.Duration
+		prior   time.Duration
+		lost    uint64
+		recent  bool
+		inbound uint64
+		watch   bool
+	}{
+		{delay, delay, 0, false, 140000, true},
+		{delay, 0, 0, false, 140000, false},
+		{delay, delay, 0, false, 0, false},
+		{delay, 0, 10, true, 140000, true},
+		{delay, 0, 10, false, 140000, false},
+		{delay, 0, 1, true, 140000, false},
+	} {
+		now := monotime.Now()
+		var stats utils.ConnectionStats
+		var rtt utils.RTTStats
+		stats.BraidPathSessions.Store(1)
+		stats.BraidPathPaceEnd.Store(int64(now.Add(5 * base)))
+		stats.BytesSent.Store(5 << 20)
+		stats.BraidPathReturnUS.Store(uint64(tc.hint.Microseconds()))
+		rtt.UpdateRTT(base, 0)
+		for range 48 {
+			rtt.UpdateRTT(base+delay, 0)
+		}
+		c := NewRenoSender(&rtt, &stats, 1200, nil)
+		c.congestionWindow = flight * 3 / 2
+		c.OnDelivery(now, 1200)
+		c.bulk.reverse = tc.prior
+		if tc.lost > 0 {
+			c.largestSentAtLastCutback = 1
+			c.largestAckedPacketNumber = 10
+			c.undoState.numCongestionEvents = tc.lost
+		}
+		if tc.recent {
+			c.lossEnd = now.Add(4 * base)
+		}
+		stats.BytesReceived.Add(tc.inbound)
+		c.OnDelivery(now.Add(base), flight)
+		if got := c.bulk.limit; (tc.watch && got != pace*9/8) || (!tc.watch && got != 0) {
+			t.Fatalf("test %+v: pace %d got %d", tc, pace, got)
+		}
+	}
+}
+
 func TestOnlyFirstDelayedDuplexFlightCanRetainPace(t *testing.T) {
 	const base = 80 * time.Millisecond
 	const sent = 640000
@@ -3281,6 +3373,81 @@ func TestOrderedRefillNeedsClearACKsAfterLoss(t *testing.T) {
 		}
 		if (c.congestionWindow == before+mtu) != (test == "active") {
 			t.Fatalf("%s: window %d to %d", test, before, c.congestionWindow)
+		}
+	}
+}
+
+func TestLargeWindowFollowsOnlyFreshUnqueuedPace(t *testing.T) {
+	const base = 88 * time.Millisecond
+	var stats utils.ConnectionStats
+	var rtt utils.RTTStats
+	rtt.UpdateRTT(base, 0)
+	c := NewRenoSender(&rtt, &stats, 1200, nil)
+	now := monotime.Now()
+	stats.BraidPathSessions.Store(1)
+	stats.BraidPathPaceEnd.Store(int64(now.Add(4 * base)))
+	c.hybridSlowStart.hystartFound = true
+	c.congestionWindow = 3 << 20
+	c.slowStartThreshold = 2 << 20
+	c.bulk.start = now
+	c.bulk.limit = c.bandwidthEstimate() * 9 / 8
+	if c.acksPerIncrement() != 6 || !c.batchLimited(64<<10) {
+		t.Fatal("pace exceeds flight but cannot be used")
+	}
+	for _, k := range []string{"loss", "busy", "old", "reached", "queue"} {
+		prev := c.bulk
+		switch k {
+		case "loss":
+			c.largestSentAtLastCutback = 1
+		case "busy":
+			c.bulk.saturated = c.bulk.limit
+		case "old":
+			c.bulk.start = now.Add(-2 * base)
+		case "reached":
+			c.bulk.limit = c.bandwidthEstimate()
+		case "queue":
+			rtt.UpdateRTT(base+4*time.Millisecond, 0)
+		}
+		if c.pacedRefill(base) {
+			t.Fatalf("refill after %s", k)
+		}
+		c.bulk = prev
+		c.largestSentAtLastCutback = protocol.InvalidPacketNumber
+	}
+}
+
+func TestMediumBusyReturnAcrossTwoHalfRounds(t *testing.T) {
+	const base = 24 * time.Millisecond
+	const acked = 80 << 10
+	for _, tc := range []struct {
+		first, second uint64
+		delay, want   time.Duration
+	}{
+		{12 << 10, 12 << 10, 4 * time.Millisecond, base / 6},
+		{0, 12 << 10, 4 * time.Millisecond, 500 * time.Microsecond},
+		{12 << 10, 0, 4 * time.Millisecond, 500 * time.Microsecond},
+		{12 << 10, 12 << 10, 7 * time.Millisecond, 0},
+		{1024, 1024, 4 * time.Millisecond, 500 * time.Microsecond},
+	} {
+		now := monotime.Now()
+		var stats utils.ConnectionStats
+		stats.BraidPathSessions.Store(1)
+		stats.BraidPathPaceEnd.Store(int64(now.Add(4 * base)))
+		var rtt utils.RTTStats
+		rtt.UpdateRTT(base, 0)
+		c := NewRenoSender(&rtt, &stats, 1200, nil)
+		c.congestionWindow = 320 << 10
+		c.OnDelivery(now, 1200)
+		for range 32 {
+			rtt.UpdateRTT(base+tc.delay, 0)
+		}
+		stats.BraidPathReturnUS.Store(5000)
+		stats.BytesReceived.Add(tc.first)
+		c.OnDelivery(now.Add(base/2), acked)
+		stats.BytesReceived.Add(tc.second)
+		c.OnDelivery(now.Add(base), acked)
+		if c.bulk.reverse != tc.want {
+			t.Errorf("return samples %+v gave %v", tc, c.bulk.reverse)
 		}
 	}
 }
