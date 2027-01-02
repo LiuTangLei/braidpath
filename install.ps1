@@ -8,7 +8,7 @@ Select the native Windows executable, verify the release checksum and install it
 No startup task or PATH change unless requested. Upgrades keep args.json and keys.
 Use -SelfTest to check encrypted loopback forwarding before replacing the binary.
 .EXAMPLE
-.\install.ps1 -Version v1.1.2 -AddToPath
+.\install.ps1 -Version v1.1.3 -AddToPath
 .EXAMPLE
 .\install.ps1 -Local .\braidpath-windows-amd64.exe -Sha256 $hash -SelfTest
 .EXAMPLE

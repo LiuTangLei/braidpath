@@ -7,7 +7,12 @@ runs:
       run: |
         rustup toolchain install stable --profile minimal
         rustup default stable
-        python -m pip install cmake==3.31.10 ninja
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          # Visual Studio 2026 needs CMake's VS 18 generator.
+          python -m pip install "cmake>=4.2,<5"
+        else
+          python -m pip install cmake==3.31.10 ninja
+        fi
         case "$RUNNER_OS" in
           Linux)
             python -m pip install ziglang==0.15.2

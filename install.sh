@@ -355,8 +355,9 @@ else
     reported=$("$staged" --version) || fail "Cannot run $asset. Check the OS, architecture and execute permissions on $prefix/bin."
     case "$reported" in 'braidpath 1.1.'[0-9]*) ;; *) fail 'Expected a BraidPath 1.1.x executable';; esac
     [ -z "$version" ] || [ "$reported" = "braidpath ${version#v}" ] || fail 'Binary version does not match release tag'
-    "$staged" --help > "$work/help" && grep -q '^BraidPath build ' "$work/help" ||
+    if ! "$staged" --help > "$work/help" || ! grep -q '^BraidPath build ' "$work/help"; then
         fail 'Expected the BraidPath 1.1.3 or newer client. Use the installer from the requested release.'
+    fi
     binary_version=$reported
     if [ "$self_test" = 1 ]; then
         say "Testing $binary_version on loopback before installation..."
